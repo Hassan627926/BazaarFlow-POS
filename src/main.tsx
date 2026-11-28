@@ -5,6 +5,24 @@ import './index.css';
 
 createRoot(document.getElementById('root')!).render(<App />);
 
+// Prevent mobile pinch-to-zoom & Safari gesture zoom so the app feels native at 1:1 scale
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const blockMultiTouchZoom = (event: TouchEvent) => {
+    if (event.touches.length > 1) {
+      event.preventDefault();
+    }
+  };
+  const blockGestureZoom = (event: Event) => {
+    event.preventDefault();
+  };
+
+  document.addEventListener('touchstart', blockMultiTouchZoom, { passive: false });
+  document.addEventListener('touchmove', blockMultiTouchZoom, { passive: false });
+  document.addEventListener('gesturestart', blockGestureZoom, { passive: false });
+  document.addEventListener('gesturechange', blockGestureZoom, { passive: false });
+  document.addEventListener('gestureend', blockGestureZoom, { passive: false });
+}
+
 // Register & check PWA updates after initial boot so SW precaching never stalls first render
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   const initServiceWorker = () => {

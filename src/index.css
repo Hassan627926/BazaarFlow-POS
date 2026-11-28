@@ -11,9 +11,20 @@
   }
 
   html,
-  body {
+  body,
+  #root {
     overflow-x: clip;
-    touch-action: manipulation;
+    touch-action: pan-x pan-y;
+    overscroll-behavior-y: contain;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  *,
+  *::before,
+  *::after {
+    touch-action: pan-x pan-y;
   }
 
   body {
