@@ -14,6 +14,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  onSnapshotsInSync,
   persistentLocalCache,
   persistentMultipleTabManager,
 } from 'firebase/firestore';
@@ -41,6 +42,164 @@ export const db: Firestore = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export interface OfflineSyncState {
+  pendingCount: number;
+  isDegradedOffline: boolean;
+  lastSyncError: string | null;
+}
+
+export interface OfflineCommitResult {
+  queuedOffline: boolean;
+}
+
+const pendingWritesByCollection = new Map<string, number>();
+let inFlightOfflineCommits = 0;
+let degradedOffline = false;
+let lastSyncError: string | null = null;
+const syncListeners = new Set<(state: OfflineSyncState) => void>();
+
+function getCollectionPendingTotal(): number {
+  let total = 0;
+  for (const count of pendingWritesByCollection.values()) {
+    total += count;
+  }
+  return total;
+}
+
+export function getOfflineSyncState(): OfflineSyncState {
+  return {
+    pendingCount: Math.max(getCollectionPendingTotal(), inFlightOfflineCommits),
+    isDegradedOffline: degradedOffline,
+    lastSyncError,
+  };
+}
+
+function notifyOfflineSyncListeners() {
+  const snapshot = getOfflineSyncState();
+  syncListeners.forEach((listener) => {
+    try {
+      listener(snapshot);
+    } catch {
+      // Ignore listener errors
+    }
+  });
+}
+
+export function clearOfflineSyncError() {
+  if (!lastSyncError) return;
+  lastSyncError = null;
+  notifyOfflineSyncListeners();
+}
+
+export function reportCollectionPendingWrites(collectionKey: string, count: number) {
+  const normalized = Math.max(0, count);
+  if (normalized === 0) {
+    if (!pendingWritesByCollection.has(collectionKey)) return;
+    pendingWritesByCollection.delete(collectionKey);
+  } else {
+    if (pendingWritesByCollection.get(collectionKey) === normalized) return;
+    pendingWritesByCollection.set(collectionKey, normalized);
+  }
+  notifyOfflineSyncListeners();
+}
+
+export function subscribeOfflineSyncState(listener: (state: OfflineSyncState) => void): () => void {
+  syncListeners.add(listener);
+  listener(getOfflineSyncState());
+  return () => {
+    syncListeners.delete(listener);
+  };
+}
+
+if (typeof window !== 'undefined') {
+  try {
+    onSnapshotsInSync(db, () => {
+      if (inFlightOfflineCommits === 0 && getCollectionPendingTotal() === 0) {
+        if (degradedOffline) {
+          degradedOffline = false;
+          notifyOfflineSyncListeners();
+        }
+      }
+    });
+  } catch {
+    // Ignore if snapshots-in-sync listener cannot attach
+  }
+
+  window.addEventListener('online', () => {
+    degradedOffline = false;
+    notifyOfflineSyncListeners();
+  });
+}
+
+/**
+ * Runs a Firestore write/batch commit in an offline-first way:
+ * - Online: waits up to `graceMs` (default 1800ms) so fast server rejections still surface immediately.
+ * - Offline (or stalled WAN during load shedding): returns `{ queuedOffline: true }` once queued in
+ *   IndexedDB so billing, thermal receipts, KOTs, and stock deductions never freeze.
+ */
+export async function commitFirestoreWrite(
+  commitFn: () => Promise<void>,
+  options?: {
+    graceMs?: number;
+    onLateError?: (err: unknown) => void;
+  }
+): Promise<OfflineCommitResult> {
+  const isBrowserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+  const timeoutMs = isBrowserOffline ? 140 : options?.graceMs ?? 1800;
+
+  let settled = false;
+  let queuedAsOffline = false;
+
+  const writePromise = commitFn()
+    .then(() => {
+      settled = true;
+      if (queuedAsOffline) {
+        inFlightOfflineCommits = Math.max(0, inFlightOfflineCommits - 1);
+      }
+      if (degradedOffline) {
+        degradedOffline = false;
+      }
+      lastSyncError = null;
+      notifyOfflineSyncListeners();
+    })
+    .catch((err) => {
+      settled = true;
+      if (queuedAsOffline) {
+        inFlightOfflineCommits = Math.max(0, inFlightOfflineCommits - 1);
+        const msg = err instanceof Error ? err.message : String(err ?? 'Offline sync failed.');
+        lastSyncError = msg;
+        notifyOfflineSyncListeners();
+        options?.onLateError?.(err);
+        return;
+      }
+      throw err;
+    });
+
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const raceResult = await Promise.race([
+    writePromise.then(() => ({ queuedOffline: false })),
+    new Promise<OfflineCommitResult>((resolve) => {
+      timerId = setTimeout(() => {
+        if (!settled) {
+          queuedAsOffline = true;
+          inFlightOfflineCommits += 1;
+          if (!isBrowserOffline) {
+            degradedOffline = true;
+          }
+          notifyOfflineSyncListeners();
+          resolve({ queuedOffline: true });
+        }
+      }, timeoutMs);
+    }),
+  ]);
+
+  if (timerId !== null) {
+    clearTimeout(timerId);
+  }
+
+  return raceResult;
+}
 
 export type ProvisionWaiterResult =
   | { status: 'created'; uid: string }

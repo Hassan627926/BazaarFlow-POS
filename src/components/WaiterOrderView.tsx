@@ -29,7 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type CartItem,
@@ -644,7 +644,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         updatedAt: serverTimestamp(),
       });
       batch.delete(doc(db, 'stores', store.id, 'tables', tableId));
-      await batch.commit();
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
 
       const kotsToServe = kotTickets.filter(
         (t) =>
@@ -661,7 +661,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
               updatedAt: serverTimestamp(),
             });
           });
-          await kotBatch.commit();
+          await commitFirestoreWrite(() => kotBatch.commit());
         } catch {
           // Non-blocking: bill is settled and table is cleared even if KOT sync is skipped
         }
@@ -680,7 +680,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         `Table ${clearedTableNum} bill cleared (${formatSalePaymentLabel(
           receiptSale,
           store.currency
-        )} · ${formatMoney(billCalculations.total, store.currency)})! Counter Laptop notified.`,
+        )} · ${formatMoney(billCalculations.total, store.currency)})${queuedOffline ? ' — saved offline!' : '! Counter Laptop notified.'}`,
         { type: 'receipt', sale: receiptSale }
       );
     } catch (err) {
@@ -1122,26 +1122,28 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
     if (standalone) {
       // Push live reprint command directly to Counter/Kitchen Laptop printer
       try {
-        await setDoc(doc(db, 'stores', store.id, 'kotQueue', kotId), {
-          ownerId: store.ownerId,
-          storeId: store.id,
-          ticketNumber,
-          tableNumber: session.tableNumber,
-          orderType: 'dine_in',
-          ticketKind: 'reprint',
-          items: session.items,
-          itemCount: session.itemCount,
-          customerName: (session.customerName || '').slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX),
-          employeeId: (session.employeeId || effectiveWaiter.id || '').slice(0, 128),
-          employeeName: (session.employeeName || effectiveWaiter.name || '').slice(
-            0,
-            BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX
-          ),
-          source: 'waiter_mobile',
-          status: 'pending',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await commitFirestoreWrite(() =>
+          setDoc(doc(db, 'stores', store.id, 'kotQueue', kotId), {
+            ownerId: store.ownerId,
+            storeId: store.id,
+            ticketNumber,
+            tableNumber: session.tableNumber,
+            orderType: 'dine_in',
+            ticketKind: 'reprint',
+            items: session.items,
+            itemCount: session.itemCount,
+            customerName: (session.customerName || '').slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX),
+            employeeId: (session.employeeId || effectiveWaiter.id || '').slice(0, 128),
+            employeeName: (session.employeeName || effectiveWaiter.name || '').slice(
+              0,
+              BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX
+            ),
+            source: 'waiter_mobile',
+            status: 'pending',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
         flashNotice(`Reprint KOT sent to Counter & Kitchen Printer for Table ${session.tableNumber}!`, {
           type: 'kot',
           sale: kotSale,
@@ -1283,7 +1285,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         updatedAt: serverTimestamp(),
       });
 
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
 
       const kotPreview: Sale = {
         id: kotId,
@@ -1502,7 +1504,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         });
       }
 
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
 
       const revisedKot: Sale | null =
         printRevised && !isCancelling
@@ -1749,7 +1751,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         });
       }
 
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
 
       setTransferModalOpen(false);
       setSelectedTable(targetTable);

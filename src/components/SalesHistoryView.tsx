@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Eye, Printer, RotateCcw, Search, X } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type Employee,
@@ -128,7 +128,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
         }
       }
 
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
       if (selectedSale?.id === sale.id) {
         setSelectedSale({ ...sale, status: 'voided' });
       }

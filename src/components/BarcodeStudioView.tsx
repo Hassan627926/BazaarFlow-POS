@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Printer, RefreshCw, Search } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import type { BarcodeLabelPrintItem, PrintJob, Product, StoreConfig } from '../types';
 import { formatMoney, generateEAN13Barcode } from '../utils/posHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
@@ -63,7 +63,7 @@ export const BarcodeStudioView: React.FC<BarcodeStudioViewProps> = ({
           updatedAt: serverTimestamp(),
         });
       }
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
@@ -79,7 +79,7 @@ export const BarcodeStudioView: React.FC<BarcodeStudioViewProps> = ({
         barcode: generateEAN13Barcode(),
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     }

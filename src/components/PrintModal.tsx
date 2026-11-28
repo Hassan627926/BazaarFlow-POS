@@ -41,7 +41,7 @@ function buildWhatsAppReceiptText(sale: Sale, store: StoreConfig, isProforma = f
     lines.push('*CUSTOMER BILL (UNPAID)*');
   }
   lines.push(`*${isProforma ? 'Bill Ref' : 'Invoice'}:* ${sale.invoiceNumber}`);
-  lines.push(`*Date:* ${formatDateTime(sale.createdAt)}`);
+  lines.push(`*Date:* ${formatDateTime(sale.createdAt ?? new Date())}`);
   if (store.businessType === 'restaurant') {
     const tokenLabel = formatDailyToken(sale.tokenNumber);
     if (tokenLabel) {
@@ -317,7 +317,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
           <div className="flex justify-between">
             <span>Date</span>
-            <span>{formatDateTime(sale.createdAt)}</span>
+            <span>{formatDateTime(sale.createdAt ?? new Date())}</span>
           </div>
           {store.businessType === 'restaurant' && (
             <div className="flex justify-between">
@@ -543,7 +543,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
       <div className="py-2 text-[11px] flex justify-between border-b border-dashed border-slate-300">
         <span>#{sale.invoiceNumber}</span>
-        <span>{formatDateTime(sale.createdAt)}</span>
+        <span>{formatDateTime(sale.createdAt ?? new Date())}</span>
       </div>
 
       {isRevised && changeNotes && changeNotes.length > 0 && (

@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type Product,
@@ -289,26 +289,28 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             createdAt: serverTimestamp(),
           });
         }
-        await batch.commit();
+        await commitFirestoreWrite(() => batch.commit());
       } else {
-        await setDoc(ref, {
-          ownerId,
-          storeId: store.id,
-          name: cleanName.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          sku: sku.trim().slice(0, BLUEPRINT_LIMITS.SKU_MAX),
-          barcode: safeBarcode,
-          category: cleanCat.slice(0, BLUEPRINT_LIMITS.CATEGORY_MAX),
-          costPrice: parsedCost,
-          sellingPrice: parsedSell,
-          stock: parsedStock,
-          minStock: parsedMin,
-          unit: unit.trim().slice(0, BLUEPRINT_LIMITS.UNIT_MAX) || 'pcs',
-          trackStock: effectiveTrackStock,
-          variants: sanitizedVariants,
-          active,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await commitFirestoreWrite(() =>
+          setDoc(ref, {
+            ownerId,
+            storeId: store.id,
+            name: cleanName.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+            sku: sku.trim().slice(0, BLUEPRINT_LIMITS.SKU_MAX),
+            barcode: safeBarcode,
+            category: cleanCat.slice(0, BLUEPRINT_LIMITS.CATEGORY_MAX),
+            costPrice: parsedCost,
+            sellingPrice: parsedSell,
+            stock: parsedStock,
+            minStock: parsedMin,
+            unit: unit.trim().slice(0, BLUEPRINT_LIMITS.UNIT_MAX) || 'pcs',
+            trackStock: effectiveTrackStock,
+            variants: sanitizedVariants,
+            active,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
       }
       setLastUsedCategory(cleanCat);
       setFormOpen(false);
@@ -322,7 +324,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const handleDeleteProduct = async (product: Product) => {
     const path = `stores/${store.id}/products/${product.id}`;
     try {
-      await deleteDoc(doc(db, 'stores', store.id, 'products', product.id));
+      await commitFirestoreWrite(() =>
+        deleteDoc(doc(db, 'stores', store.id, 'products', product.id))
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
     }
@@ -369,7 +373,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         note: (adjustNote.trim() || adjustReason).slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
         createdAt: serverTimestamp(),
       });
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
       setAdjustingProduct(null);
       setAdjustNote('');
     } catch (err) {

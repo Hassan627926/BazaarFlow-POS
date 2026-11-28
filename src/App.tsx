@@ -35,7 +35,14 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  commitFirestoreWrite,
+  db,
+  handleFirestoreError,
+  OperationType,
+  reportCollectionPendingWrites,
+} from './firebase';
 import {
   type AppTab,
   type Customer,
@@ -356,9 +363,13 @@ function POSWorkspace() {
     const unsub = onSnapshot(
       storesQuery,
       (snap) => {
+        reportCollectionPendingWrites(
+          'stores',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: StoreConfig[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<StoreConfig, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<StoreConfig, 'id'>),
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setStores(list);
@@ -375,7 +386,10 @@ function POSWorkspace() {
         reportSnapshotError(err, OperationType.LIST, 'stores');
       }
     );
-    return () => unsub();
+    return () => {
+      reportCollectionPendingWrites('stores', 0);
+      unsub();
+    };
   }, [authReady, user]);
 
   // Subscribe to any Waiter Mobile Access grants assigned to this signed-in Google email
@@ -442,6 +456,13 @@ function POSWorkspace() {
     setWaiterSyncError(null);
 
     const bindMember = async () => {
+      if (hasCachedBinding && typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!cancelled) {
+          setWaiterMemberReady(true);
+        }
+        return;
+      }
+
       const memberRef = doc(db, 'stores', storeId, 'waiterMembers', user.uid);
       const emailLower = user.email!.trim().toLowerCase();
       try {
@@ -454,28 +475,32 @@ function POSWorkspace() {
             data?.employeeId === activeWaiterGrant.employeeId &&
             data?.waiterEmail === emailLower;
           if (!alreadySynced) {
-            await updateDoc(memberRef, {
+            await commitFirestoreWrite(() =>
+              updateDoc(memberRef, {
+                accessId: activeWaiterGrant.id,
+                employeeId: activeWaiterGrant.employeeId,
+                employeeName: activeWaiterGrant.employeeName,
+                waiterEmail: emailLower,
+                active: true,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
+        } else {
+          await commitFirestoreWrite(() =>
+            setDoc(memberRef, {
+              ownerId: activeWaiterGrant.ownerId,
+              storeId,
               accessId: activeWaiterGrant.id,
               employeeId: activeWaiterGrant.employeeId,
               employeeName: activeWaiterGrant.employeeName,
+              waiterUid: user.uid,
               waiterEmail: emailLower,
               active: true,
+              createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            });
-          }
-        } else {
-          await setDoc(memberRef, {
-            ownerId: activeWaiterGrant.ownerId,
-            storeId,
-            accessId: activeWaiterGrant.id,
-            employeeId: activeWaiterGrant.employeeId,
-            employeeName: activeWaiterGrant.employeeName,
-            waiterUid: user.uid,
-            waiterEmail: emailLower,
-            active: true,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+            })
+          );
         }
         if (typeof window !== 'undefined') {
           window.localStorage.setItem(boundCacheKey, '1');
@@ -484,13 +509,23 @@ function POSWorkspace() {
           setWaiterMemberReady(true);
         }
       } catch (err) {
+        const rawMsg =
+          err instanceof Error ? err.message : 'Unable to activate waiter mobile session.';
+        const isOfflineErr =
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          rawMsg.toLowerCase().includes('offline') ||
+          rawMsg.toLowerCase().includes('unavailable');
+        if (hasCachedBinding && isOfflineErr) {
+          if (!cancelled) {
+            setWaiterMemberReady(true);
+          }
+          return;
+        }
         if (typeof window !== 'undefined') {
           window.localStorage.removeItem(boundCacheKey);
         }
         if (!cancelled) {
           setWaiterMemberReady(false);
-          const rawMsg =
-            err instanceof Error ? err.message : 'Unable to activate waiter mobile session.';
           setWaiterSyncError(
             rawMsg.toLowerCase().includes('permission')
               ? 'First-time waiter activation requires Google Sign-In once (or ask your restaurant owner to create your Waiter Account directly inside Owner POS → Employees / Staff).'
@@ -532,7 +567,7 @@ function POSWorkspace() {
         if (snap.exists()) {
           const cfg: StoreConfig = {
             id: snap.id,
-            ...(snap.data() as Omit<StoreConfig, 'id'>),
+            ...(snap.data({ serverTimestamps: 'estimate' }) as Omit<StoreConfig, 'id'>),
           };
           setWaiterStore(cfg);
           document.documentElement.style.setProperty('--brand-primary', cfg.primaryColor);
@@ -551,9 +586,13 @@ function POSWorkspace() {
     const unsubProducts = onSnapshot(
       query(collection(db, productsPath), where('storeId', '==', storeId)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'waiter_products',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: Product[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<Product, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Product, 'id'>),
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setWaiterProducts(list);
@@ -568,9 +607,13 @@ function POSWorkspace() {
     const unsubTables = onSnapshot(
       query(collection(db, tablesPath), where('storeId', '==', storeId)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'waiter_tables',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: TableSession[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<TableSession, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<TableSession, 'id'>),
         }));
         list.sort((a, b) => Number(a.tableNumber) - Number(b.tableNumber));
         setWaiterTables(list);
@@ -585,9 +628,13 @@ function POSWorkspace() {
     const unsubKotQueue = onSnapshot(
       query(collection(db, kotQueuePath), where('storeId', '==', storeId)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'waiter_kot',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: KotTicket[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<KotTicket, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
         }));
         setWaiterKotTickets(list);
 
@@ -622,6 +669,9 @@ function POSWorkspace() {
     );
 
     return () => {
+      reportCollectionPendingWrites('waiter_products', 0);
+      reportCollectionPendingWrites('waiter_tables', 0);
+      reportCollectionPendingWrites('waiter_kot', 0);
       unsubStore();
       unsubProducts();
       unsubTables();
@@ -677,9 +727,13 @@ function POSWorkspace() {
     const unsubProducts = onSnapshot(
       query(collection(db, productsPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'products',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: Product[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<Product, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Product, 'id'>),
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setProducts(list);
@@ -690,9 +744,13 @@ function POSWorkspace() {
     const unsubSales = onSnapshot(
       query(collection(db, salesPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'sales',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: Sale[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<Sale, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Sale, 'id'>),
         }));
         list.sort((a, b) => {
           const tA = a.createdAt?.toMillis?.() ?? 0;
@@ -730,9 +788,13 @@ function POSWorkspace() {
     const unsubEmployees = onSnapshot(
       query(collection(db, employeesPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'employees',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: Employee[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<Employee, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Employee, 'id'>),
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setEmployees(list);
@@ -741,6 +803,9 @@ function POSWorkspace() {
     );
 
     return () => {
+      reportCollectionPendingWrites('products', 0);
+      reportCollectionPendingWrites('sales', 0);
+      reportCollectionPendingWrites('employees', 0);
       unsubProducts();
       unsubSales();
       unsubEmployees();
@@ -777,9 +842,13 @@ function POSWorkspace() {
     const unsubTables = onSnapshot(
       query(collection(db, tablesPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'tables',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: TableSession[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<TableSession, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<TableSession, 'id'>),
         }));
         list.sort((a, b) => Number(a.tableNumber) - Number(b.tableNumber));
         setTableSessions(list);
@@ -790,9 +859,13 @@ function POSWorkspace() {
     const unsubKotQueue = onSnapshot(
       query(collection(db, kotQueuePath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'kotQueue',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: KotTicket[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<KotTicket, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
         }));
         setKotTickets(list);
 
@@ -839,6 +912,8 @@ function POSWorkspace() {
     );
 
     return () => {
+      reportCollectionPendingWrites('tables', 0);
+      reportCollectionPendingWrites('kotQueue', 0);
       unsubTables();
       unsubKotQueue();
     };
@@ -855,16 +930,23 @@ function POSWorkspace() {
     const unsubCustomers = onSnapshot(
       query(collection(db, customersPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'customers',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: Customer[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<Customer, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Customer, 'id'>),
         }));
         setCustomers(list);
       },
       (err) => reportSnapshotError(err, OperationType.LIST, customersPath)
     );
 
-    return () => unsubCustomers();
+    return () => {
+      reportCollectionPendingWrites('customers', 0);
+      unsubCustomers();
+    };
   }, [user, activeStoreId, isStandaloneWaiterMode, activeTab]);
 
   // Defer stockLogs subscription until user opens Inventory & Stock tab
@@ -878,9 +960,13 @@ function POSWorkspace() {
     const unsubLogs = onSnapshot(
       query(collection(db, logsPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        reportCollectionPendingWrites(
+          'stockLogs',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
         const list: StockLog[] = snap.docs.map((d) => ({
           id: d.id,
-          ...(d.data() as Omit<StockLog, 'id'>),
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<StockLog, 'id'>),
         }));
         list.sort((a, b) => {
           const tA = a.createdAt?.toMillis?.() ?? 0;
@@ -892,7 +978,10 @@ function POSWorkspace() {
       (err) => reportSnapshotError(err, OperationType.LIST, logsPath)
     );
 
-    return () => unsubLogs();
+    return () => {
+      reportCollectionPendingWrites('stockLogs', 0);
+      unsubLogs();
+    };
   }, [user, activeStoreId, isStandaloneWaiterMode, activeTab]);
 
   const pendingKotTickets = useMemo(() => {
@@ -957,10 +1046,12 @@ function POSWorkspace() {
       if (!activeStoreId) return;
       const path = `stores/${activeStoreId}/kotQueue/${kotId}`;
       try {
-        await updateDoc(doc(db, 'stores', activeStoreId, 'kotQueue', kotId), {
-          status: 'printed',
-          updatedAt: serverTimestamp(),
-        });
+        await commitFirestoreWrite(() =>
+          updateDoc(doc(db, 'stores', activeStoreId, 'kotQueue', kotId), {
+            status: 'printed',
+            updatedAt: serverTimestamp(),
+          })
+        );
       } catch (err) {
         reportSnapshotError(err, OperationType.UPDATE, path);
       }
@@ -978,10 +1069,12 @@ function POSWorkspace() {
       if (!targetStoreId || !kotId) return;
       const path = `stores/${targetStoreId}/kotQueue/${kotId}`;
       try {
-        await updateDoc(doc(db, 'stores', targetStoreId, 'kotQueue', kotId), {
-          kitchenStatus: nextStatus,
-          updatedAt: serverTimestamp(),
-        });
+        await commitFirestoreWrite(() =>
+          updateDoc(doc(db, 'stores', targetStoreId, 'kotQueue', kotId), {
+            kitchenStatus: nextStatus,
+            updatedAt: serverTimestamp(),
+          })
+        );
       } catch (err) {
         if (rethrowOnError) {
           throw err instanceof Error ? err : new Error('Unable to update kitchen order status.');
@@ -1006,7 +1099,7 @@ function POSWorkspace() {
       clearable.slice(0, 400).forEach((ticket) => {
         batch.delete(doc(db, 'stores', activeStoreId, 'kotQueue', ticket.id));
       });
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
     } catch (err) {
       reportSnapshotError(err, OperationType.DELETE, path);
     }

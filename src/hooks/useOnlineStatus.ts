@@ -1,4 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  clearOfflineSyncError,
+  getOfflineSyncState,
+  subscribeOfflineSyncState,
+  type OfflineSyncState,
+} from '../firebase';
 
 export function useOnlineStatus() {
   const [isOnline, setIsOnline] = useState(
@@ -19,4 +25,44 @@ export function useOnlineStatus() {
   }, []);
 
   return isOnline;
+}
+
+export function useOfflineSyncStatus() {
+  const browserOnline = useOnlineStatus();
+  const [syncState, setSyncState] = useState<OfflineSyncState>(() => getOfflineSyncState());
+  const [justSynced, setJustSynced] = useState(false);
+  const prevPendingRef = useRef<number>(syncState.pendingCount);
+
+  useEffect(() => {
+    return subscribeOfflineSyncState((next) => {
+      setSyncState(next);
+    });
+  }, []);
+
+  const isEffectiveOnline = browserOnline && !syncState.isDegradedOffline;
+
+  useEffect(() => {
+    const prevPending = prevPendingRef.current;
+    prevPendingRef.current = syncState.pendingCount;
+
+    if (prevPending > 0 && syncState.pendingCount === 0 && isEffectiveOnline && !syncState.lastSyncError) {
+      setJustSynced(true);
+      const timer = window.setTimeout(() => setJustSynced(false), 3800);
+      return () => window.clearTimeout(timer);
+    }
+    if (syncState.pendingCount > 0) {
+      setJustSynced(false);
+    }
+    return undefined;
+  }, [syncState.pendingCount, syncState.lastSyncError, isEffectiveOnline]);
+
+  return {
+    isOnline: isEffectiveOnline,
+    browserOnline,
+    pendingCount: syncState.pendingCount,
+    isDegradedOffline: syncState.isDegradedOffline,
+    justSynced,
+    lastSyncError: syncState.lastSyncError,
+    clearSyncError: clearOfflineSyncError,
+  };
 }

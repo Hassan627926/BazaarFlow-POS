@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type CartItem,
@@ -562,12 +562,14 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setCheckoutError(null);
     const path = `stores/${store.id}/customers/${matchedCustomer.id}`;
     try {
-      await updateDoc(doc(db, 'stores', store.id, 'customers', matchedCustomer.id), {
-        name: cleanName,
-        phone: customerPhone.trim().slice(0, BLUEPRINT_LIMITS.PHONE_MAX) || matchedCustomer.phone,
-        address: cleanAddr,
-        updatedAt: serverTimestamp(),
-      });
+      await commitFirestoreWrite(() =>
+        updateDoc(doc(db, 'stores', store.id, 'customers', matchedCustomer.id), {
+          name: cleanName,
+          phone: customerPhone.trim().slice(0, BLUEPRINT_LIMITS.PHONE_MAX) || matchedCustomer.phone,
+          address: cleanAddr,
+          updatedAt: serverTimestamp(),
+        })
+      );
       setMatchedCustomer({ ...matchedCustomer, name: cleanName, address: cleanAddr });
       setEditingAddress(false);
       setAddressSavedNotice(true);
@@ -1281,7 +1283,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         updatedAt: serverTimestamp(),
       });
 
-      await batch.commit();
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
 
       const kotSalePreview: Sale = {
         id: kotId,
@@ -1316,8 +1318,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setMobileCartOpen(false);
       showTempNotice(
         isAddOn
-          ? `Add-on added to Table ${tableNumber} — ready to print Add-On KOT.`
-          : `Table ${tableNumber} is now Occupied — KOT (${formatDailyToken(tokenForTable)}) generated.`
+          ? `Add-on added to Table ${tableNumber}${queuedOffline ? ' (Saved offline — will sync)' : ' — ready to print Add-On KOT.'}`
+          : `Table ${tableNumber} is now Occupied — KOT (${formatDailyToken(tokenForTable)}) generated${queuedOffline ? ' (Saved offline).' : '.'}`
       );
       onPrintJob({ type: 'kot', sale: kotSalePreview, isAddOn, kotId });
     } catch (err) {
@@ -1389,7 +1391,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
 
       const kotPreview: Sale = {
         id: kotId,
@@ -1425,7 +1427,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       showTempNotice(
         `Kitchen KOT sent for ${
           orderType === 'delivery' ? 'Delivery' : 'Takeaway'
-        } (${formatDailyToken(tokenToUse)})!`
+        } (${formatDailyToken(tokenToUse)})${queuedOffline ? ' — saved offline!' : '!'}`
       );
       onPrintJob({ type: 'kot', sale: kotPreview, isAddOn: draftKotSent, kotId });
     } catch (err) {
@@ -1611,7 +1613,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         }
       }
 
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
 
       const revisedKotPreview: Sale | null =
         printRevisedKot && !isCancellingTable
@@ -1844,7 +1846,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         });
       }
 
-      await batch.commit();
+      await commitFirestoreWrite(() => batch.commit());
 
       setTransferModalOpen(false);
       setTableNumber(targetTable);
@@ -2154,7 +2156,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         }
       }
 
-      await batch.commit();
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
 
       // Mark any active kitchen KOTs for the settled table as served (non-blocking so missing/stale KOTs never block billing)
       let kotSyncWarning: string | null = null;
@@ -2174,7 +2176,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 updatedAt: serverTimestamp(),
               });
             });
-            await kotBatch.commit();
+            await commitFirestoreWrite(() => kotBatch.commit());
           } catch (kotErr) {
             const rawKotMsg = kotErr instanceof Error ? kotErr.message : String(kotErr ?? '');
             if (rawKotMsg.toLowerCase().includes('permission')) {
@@ -2231,8 +2233,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       } else {
         showTempNotice(
           activeTableSession
-            ? `Table ${activeTableSession.tableNumber} settled and cleared to Empty.`
-            : `Bill ${invoiceNumber}${assignedToken ? ` (Token ${formatDailyToken(assignedToken)})` : ''} saved.`
+            ? `Table ${activeTableSession.tableNumber} settled and cleared to Empty${queuedOffline ? ' (Saved offline — will auto-sync)' : '.'}`
+            : `Bill ${invoiceNumber}${assignedToken ? ` (Token ${formatDailyToken(assignedToken)})` : ''} saved${queuedOffline ? ' offline — will auto-sync when internet returns.' : '.'}`
         );
       }
     } catch (err) {
