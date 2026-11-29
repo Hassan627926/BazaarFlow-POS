@@ -2255,83 +2255,86 @@ export const BillingView: React.FC<BillingViewProps> = ({
   };
 
   const renderCartPanel = () => (
-    <div className="flex flex-col h-full max-h-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-y-auto">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <div>
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {activeTableSession ? `Table ${activeTableSession.tableNumber} · Occupied` : 'Current Bill'}
-            </h2>
-            {!isRetail && activeOrderToken && (
-              <span className="rounded bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[10px] font-bold font-mono px-1.5 py-0.5">
-                Token {formatDailyToken(activeOrderToken)}
-              </span>
-            )}
-            {!isRetail && draftKotSent && (
-              <span className="rounded bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 text-[10px] font-semibold px-1.5 py-0.5">
-                KOT Sent
-              </span>
-            )}
+    <div className="flex flex-col w-full min-w-0 h-full max-h-full bg-white dark:bg-slate-900 border-0 lg:border border-slate-200 dark:border-slate-800 rounded-none lg:rounded-xl overflow-y-auto overflow-x-hidden overscroll-contain">
+      <div className="px-3.5 sm:px-4 py-3 border-b border-slate-200 dark:border-slate-800 shrink-0 space-y-2.5 min-w-0">
+        <div className="flex items-start justify-between gap-2 min-w-0">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {activeTableSession ? `Table ${activeTableSession.tableNumber} · Occupied` : 'Current Bill'}
+              </h2>
+              {!isRetail && activeOrderToken && (
+                <span className="rounded bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[10px] font-bold font-mono px-1.5 py-0.5 shrink-0">
+                  Token {formatDailyToken(activeOrderToken)}
+                </span>
+              )}
+              {!isRetail && draftKotSent && (
+                <span className="rounded bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 text-[10px] font-semibold px-1.5 py-0.5 shrink-0">
+                  KOT Sent
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate mt-0.5">
+              {totalItemsCount} {totalItemsCount === 1 ? 'item' : 'items'}
+              {activeTableSession && cart.length > 0 ? ` (${cart.length} new add-on)` : ''}
+              {activeTableSession?.employeeName ? ` · ${activeTableSession.employeeName}` : ''}
+            </p>
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {totalItemsCount} {totalItemsCount === 1 ? 'item' : 'items'}
-            {activeTableSession && cart.length > 0 ? ` (${cart.length} new add-on)` : ''}
-            {activeTableSession?.employeeName ? ` · ${activeTableSession.employeeName}` : ''}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
-          {activeTableSession && !editingTableOrder && (
-            <>
+          <div className="flex items-center gap-1 shrink-0">
+            {cart.length > 0 && !editingTableOrder && (
               <button
                 type="button"
-                onClick={openTransferModal}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
-                title="Transfer to another table or merge with another occupied table"
+                onClick={() => clearCart(!!activeTableSession)}
+                className="text-xs font-medium text-slate-500 hover:text-red-600 dark:hover:text-red-400 px-2 py-1 whitespace-nowrap cursor-pointer"
               >
-                <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
-                <span>Shift / Merge</span>
+                {activeTableSession ? 'Clear Add-Ons' : 'Clear'}
               </button>
-              <button
-                type="button"
-                onClick={handlePrintProformaBill}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
-                title="Print unpaid customer bill without clearing the table"
-              >
-                <Receipt className="w-3.5 h-3.5 shrink-0" />
-                <span>Print Bill</span>
-              </button>
-              <button
-                type="button"
-                onClick={startEditingTableOrder}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/70 dark:border-amber-600 bg-amber-50 dark:bg-amber-950/50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/80 whitespace-nowrap cursor-pointer"
-              >
-                <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                <span>Edit Order</span>
-              </button>
-            </>
-          )}
-          {cart.length > 0 && !editingTableOrder && (
+            )}
             <button
               type="button"
-              onClick={() => clearCart(!!activeTableSession)}
-              className="text-xs font-medium text-slate-500 hover:text-red-600 dark:hover:text-red-400 px-2 py-1 cursor-pointer"
+              onClick={() => setMobileCartOpen(false)}
+              className="lg:hidden rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              aria-label="Close cart"
             >
-              {activeTableSession ? 'Clear Add-Ons' : 'Clear'}
+              <X className="w-4 h-4" />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setMobileCartOpen(false)}
-            className="lg:hidden rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-            aria-label="Close cart"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          </div>
         </div>
+
+        {activeTableSession && !editingTableOrder && (
+          <div className="grid grid-cols-3 gap-1.5 w-full">
+            <button
+              type="button"
+              onClick={openTransferModal}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-[11px] sm:text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap min-w-0 cursor-pointer"
+              title="Transfer to another table or merge with another occupied table"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Shift / Merge</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePrintProformaBill}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-[11px] sm:text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap min-w-0 cursor-pointer"
+              title="Print unpaid customer bill without clearing the table"
+            >
+              <Receipt className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Print Bill</span>
+            </button>
+            <button
+              type="button"
+              onClick={startEditingTableOrder}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-amber-500/70 dark:border-amber-600 bg-amber-50 dark:bg-amber-950/50 px-2 py-1.5 text-[11px] sm:text-xs font-semibold text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/80 whitespace-nowrap min-w-0 cursor-pointer"
+            >
+              <Edit3 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Edit Order</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Order Mode & Customer Details */}
-      <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/70 dark:bg-slate-950/40 shrink-0">
+      <div className="px-3.5 sm:px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/70 dark:bg-slate-950/40 shrink-0 min-w-0">
         {!isRetail && (
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800">
             {(
@@ -2609,7 +2612,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       </div>
 
       {/* Items List (Shows Existing Booked Items on Occupied Table + New Cart / Add-On Items OR Edit Table Mode) */}
-      <div className="flex-1 min-h-[170px] overflow-y-auto px-4">
+      <div className="lg:flex-1 lg:min-h-[170px] lg:overflow-y-auto px-3.5 sm:px-4 min-w-0">
         {activeTableSession && editingTableOrder ? (
           <div className="py-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-amber-200 dark:border-amber-900/60">
@@ -2762,19 +2765,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       return (
                         <div
                           key={kt.id}
-                          className={`rounded-lg border px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] ${
+                          className={`rounded-lg border px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] min-w-0 ${
                             isReady
                               ? 'border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100'
                               : 'border-orange-200 dark:border-orange-900/60 bg-orange-50/70 dark:bg-orange-950/25 text-orange-950 dark:text-orange-200'
                           }`}
                         >
-                          <span className="inline-flex items-center gap-1.5 font-semibold truncate">
+                          <span className="inline-flex items-center gap-1.5 font-semibold min-w-0 flex-1 truncate">
                             {isReady ? (
                               <Bell className="w-3 h-3 text-emerald-600 shrink-0" />
                             ) : (
                               <ChefHat className="w-3 h-3 text-orange-600 shrink-0" />
                             )}
-                            <span>{isReady ? 'Kitchen: Ready' : 'Kitchen: Preparing'}</span>
+                            <span className="truncate">{isReady ? 'Kitchen: Ready' : 'Kitchen: Preparing'}</span>
                           </span>
                           {onUpdateKitchenStatus && (
                             <button
@@ -2831,7 +2834,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     return (
                       <div
                         key={`${lineKey}-${idx}`}
-                        className="py-2 flex items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-200"
+                        className="py-2 flex items-center justify-between gap-1.5 text-xs text-slate-700 dark:text-slate-200 min-w-0"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="font-medium truncate">{item.name}</div>
@@ -2989,7 +2992,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       </div>
 
       {/* Totals & Checkout Controls */}
-      <div className="border-t border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/70 dark:bg-slate-950/50 shrink-0">
+      <div className="border-t border-slate-200 dark:border-slate-800 p-3.5 sm:p-4 space-y-3 bg-slate-50/70 dark:bg-slate-950/50 shrink-0 min-w-0">
         {activeTableSession && editingTableOrder ? (
           <div className="flex items-center justify-between text-sm font-bold text-slate-900 dark:text-slate-100">
             <span>Updated Table Subtotal</span>
@@ -3005,8 +3008,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
               {/* Dine-In Service Charge (%) — pre-fills store default or allows manual override */}
               {!isRetail && orderType === 'dine_in' && (
-                <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-400">
-                  <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center justify-between gap-1.5 min-w-0 text-slate-600 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                     <label htmlFor="pos-service-charge-input" className="whitespace-nowrap">
                       Service (%)
                     </label>
@@ -3032,7 +3035,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         </button>
                       )}
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <div className="relative flex items-center">
                       <input
                         id="pos-service-charge-input"
@@ -3043,13 +3046,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         value={serviceChargeRateInput}
                         onChange={(e) => setServiceChargeRateInput(e.target.value)}
                         placeholder="0"
-                        className="w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-2 pr-5 py-1 text-right font-mono tabular-nums text-xs text-slate-900 dark:text-slate-100"
+                        className="w-14 sm:w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-1.5 pr-4 py-1 text-right font-mono tabular-nums text-xs text-slate-900 dark:text-slate-100"
                       />
                       <span className="absolute right-1.5 text-[10px] text-slate-400 pointer-events-none">
                         %
                       </span>
                     </div>
-                    <span className="min-w-[68px] text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                    <span className="min-w-[54px] sm:min-w-[68px] text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                       {formatMoney(serviceChargeAmount, store.currency)}
                     </span>
                   </div>
@@ -3098,8 +3101,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
               )}
 
               {/* Tax (%) right after Subtotal: pre-fills store default or allows manual override / 0% */}
-              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-400">
-                <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1.5 min-w-0 text-slate-600 dark:text-slate-400">
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                   <label htmlFor="pos-tax-input" className="whitespace-nowrap">
                     Tax (%)
                   </label>
@@ -3124,7 +3127,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     </button>
                   )}
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <div className="relative flex items-center">
                     <input
                       id="pos-tax-input"
@@ -3135,13 +3138,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       value={taxRateInput}
                       onChange={(e) => setTaxRateInput(e.target.value)}
                       placeholder="0"
-                      className="w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-2 pr-5 py-1 text-right font-mono tabular-nums text-xs text-slate-900 dark:text-slate-100"
+                      className="w-14 sm:w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-1.5 pr-4 py-1 text-right font-mono tabular-nums text-xs text-slate-900 dark:text-slate-100"
                     />
                     <span className="absolute right-1.5 text-[10px] text-slate-400 pointer-events-none">
                       %
                     </span>
                   </div>
-                  <span className="min-w-[68px] text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                  <span className="min-w-[54px] sm:min-w-[68px] text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                     {formatMoney(taxAmount, store.currency)}
                   </span>
                 </div>
@@ -3323,14 +3326,14 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 ).map((row) => {
                   const restForField = Math.max(0, Number((grandTotal - row.otherSum).toFixed(2)));
                   return (
-                    <div key={row.id} className="flex items-center justify-between gap-2">
+                    <div key={row.id} className="flex items-center justify-between gap-1.5 min-w-0">
                       <label
                         htmlFor={row.id}
                         className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap"
                       >
                         {row.label}
                       </label>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {restForField > 0 && (
                           <button
                             type="button"
@@ -3355,7 +3358,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             setCheckoutError(null);
                           }}
                           placeholder="0.00"
-                          className="w-24 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-right font-mono font-semibold tabular-nums text-xs text-slate-900 dark:text-slate-100"
+                          className="w-20 sm:w-24 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-right font-mono font-semibold tabular-nums text-xs text-slate-900 dark:text-slate-100"
                         />
                       </div>
                     </div>
@@ -3596,9 +3599,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
   );
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-20 lg:pb-0">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-20 lg:pb-0 min-w-0 w-full">
       {/* Left: Catalog & Controls */}
-      <div className="lg:col-span-8 space-y-4">
+      <div className="lg:col-span-8 space-y-4 min-w-0 w-full">
         {/* Top Feedback & Live Table Edit Save Bar */}
         {statusNotice && (
           <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-300">
@@ -3708,7 +3711,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
         {/* Occupied Tables Quick Strip for Restaurants */}
         {!isRetail && tableSessions.length > 0 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 min-w-0 max-w-full">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
               Active Tables:
             </span>
@@ -3773,7 +3776,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         )}
 
         {/* Category Filter Tabs */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 min-w-0 max-w-full">
           {categories.map((cat) => (
             <button
               key={cat}
@@ -3971,30 +3974,30 @@ export const BillingView: React.FC<BillingViewProps> = ({
       </div>
 
       {/* Desktop Sticky Cart Panel */}
-      <div className="hidden lg:block lg:col-span-4 lg:sticky lg:top-0 lg:h-[calc(100vh-6.5rem)]">
+      <div className="hidden lg:block lg:col-span-4 lg:sticky lg:top-0 lg:h-[calc(100vh-6.5rem)] min-w-0">
         {renderCartPanel()}
       </div>
 
       {/* Mobile Bottom Checkout Bar */}
-      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 no-print">
+      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-3 py-2.5 overflow-hidden no-print">
         <button
           type="button"
           onClick={() => setMobileCartOpen(true)}
-          className="w-full flex items-center justify-between rounded-lg brand-bg px-4 py-3 text-sm font-semibold text-white cursor-pointer"
+          className="w-full flex items-center justify-between gap-2 rounded-lg brand-bg px-4 py-3 text-sm font-semibold text-white min-w-0 cursor-pointer"
         >
-          <span>
+          <span className="truncate">
             {activeTableSession
               ? `Table ${activeTableSession.tableNumber} (${totalItemsCount} items)`
               : `View Bill (${totalItemsCount} ${totalItemsCount === 1 ? 'item' : 'items'})`}
           </span>
-          <span className="font-mono tabular-nums">{formatMoney(grandTotal, store.currency)}</span>
+          <span className="font-mono tabular-nums shrink-0">{formatMoney(grandTotal, store.currency)}</span>
         </button>
       </div>
 
       {/* Mobile Slide-Over Cart Modal */}
       {mobileCartOpen && (
-        <div className="lg:hidden fixed inset-0 z-40 bg-slate-950/65 flex justify-end p-2">
-          <div className="w-full max-w-md h-full">{renderCartPanel()}</div>
+        <div className="lg:hidden fixed inset-0 z-40 bg-slate-950/65 flex justify-end p-0 sm:p-3 overflow-hidden overscroll-none">
+          <div className="w-full sm:max-w-md h-full min-w-0 overflow-hidden">{renderCartPanel()}</div>
         </div>
       )}
 

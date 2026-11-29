@@ -1832,7 +1832,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
   };
 
   const innerContent = (
-    <div className="space-y-4 pb-28">
+    <div className="space-y-3.5 sm:space-y-4 pb-28 min-w-0 w-full overflow-x-hidden">
       {/* Waiter Identity Bar (For Owner preview/tablet mode, allow selecting which waiter is holding the tablet) */}
       {!waiterGrant && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -2132,71 +2132,73 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         </div>
       ) : (
         /* VIEW B: TABLE ORDER & KOT SCREEN */
-        <div className="space-y-4">
+        <div className="space-y-3.5 sm:space-y-4 min-w-0 w-full">
           {/* Selected Table Header */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={closeTable}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>Tables</span>
-                </button>
-                <div>
-                  <h2 className="text-base font-bold font-display text-slate-900 dark:text-slate-100">
-                    Table {selectedTable}{' '}
-                    <span
-                      className={`text-xs font-medium ${
-                        activeTableSession
-                          ? 'text-amber-700 dark:text-amber-400'
-                          : 'text-emerald-700 dark:text-emerald-400'
-                      }`}
-                    >
-                      · {activeTableSession ? 'Occupied' : 'New Order'}
-                    </span>
-                  </h2>
-                  {activeTableSession?.employeeName && (
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Assigned: {activeTableSession.employeeName}
-                    </div>
-                  )}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 sm:p-3.5 space-y-3 min-w-0 overflow-hidden">
+            <div className="space-y-2.5 min-w-0">
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={closeTable}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                    <span>Tables</span>
+                  </button>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="text-sm sm:text-base font-bold font-display text-slate-900 dark:text-slate-100 truncate">
+                      Table {selectedTable}{' '}
+                      <span
+                        className={`text-xs font-medium ${
+                          activeTableSession
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        · {activeTableSession ? 'Occupied' : 'New Order'}
+                      </span>
+                    </h2>
+                    {activeTableSession?.employeeName && (
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        Assigned: {activeTableSession.employeeName}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
               {activeTableSession &&
                 !editingOrder &&
                 (canEditOrders || canPrintKot || canSettleBills || canViewPrices) && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(canViewPrices || canSettleBills) && (
-                    <button
-                      type="button"
-                      onClick={() => handlePrintProformaBill(activeTableSession)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
-                    >
-                      <Receipt className="w-3.5 h-3.5" />
-                      <span>Print Bill</span>
-                    </button>
-                  )}
+                <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full">
                   {canSettleBills && (
                     <button
                       type="button"
                       onClick={openBillModal}
-                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                      className="col-span-2 sm:col-span-1 w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-2 sm:py-1.5 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
                     >
-                      <Banknote className="w-3.5 h-3.5" />
+                      <Banknote className="w-3.5 h-3.5 shrink-0" />
                       <span>Complete Bill</span>
+                    </button>
+                  )}
+                  {(canViewPrices || canSettleBills) && (
+                    <button
+                      type="button"
+                      onClick={() => handlePrintProformaBill(activeTableSession)}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 sm:py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
+                    >
+                      <Receipt className="w-3.5 h-3.5 shrink-0" />
+                      <span>Print Bill</span>
                     </button>
                   )}
                   {canEditOrders && (
                     <button
                       type="button"
                       onClick={openTransferModal}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 sm:py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
                     >
-                      <ArrowRightLeft className="w-3.5 h-3.5" />
+                      <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
                       <span>Shift / Merge</span>
                     </button>
                   )}
@@ -2204,9 +2206,9 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     <button
                       type="button"
                       onClick={() => startEditingExisting()}
-                      className="inline-flex items-center gap-1 rounded-lg border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300 cursor-pointer"
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1 rounded-lg border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-2 sm:py-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300 whitespace-nowrap cursor-pointer"
                     >
-                      <Edit3 className="w-3.5 h-3.5" />
+                      <Edit3 className="w-3.5 h-3.5 shrink-0" />
                       <span>Edit Order</span>
                     </button>
                   )}
@@ -2214,9 +2216,9 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleReprintKot(activeTableSession)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-2 sm:py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                     >
-                      <Printer className="w-3.5 h-3.5" />
+                      <Printer className="w-3.5 h-3.5 shrink-0" />
                       <span>Reprint KOT</span>
                     </button>
                   )}
@@ -2279,11 +2281,11 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
 
             {/* Already Ordered Items on Occupied Table (or Live Edit Draft) */}
             {activeTableSession && !editingOrder && (
-              <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs font-semibold text-amber-900 dark:text-amber-300">
-                  <span>Already Ordered ({activeTableSession.itemCount} items)</span>
+              <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 p-2.5 sm:p-3 space-y-2 min-w-0 overflow-hidden">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-amber-900 dark:text-amber-300 min-w-0">
+                  <span className="truncate">Already Ordered ({activeTableSession.itemCount} items)</span>
                   {canViewPrices && (
-                    <span className="font-mono tabular-nums">
+                    <span className="font-mono tabular-nums shrink-0">
                       {formatMoney(activeTableSession.subtotal, store.currency)}
                     </span>
                   )}
@@ -2294,7 +2296,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     return (
                       <div
                         key={`${lineKey}-${idx}`}
-                        className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                        className="py-1.5 flex items-center justify-between gap-1.5 text-xs min-w-0"
                       >
                         <div className="min-w-0 flex-1">
                           <span className="font-medium text-slate-900 dark:text-slate-100 truncate block">
@@ -2330,7 +2332,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                             >
                               <Minus className="w-3 h-3" />
                             </button>
-                            <span className="w-6 text-center font-mono font-bold text-slate-900 dark:text-slate-100">
+                            <span className="w-5 text-center font-mono font-bold text-slate-900 dark:text-slate-100">
                               {item.quantity}
                             </span>
                             <button
@@ -2359,7 +2361,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     );
                   })}
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1.5">
                   <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
                     {canEditOrders
                       ? 'Tap dishes below to send an Add-On, edit items above, or collect cash to clear table.'
@@ -2369,9 +2371,9 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     <button
                       type="button"
                       onClick={openBillModal}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white shrink-0 cursor-pointer"
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 sm:py-1.5 text-xs font-semibold text-white shrink-0 cursor-pointer"
                     >
-                      <Receipt className="w-3.5 h-3.5" />
+                      <Receipt className="w-3.5 h-3.5 shrink-0" />
                       <span>Collect Payment &amp; Clear Table</span>
                     </button>
                   )}
@@ -2565,7 +2567,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
           </div>
 
           {/* Search & Categories */}
-          <div className="space-y-2.5">
+          <div className="space-y-2.5 min-w-0">
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -2577,7 +2579,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
               />
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 min-w-0 max-w-full">
               {categories.map((cat) => (
                 <button
                   key={cat}
@@ -2601,7 +2603,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
               No dishes match your search.
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 min-w-0">
               {filteredProducts.map((product) => {
                 const qty = cartQtyMap.get(product.id) ?? 0;
                 const hasVariants =
@@ -2614,7 +2616,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                 return (
                   <div
                     key={product.id}
-                    className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 bg-white dark:bg-slate-900 transition-colors ${
+                    className={`rounded-xl border p-3.5 flex items-center justify-between gap-2.5 min-w-0 bg-white dark:bg-slate-900 transition-colors ${
                       qty > 0
                         ? 'brand-border ring-1 ring-inset ring-current/10'
                         : 'border-slate-200 dark:border-slate-800'
@@ -2702,19 +2704,19 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
           )}
 
           {/* Fixed Bottom Mobile Action Bar */}
-          <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-4 py-3 shadow-2xl no-print">
-            <div className="max-w-4xl mx-auto">
+          <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-3 sm:px-4 py-2.5 sm:py-3 shadow-2xl overflow-hidden no-print">
+            <div className="max-w-4xl mx-auto min-w-0">
               {activeTableSession && editingOrder ? (
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                   {editItems.length === 0 ? (
                     <button
                       type="button"
                       disabled={submitting}
                       onClick={() => void handleSaveEditedOrder(false)}
-                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 hover:bg-red-700 px-4 py-3 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+                      className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 hover:bg-red-700 px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
                     >
-                      <Trash2 className="w-4 h-4" />
-                      <span>
+                      <Trash2 className="w-4 h-4 shrink-0" />
+                      <span className="truncate">
                         {submitting
                           ? 'Cancelling...'
                           : `Cancel Table ${selectedTable} Order (Mark Empty)`}
@@ -2728,10 +2730,10 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                             type="button"
                             disabled={submitting || !hasEditChanges}
                             onClick={() => void handleSaveEditedOrder(true)}
-                            className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl brand-bg px-4 py-3 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+                            className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 rounded-xl brand-bg px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
                           >
-                            <Printer className="w-4 h-4" />
-                            <span>
+                            <Printer className="w-4 h-4 shrink-0" />
+                            <span className="truncate">
                               {submitting ? 'Saving...' : `Save Table ${selectedTable} & Revised KOT`}
                             </span>
                           </button>
@@ -2739,7 +2741,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                             type="button"
                             disabled={submitting || !hasEditChanges}
                             onClick={() => void handleSaveEditedOrder(false)}
-                            className="rounded-xl border border-slate-300 dark:border-slate-700 px-3.5 py-3 text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+                            className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 sm:px-3.5 py-2.5 sm:py-3 text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 shrink-0 cursor-pointer"
                           >
                             Save Only
                           </button>
@@ -2749,10 +2751,10 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                           type="button"
                           disabled={submitting || !hasEditChanges}
                           onClick={() => void handleSaveEditedOrder(false)}
-                          className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl brand-bg px-4 py-3 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+                          className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 rounded-xl brand-bg px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
                         >
-                          <Check className="w-4 h-4" />
-                          <span>
+                          <Check className="w-4 h-4 shrink-0" />
+                          <span className="truncate">
                             {submitting ? 'Saving...' : `Save Table ${selectedTable} Changes`}
                           </span>
                         </button>
@@ -2761,16 +2763,16 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <div className="flex items-center justify-between gap-2.5 min-w-0">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1 min-w-0">
                       <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
-                      <span>
+                      <span className="truncate">
                         Table {selectedTable} · {cartCount} {cartCount === 1 ? 'new item' : 'new items'}
                       </span>
                     </div>
                     {canViewPrices && (
-                      <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      <div className="text-sm sm:text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 truncate">
                         {formatMoney(cartTotal, store.currency)}
                       </div>
                     )}
@@ -2779,7 +2781,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     type="button"
                     disabled={submitting || cart.length === 0}
                     onClick={() => void handlePlaceOrderAndKot()}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl brand-bg px-5 py-3 text-sm font-semibold text-white disabled:opacity-45 transition-opacity shrink-0 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl brand-bg px-3.5 sm:px-5 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white disabled:opacity-45 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {canPrintKot ? (
                       <Printer className="w-4 h-4 shrink-0" />
@@ -3523,10 +3525,10 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col w-full min-w-0 overflow-x-clip">
       {/* Standalone Mobile Waiter App Top Header */}
-      <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-4 py-3 no-print">
-        <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-3 sm:px-4 py-3 no-print">
+        <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs overflow-hidden shrink-0"
@@ -3555,7 +3557,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             {onSwitchToOwner && (
               <button
                 type="button"
@@ -3610,7 +3612,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-4xl mx-auto p-4 no-print">{innerContent}</main>
+      <main className="flex-1 w-full max-w-4xl mx-auto px-3 py-3 sm:p-4 min-w-0 overflow-x-hidden no-print">{innerContent}</main>
     </div>
   );
 };

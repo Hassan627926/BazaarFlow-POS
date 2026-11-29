@@ -1595,7 +1595,7 @@ function POSWorkspace() {
   );
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden print:h-auto print:overflow-visible bg-slate-50 dark:bg-slate-950 flex">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden print:h-auto print:overflow-visible bg-slate-50 dark:bg-slate-950 flex w-full max-w-full overflow-x-clip">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 h-full border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 no-print">
         {renderSidebarContent()}
@@ -1620,27 +1620,27 @@ function POSWorkspace() {
       )}
 
       {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0 lg:h-full lg:overflow-hidden print:h-auto print:overflow-visible">
-        <header className="sticky top-0 lg:static shrink-0 z-20 h-14 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-4 sm:px-6 flex items-center justify-between gap-4 no-print">
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 w-full lg:h-full lg:overflow-hidden print:h-auto print:overflow-visible overflow-x-clip">
+        <header className="sticky top-0 lg:static shrink-0 z-20 h-14 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 min-w-0 no-print">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden rounded-lg p-2 -ml-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              className="lg:hidden rounded-lg p-2 -ml-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
               aria-label="Open navigation"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="flex items-center gap-2 text-sm min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 text-sm min-w-0">
               <span className="font-semibold font-display text-slate-900 dark:text-slate-100 truncate">
                 {activeStore?.name ?? 'BazaarFlow POS'}
               </span>
-              <span className="text-slate-300 dark:text-slate-700">/</span>
+              <span className="text-slate-300 dark:text-slate-700 shrink-0">/</span>
               <span className="text-slate-600 dark:text-slate-400 truncate">{currentTabLabel}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 max-w-[58vw] sm:max-w-none overflow-x-auto">
             {!isRetail && activeStore && recentWaiterBills.length > 0 && (
               <button
                 type="button"
@@ -1699,8 +1699,8 @@ function POSWorkspace() {
           </div>
         </header>
 
-        <main className="flex-1 lg:overflow-y-auto p-4 sm:p-6 w-full no-print">
-          <div className="max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 lg:overflow-y-auto px-3 py-3 sm:p-6 w-full min-w-0 overflow-x-clip no-print">
+          <div className="max-w-[1600px] w-full min-w-0 mx-auto">
           {!storesLoaded ? (
             <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
               Loading your workspaces...
