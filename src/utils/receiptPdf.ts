@@ -149,7 +149,7 @@ function renderReceiptIntoDoc(
     y += lineH + 1;
   }
   drawKeyValue(isProforma ? 'Bill Ref' : 'Invoice', sale.invoiceNumber, true);
-  drawKeyValue('Date', formatDateTime(sale.createdAt));
+  drawKeyValue('Date', formatDateTime(sale.createdAt ?? new Date()));
 
   if (store.businessType === 'restaurant') {
     const tokenLabel = formatDailyToken(sale.tokenNumber);

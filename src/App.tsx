@@ -76,6 +76,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import type { NewStorePayload } from './components/StoreOnboardingModal';
+import { clearUserWarmCache, readWarmCache, writeWarmCache } from './utils/localCache';
 
 const AuthScreen = lazy(() =>
   import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen }))
@@ -193,6 +194,16 @@ function POSWorkspace() {
 
   useEffect(() => {
     initKitchenAudioUnlock();
+    // Preload primary POS view chunk immediately in parallel with Firebase Auth
+    if (typeof window !== 'undefined') {
+      const urlWaiter = new URLSearchParams(window.location.search).get('mode') === 'waiter';
+      const storedWaiter = window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
+      if (urlWaiter || storedWaiter) {
+        void import('./components/WaiterOrderView');
+      } else {
+        void import('./components/BillingView');
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -313,16 +324,22 @@ function POSWorkspace() {
         // Handled via normal auth state listener
       });
 
+    let lastUid: string | null = null;
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (nextUser) {
+        lastUid = nextUser.uid;
         if (typeof window !== 'undefined') {
           const urlWaiter = new URLSearchParams(window.location.search).get('mode') === 'waiter';
           const storedWaiter = window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
           setPreferWaiterMode(urlWaiter || storedWaiter);
         }
       } else {
+        if (lastUid) {
+          clearUserWarmCache(lastUid);
+          lastUid = null;
+        }
         setStores([]);
         setStoresLoaded(false);
         setActiveStoreId(null);
@@ -356,13 +373,29 @@ function POSWorkspace() {
     return () => unsub();
   }, []);
 
-  // Subscribe to owner's stores
+  // Subscribe to owner's stores (with instant warm-cache hydration)
   useEffect(() => {
     if (!authReady || !user) return;
+
+    const cachedStores = readWarmCache<StoreConfig[]>(`${user.uid}_stores`);
+    if (cachedStores && cachedStores.length > 0) {
+      setStores(cachedStores);
+      setStoresLoaded(true);
+      const savedId = window.localStorage.getItem('bazaarflow_active_store');
+      setActiveStoreId((prev) => {
+        if (prev && cachedStores.some((s) => s.id === prev)) return prev;
+        if (savedId && cachedStores.some((s) => s.id === savedId)) return savedId;
+        return cachedStores[0]?.id ?? null;
+      });
+    }
+
     const storesQuery = query(collection(db, 'stores'), where('ownerId', '==', user.uid));
     const unsub = onSnapshot(
       storesQuery,
       (snap) => {
+        if (snap.metadata.fromCache && snap.empty && cachedStores && cachedStores.length > 0) {
+          return;
+        }
         reportCollectionPendingWrites(
           'stores',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
@@ -374,6 +407,7 @@ function POSWorkspace() {
         list.sort((a, b) => a.name.localeCompare(b.name));
         setStores(list);
         setStoresLoaded(true);
+        window.setTimeout(() => writeWarmCache(`${user.uid}_stores`, list), 0);
 
         const savedId = window.localStorage.getItem('bazaarflow_active_store');
         setActiveStoreId((prev) => {
@@ -402,6 +436,12 @@ function POSWorkspace() {
       return;
     }
 
+    const cachedGrants = readWarmCache<WaiterAccess[]>(`${user.uid}_waiterGrants`);
+    if (cachedGrants) {
+      setWaiterGrants(cachedGrants.filter((g) => g.active));
+      setWaiterGrantsLoaded(true);
+    }
+
     const grantsQuery = query(
       collection(db, 'waiterAccess'),
       where('waiterEmail', '==', emailLower)
@@ -417,10 +457,13 @@ function POSWorkspace() {
           .filter((g) => g.active);
         setWaiterGrants(list);
         setWaiterGrantsLoaded(true);
+        window.setTimeout(() => writeWarmCache(`${user.uid}_waiterGrants`, list), 0);
       },
       () => {
-        setWaiterGrants([]);
-        setWaiterGrantsLoaded(true);
+        if (!cachedGrants) {
+          setWaiterGrants([]);
+          setWaiterGrantsLoaded(true);
+        }
       }
     );
     return () => unsub();
@@ -543,7 +586,7 @@ function POSWorkspace() {
 
   // Subscribe to store, menu products, live tables, and kitchen KOT status in standalone Waiter Mobile Mode
   useEffect(() => {
-    if (!isStandaloneWaiterMode || !waiterMemberReady || !activeWaiterGrant) {
+    if (!isStandaloneWaiterMode || !waiterMemberReady || !activeWaiterGrant || !user) {
       setWaiterStore(null);
       setWaiterProducts([]);
       setWaiterTables([]);
@@ -554,6 +597,21 @@ function POSWorkspace() {
     }
 
     const storeId = activeWaiterGrant.storeId;
+    const wPrefix = `${user.uid}_w_${storeId}`;
+    const cachedWStore = readWarmCache<StoreConfig>(`${wPrefix}_store`);
+    const cachedWProducts = readWarmCache<Product[]>(`${wPrefix}_products`);
+    const cachedWTables = readWarmCache<TableSession[]>(`${wPrefix}_tables`);
+    const cachedWKot = readWarmCache<KotTicket[]>(`${wPrefix}_kotQueue`);
+
+    if (cachedWStore) {
+      setWaiterStore(cachedWStore);
+      document.documentElement.style.setProperty('--brand-primary', cachedWStore.primaryColor);
+      document.documentElement.style.setProperty('--brand-accent', cachedWStore.accentColor);
+    }
+    if (cachedWProducts) setWaiterProducts(cachedWProducts);
+    if (cachedWTables) setWaiterTables(cachedWTables);
+    if (cachedWKot) setWaiterKotTickets(cachedWKot);
+
     const productsPath = `stores/${storeId}/products`;
     const tablesPath = `stores/${storeId}/tables`;
     const kotQueuePath = `stores/${storeId}/kotQueue`;
@@ -572,7 +630,8 @@ function POSWorkspace() {
           setWaiterStore(cfg);
           document.documentElement.style.setProperty('--brand-primary', cfg.primaryColor);
           document.documentElement.style.setProperty('--brand-accent', cfg.accentColor);
-        } else {
+          window.setTimeout(() => writeWarmCache(`${wPrefix}_store`, cfg), 0);
+        } else if (!snap.metadata.fromCache || !cachedWStore) {
           setWaiterStore(null);
         }
       },
@@ -586,6 +645,9 @@ function POSWorkspace() {
     const unsubProducts = onSnapshot(
       query(collection(db, productsPath), where('storeId', '==', storeId)),
       (snap) => {
+        if (snap.metadata.fromCache && snap.empty && cachedWProducts && cachedWProducts.length > 0) {
+          return;
+        }
         reportCollectionPendingWrites(
           'waiter_products',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
@@ -596,6 +658,7 @@ function POSWorkspace() {
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setWaiterProducts(list);
+        window.setTimeout(() => writeWarmCache(`${wPrefix}_products`, list), 0);
       },
       (err) => {
         setWaiterSyncError(
@@ -617,6 +680,7 @@ function POSWorkspace() {
         }));
         list.sort((a, b) => Number(a.tableNumber) - Number(b.tableNumber));
         setWaiterTables(list);
+        window.setTimeout(() => writeWarmCache(`${wPrefix}_tables`, list), 0);
       },
       (err) => {
         setWaiterSyncError(
@@ -637,6 +701,7 @@ function POSWorkspace() {
           ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
         }));
         setWaiterKotTickets(list);
+        window.setTimeout(() => writeWarmCache(`${wPrefix}_kotQueue`, list), 0);
 
         const readyIds = new Set(
           list
@@ -677,7 +742,7 @@ function POSWorkspace() {
       unsubTables();
       unsubKotQueue();
     };
-  }, [isStandaloneWaiterMode, waiterMemberReady, activeWaiterGrant]);
+  }, [isStandaloneWaiterMode, waiterMemberReady, activeWaiterGrant, user]);
 
   const activeStore = useMemo(
     () => stores.find((s) => s.id === activeStoreId) ?? null,
@@ -704,29 +769,29 @@ function POSWorkspace() {
 
   const activeStoreBusinessType = activeStore?.businessType ?? null;
 
-  // Subscribe to core active store collections (products, sales, employees)
+  // Subscribe to core active store collections (products, employees) with instant warm-cache hydration
   useEffect(() => {
     if (!user || !activeStoreId || isStandaloneWaiterMode) {
       setProducts([]);
-      setSales([]);
       setEmployees([]);
-      setRecentWaiterBills([]);
-      salesHydratedRef.current = false;
-      seenWaiterBillIdsRef.current.clear();
       return;
     }
 
-    salesHydratedRef.current = false;
-    seenWaiterBillIdsRef.current.clear();
-    setRecentWaiterBills([]);
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedProducts = readWarmCache<Product[]>(`${cachePrefix}_products`);
+    const cachedEmployees = readWarmCache<Employee[]>(`${cachePrefix}_employees`);
+    if (cachedProducts) setProducts(cachedProducts);
+    if (cachedEmployees) setEmployees(cachedEmployees);
 
     const productsPath = `stores/${activeStoreId}/products`;
-    const salesPath = `stores/${activeStoreId}/sales`;
     const employeesPath = `stores/${activeStoreId}/employees`;
 
     const unsubProducts = onSnapshot(
       query(collection(db, productsPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        if (snap.metadata.fromCache && snap.empty && cachedProducts && cachedProducts.length > 0) {
+          return;
+        }
         reportCollectionPendingWrites(
           'products',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
@@ -737,57 +802,17 @@ function POSWorkspace() {
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setProducts(list);
+        window.setTimeout(() => writeWarmCache(`${cachePrefix}_products`, list), 0);
       },
       (err) => reportSnapshotError(err, OperationType.LIST, productsPath)
-    );
-
-    const unsubSales = onSnapshot(
-      query(collection(db, salesPath), where('ownerId', '==', user.uid)),
-      (snap) => {
-        reportCollectionPendingWrites(
-          'sales',
-          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
-        );
-        const list: Sale[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Sale, 'id'>),
-        }));
-        list.sort((a, b) => {
-          const tA = a.createdAt?.toMillis?.() ?? 0;
-          const tB = b.createdAt?.toMillis?.() ?? 0;
-          return tB - tA;
-        });
-        setSales(list);
-
-        // Live Bell & Alert on Counter Laptop whenever a Waiter clears a Table Bill from Mobile
-        const waiterBills = list.filter(
-          (s) => s.settledBy === 'waiter_mobile' && s.status === 'completed'
-        );
-        if (!salesHydratedRef.current) {
-          waiterBills.forEach((s) => seenWaiterBillIdsRef.current.add(s.id));
-          salesHydratedRef.current = true;
-        } else {
-          const newlyCleared: Sale[] = [];
-          for (const s of waiterBills) {
-            if (!seenWaiterBillIdsRef.current.has(s.id)) {
-              seenWaiterBillIdsRef.current.add(s.id);
-              newlyCleared.push(s);
-            }
-          }
-          if (newlyCleared.length > 0) {
-            setRecentWaiterBills((prev) => [...newlyCleared, ...prev].slice(0, 10));
-            if (kotSoundEnabledRef.current) {
-              void playBillClearedChime();
-            }
-          }
-        }
-      },
-      (err) => reportSnapshotError(err, OperationType.LIST, salesPath)
     );
 
     const unsubEmployees = onSnapshot(
       query(collection(db, employeesPath), where('ownerId', '==', user.uid)),
       (snap) => {
+        if (snap.metadata.fromCache && snap.empty && cachedEmployees && cachedEmployees.length > 0) {
+          return;
+        }
         reportCollectionPendingWrites(
           'employees',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
@@ -798,19 +823,116 @@ function POSWorkspace() {
         }));
         list.sort((a, b) => a.name.localeCompare(b.name));
         setEmployees(list);
+        window.setTimeout(() => writeWarmCache(`${cachePrefix}_employees`, list), 0);
       },
       (err) => reportSnapshotError(err, OperationType.LIST, employeesPath)
     );
 
     return () => {
       reportCollectionPendingWrites('products', 0);
-      reportCollectionPendingWrites('sales', 0);
       reportCollectionPendingWrites('employees', 0);
       unsubProducts();
-      unsubSales();
       unsubEmployees();
     };
   }, [user, activeStoreId, isStandaloneWaiterMode]);
+
+  // Subscribe to sales ledger — defer slightly when booting on POS Billing so products & tables load at full speed
+  const salesNeededImmediately =
+    activeTab === 'sales' || activeTab === 'analytics' || activeTab === 'employees';
+
+  useEffect(() => {
+    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+      setSales([]);
+      setRecentWaiterBills([]);
+      salesHydratedRef.current = false;
+      seenWaiterBillIdsRef.current.clear();
+      return;
+    }
+
+    salesHydratedRef.current = false;
+    seenWaiterBillIdsRef.current.clear();
+    setRecentWaiterBills([]);
+
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedRecentSales = readWarmCache<Sale[]>(`${cachePrefix}_recentSales`);
+    if (cachedRecentSales) {
+      setSales(cachedRecentSales);
+    }
+
+    let unsubSales: (() => void) | null = null;
+    let delayTimer: number | null = null;
+    let disposed = false;
+
+    const attachSalesListener = () => {
+      if (disposed) return;
+      const salesPath = `stores/${activeStoreId}/sales`;
+      unsubSales = onSnapshot(
+        query(collection(db, salesPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedRecentSales &&
+            cachedRecentSales.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'sales',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: Sale[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Sale, 'id'>),
+          }));
+          list.sort((a, b) => {
+            const tA = a.createdAt?.toMillis?.() ?? 0;
+            const tB = b.createdAt?.toMillis?.() ?? 0;
+            return tB - tA;
+          });
+          setSales(list);
+          window.setTimeout(() => writeWarmCache(`${cachePrefix}_recentSales`, list.slice(0, 60)), 0);
+
+          // Live Bell & Alert on Counter Laptop whenever a Waiter clears a Table Bill from Mobile
+          const waiterBills = list.filter(
+            (s) => s.settledBy === 'waiter_mobile' && s.status === 'completed'
+          );
+          if (!salesHydratedRef.current) {
+            waiterBills.forEach((s) => seenWaiterBillIdsRef.current.add(s.id));
+            salesHydratedRef.current = true;
+          } else {
+            const newlyCleared: Sale[] = [];
+            for (const s of waiterBills) {
+              if (!seenWaiterBillIdsRef.current.has(s.id)) {
+                seenWaiterBillIdsRef.current.add(s.id);
+                newlyCleared.push(s);
+              }
+            }
+            if (newlyCleared.length > 0) {
+              setRecentWaiterBills((prev) => [...newlyCleared, ...prev].slice(0, 10));
+              if (kotSoundEnabledRef.current) {
+                void playBillClearedChime();
+              }
+            }
+          }
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, salesPath)
+      );
+    };
+
+    if (salesNeededImmediately) {
+      attachSalesListener();
+    } else {
+      delayTimer = window.setTimeout(attachSalesListener, 1100);
+    }
+
+    return () => {
+      disposed = true;
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
+      reportCollectionPendingWrites('sales', 0);
+      unsubSales?.();
+    };
+  }, [user, activeStoreId, isStandaloneWaiterMode, salesNeededImmediately]);
 
   // Subscribe to tables & kotQueue ONLY when active store is a restaurant
   useEffect(() => {
@@ -829,6 +951,12 @@ function POSWorkspace() {
       autoDispatchedKotIdsRef.current.clear();
       return;
     }
+
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedTables = readWarmCache<TableSession[]>(`${cachePrefix}_tables`);
+    const cachedKots = readWarmCache<KotTicket[]>(`${cachePrefix}_kotQueue`);
+    if (cachedTables) setTableSessions(cachedTables);
+    if (cachedKots) setKotTickets(cachedKots);
 
     kotHydratedRef.current = false;
     seenPendingKotIdsRef.current.clear();
@@ -852,6 +980,7 @@ function POSWorkspace() {
         }));
         list.sort((a, b) => Number(a.tableNumber) - Number(b.tableNumber));
         setTableSessions(list);
+        window.setTimeout(() => writeWarmCache(`${cachePrefix}_tables`, list), 0);
       },
       (err) => reportSnapshotError(err, OperationType.LIST, tablesPath)
     );
@@ -868,6 +997,7 @@ function POSWorkspace() {
           ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
         }));
         setKotTickets(list);
+        window.setTimeout(() => writeWarmCache(`${cachePrefix}_kotQueue`, list), 0);
 
         const pendingList = list.filter((t) => t.status === 'pending');
         if (!kotHydratedRef.current) {
@@ -1581,7 +1711,10 @@ function POSWorkspace() {
             </button>
             <button
               type="button"
-              onClick={() => void signOut(auth)}
+              onClick={() => {
+                if (user?.uid) clearUserWarmCache(user.uid);
+                void signOut(auth);
+              }}
               className="rounded-lg p-2 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               title="Sign out"
               aria-label="Sign out"
@@ -1595,7 +1728,7 @@ function POSWorkspace() {
   );
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden print:h-auto print:overflow-visible bg-slate-50 dark:bg-slate-950 flex w-full max-w-full overflow-x-clip">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden print:block print:min-h-0 print:h-auto print:overflow-visible bg-slate-50 dark:bg-slate-950 flex w-full max-w-full overflow-x-clip">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 h-full border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 no-print">
         {renderSidebarContent()}
@@ -1620,7 +1753,7 @@ function POSWorkspace() {
       )}
 
       {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0 w-full lg:h-full lg:overflow-hidden print:h-auto print:overflow-visible overflow-x-clip">
+      <div className="flex-1 flex flex-col min-w-0 w-full lg:h-full lg:overflow-hidden print:h-auto print:overflow-visible overflow-x-clip no-print">
         <header className="sticky top-0 lg:static shrink-0 z-20 h-14 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 min-w-0 no-print">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button

@@ -30,6 +30,7 @@ function createFirestoreInstance(): Firestore {
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
+        experimentalAutoDetectLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -146,7 +147,11 @@ export async function commitFirestoreWrite(
   }
 ): Promise<OfflineCommitResult> {
   const isBrowserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-  const timeoutMs = isBrowserOffline ? 140 : options?.graceMs ?? 1800;
+  const timeoutMs = isBrowserOffline
+    ? 80
+    : degradedOffline
+    ? Math.min(options?.graceMs ?? 300, 300)
+    : options?.graceMs ?? 750;
 
   let settled = false;
   let queuedAsOffline = false;
@@ -301,6 +306,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -310,4 +316,8 @@ async function testConnection() {
   }
 }
 
-void testConnection();
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testConnection();
+  }, 3000);
+}

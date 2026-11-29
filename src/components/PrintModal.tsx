@@ -133,9 +133,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [pdfBusy, setPdfBusy] = useState<boolean>(false);
   const [pdfNotice, setPdfNotice] = useState<{ filename: string; mode: 'shared' | 'downloaded' } | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const [printBlockedNotice, setPrintBlockedNotice] = useState<string | null>(null);
   const autoPrintedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
+    setPrintBlockedNotice(null);
     if (job && job.type === 'receipt') {
       setWhatsappPhone(job.sale.customerPhone || '');
       setPdfNotice(null);
@@ -176,11 +178,80 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
   if (!job) return null;
 
-  const handlePrint = () => {
+  const handlePrint = async () => {
+    setPrintBlockedNotice(null);
     if (job.type === 'kot' && job.kotId && onMarkKotPrinted) {
       onMarkKotPrinted(job.kotId);
     }
-    window.print();
+
+    let printEventFired = false;
+    const onBeforePrint = () => {
+      printEventFired = true;
+    };
+    window.addEventListener('beforeprint', onBeforePrint, { once: true });
+
+    const startedAt = Date.now();
+    try {
+      window.print();
+    } catch {
+      // Blocked or unsupported in embedded webview/iframe
+    }
+    const syncElapsed = Date.now() - startedAt;
+
+    if (printEventFired || syncElapsed > 150) {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      return;
+    }
+
+    // Give async print dialogs (Android/iOS/Chromium print preview) a moment to fire beforeprint
+    await new Promise((resolve) => window.setTimeout(resolve, 260));
+    if (printEventFired) {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      return;
+    }
+
+    // Secondary legacy print trigger check
+    try {
+      const execTriggered = document.execCommand?.('print', false);
+      if (execTriggered) {
+        await new Promise((resolve) => window.setTimeout(resolve, 120));
+      }
+    } catch {
+      // Ignore unsupported execCommand
+    }
+    window.removeEventListener('beforeprint', onBeforePrint);
+
+    if (printEventFired) return;
+
+    // Native print dialog was blocked by sandboxed iframe / WebView — fall back cleanly
+    if (job.type === 'receipt') {
+      setPdfBusy(true);
+      setPdfError(null);
+      try {
+        const { generateReceiptPdfFile, triggerPdfDownload } = await import('../utils/receiptPdf');
+        const { blob, filename } = await generateReceiptPdfFile(
+          job.sale,
+          store,
+          paperWidth,
+          !!job.isProforma
+        );
+        triggerPdfDownload(blob, filename);
+        setPdfNotice({ filename, mode: 'downloaded' });
+        setPrintBlockedNotice(
+          `Direct print is blocked in this preview/app view — invoice PDF (${filename}) downloaded so you can print or open it.`
+        );
+      } catch {
+        setPrintBlockedNotice(
+          'Direct print is blocked in this preview window. Open the app in a standalone browser tab to print.'
+        );
+      } finally {
+        setPdfBusy(false);
+      }
+    } else {
+      setPrintBlockedNotice(
+        'Direct print is blocked in this embedded preview. Open the Shared App URL directly in Chrome or Edge to print.'
+      );
+    }
   };
 
   const isProformaReceipt = job.type === 'receipt' && !!job.isProforma;
@@ -799,7 +870,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
+      className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs print:backdrop-blur-none p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
       role="dialog"
       aria-modal="true"
     >
@@ -836,8 +907,9 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handlePrint}
-              className="inline-flex items-center gap-2 rounded-lg brand-bg px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={pdfBusy}
+              onClick={() => void handlePrint()}
+              className="inline-flex items-center gap-2 rounded-lg brand-bg px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
             >
               <Printer className="w-4 h-4" />
               <span>
@@ -860,6 +932,12 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             </button>
           </div>
         </div>
+
+        {printBlockedNotice && (
+          <div className="border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200 no-print">
+            {printBlockedNotice}
+          </div>
+        )}
 
         {/* WhatsApp PDF Bill Share Bar (Receipt Print Screen Only) */}
         {job.type === 'receipt' && (
