@@ -32,6 +32,7 @@ interface KitchenKotQueueViewProps {
   onUpdateKitchenStatus: (ticketId: string, nextStatus: KotKitchenStatus) => Promise<void>;
   onClearPrinted: () => Promise<void>;
   onTestBell: () => Promise<boolean> | void;
+  allowClearHistory?: boolean;
 }
 
 const KIND_LABELS: Record<KotTicket['ticketKind'], { label: string; className: string }> = {
@@ -89,6 +90,7 @@ export const KitchenKotQueueView: React.FC<KitchenKotQueueViewProps> = ({
   onUpdateKitchenStatus,
   onClearPrinted,
   onTestBell,
+  allowClearHistory = true,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
@@ -647,15 +649,17 @@ export const KitchenKotQueueView: React.FC<KitchenKotQueueViewProps> = ({
             <h3 className="text-sm font-bold font-display text-slate-900 dark:text-slate-100">
               Served &amp; Printed KOT History ({servedHistoryTickets.length})
             </h3>
-            <button
-              type="button"
-              disabled={clearing}
-              onClick={() => void handleClear()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>{clearing ? 'Clearing...' : 'Clear History'}</span>
-            </button>
+            {allowClearHistory && (
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={() => void handleClear()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{clearing ? 'Clearing...' : 'Clear History'}</span>
+              </button>
+            )}
           </div>
 
           <div className="overflow-x-auto">

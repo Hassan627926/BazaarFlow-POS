@@ -21,6 +21,7 @@ import {
   type CustomerLedgerEntry,
   type Employee,
   type ExpensePaymentMethod,
+  type LockedEmployeeInfo,
   type PrintJob,
   type StoreConfig,
 } from '../types';
@@ -39,6 +40,7 @@ interface CustomerUdhaarViewProps {
   customerLedger: CustomerLedgerEntry[];
   employees: Employee[];
   ownerId: string;
+  lockedEmployee?: LockedEmployeeInfo | null;
   onPrintJob: (job: PrintJob) => void;
 }
 
@@ -62,6 +64,7 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
   customerLedger,
   employees,
   ownerId,
+  lockedEmployee = null,
   onPrintJob,
 }) => {
   const todayKey = getTodayDateKey();
@@ -330,7 +333,7 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
     setPayAmountInput(bal > 0 ? String(bal) : '');
     setPayMethod('cash');
     setPayDateKey(todayKey);
-    setPayEmployeeId('');
+    setPayEmployeeId(lockedEmployee?.id ?? '');
     setPayNote('');
     setPayError(null);
   };
@@ -366,7 +369,9 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
     const safePaid = Math.min(currentBalance, parsedPayAmount);
     const nextBalance = Math.max(0, Number((currentBalance - safePaid).toFixed(2)));
     const nextTotalPaid = Number(((payCustomer.totalCreditPaid ?? 0) + safePaid).toFixed(2));
-    const selectedEmp = activeEmployees.find((e) => e.id === payEmployeeId) ?? null;
+    const selectedEmp = lockedEmployee
+      ? lockedEmployee
+      : activeEmployees.find((e) => e.id === payEmployeeId) ?? null;
     const cleanNote = (payNote.trim() || 'Udhaar payment received (Wasooli)').slice(
       0,
       BLUEPRINT_LIMITS.LEDGER_NOTE_MAX
@@ -1019,18 +1024,24 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Received By (Staff)
                   </label>
-                  <select
-                    value={payEmployeeId}
-                    onChange={(e) => setPayEmployeeId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="">Owner / Counter</option>
-                    {activeEmployees.map((emp) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.name}
-                      </option>
-                    ))}
-                  </select>
+                  {lockedEmployee ? (
+                    <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      {lockedEmployee.name} (Cashier)
+                    </div>
+                  ) : (
+                    <select
+                      value={payEmployeeId}
+                      onChange={(e) => setPayEmployeeId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Owner / Counter</option>
+                      {activeEmployees.map((emp) => (
+                        <option key={emp.id} value={emp.id}>
+                          {emp.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               </div>
 

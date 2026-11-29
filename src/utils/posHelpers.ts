@@ -400,27 +400,32 @@ export function exportDailySummaryCSV(
   triggerCsvDownload(`${slug}-daily-summary-${dateKey}.csv`, rows);
 }
 
-export function exportSalesLedgerCSV(store: StoreConfig, sales: Sale[]): void {
+export function exportSalesLedgerCSV(
+  store: StoreConfig,
+  sales: Sale[],
+  options?: { hideProfit?: boolean }
+): void {
+  const hideProfit = Boolean(options?.hideProfit);
+  const headers = [
+    'Date',
+    'Invoice #',
+    'Token #',
+    'Status',
+    'Order Type',
+    'Table / Customer',
+    'Handled By (Staff)',
+    'Items Count',
+    'Payment Method',
+    'Subtotal',
+    'Discount',
+    'Service Charge',
+    'Delivery Fee',
+    'Tax',
+    'Total',
+    ...(hideProfit ? [] : ['Cost', 'Profit']),
+  ];
   const rows: (string | number)[][] = [
-    [
-      'Date',
-      'Invoice #',
-      'Token #',
-      'Status',
-      'Order Type',
-      'Table / Customer',
-      'Handled By (Staff)',
-      'Items Count',
-      'Payment Method',
-      'Subtotal',
-      'Discount',
-      'Service Charge',
-      'Delivery Fee',
-      'Tax',
-      'Total',
-      'Cost',
-      'Profit',
-    ],
+    headers,
     ...sales.map((s) => [
       s.dateKey,
       s.invoiceNumber,
@@ -437,8 +442,7 @@ export function exportSalesLedgerCSV(store: StoreConfig, sales: Sale[]): void {
       (s.deliveryFee ?? 0).toFixed(2),
       s.taxAmount.toFixed(2),
       s.total.toFixed(2),
-      s.totalCost.toFixed(2),
-      s.profit.toFixed(2),
+      ...(hideProfit ? [] : [s.totalCost.toFixed(2), s.profit.toFixed(2)]),
     ]),
   ];
   const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');

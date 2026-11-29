@@ -37,6 +37,7 @@ import {
   type ExpensePaymentMethod,
   type KotKitchenStatus,
   type KotTicket,
+  type LockedEmployeeInfo,
   type OrderType,
   type PaymentMethod,
   type PrintJob,
@@ -70,6 +71,7 @@ interface BillingViewProps {
   customers: Customer[];
   employees: Employee[];
   ownerId: string;
+  lockedEmployee?: LockedEmployeeInfo | null;
   onPrintJob: (job: PrintJob) => void;
   onUpdateKitchenStatus?: (kotId: string, nextStatus: KotKitchenStatus) => Promise<void>;
   onGoToInventory: () => void;
@@ -151,6 +153,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   customers,
   employees,
   ownerId,
+  lockedEmployee = null,
   onPrintJob,
   onUpdateKitchenStatus,
   onGoToInventory,
@@ -182,7 +185,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [creditInitialMethod, setCreditInitialMethod] = useState<ExpensePaymentMethod>('cash');
   const [orderType, setOrderType] = useState<OrderType>(isRetail ? 'retail' : 'dine_in');
   const [tableNumber, setTableNumber] = useState<string>('');
-  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('');
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>(() => lockedEmployee?.id ?? '');
   const [customerName, setCustomerName] = useState<string>('');
   const [customerPhone, setCustomerPhone] = useState<string>('');
   const [customerAddress, setCustomerAddress] = useState<string>('');
@@ -260,6 +263,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
   }, [store.id, store.taxRate]);
 
   useEffect(() => {
+    if (lockedEmployee && !selectedEmployeeId) {
+      setSelectedEmployeeId(lockedEmployee.id);
+    }
+  }, [lockedEmployee, selectedEmployeeId]);
+
+  useEffect(() => {
     if (isRetail) {
       setServiceChargeRateInput('0');
       setDeliveryFeeInput('0');
@@ -325,13 +334,21 @@ export const BillingView: React.FC<BillingViewProps> = ({
     [employees, selectedEmployeeId]
   );
 
-  const resolvedEmployeeId = selectedEmployee
+  const resolvedEmployeeId = lockedEmployee
+    ? activeTableSession?.employeeId && selectedEmployeeId === activeTableSession.employeeId
+      ? activeTableSession.employeeId
+      : lockedEmployee.id
+    : selectedEmployee
     ? selectedEmployee.id
     : activeTableSession?.employeeId && selectedEmployeeId === activeTableSession.employeeId
     ? activeTableSession.employeeId
     : '';
 
-  const resolvedEmployeeName = selectedEmployee
+  const resolvedEmployeeName = lockedEmployee
+    ? activeTableSession?.employeeId && selectedEmployeeId === activeTableSession.employeeId
+      ? activeTableSession.employeeName || lockedEmployee.name
+      : lockedEmployee.name
+    : selectedEmployee
     ? selectedEmployee.name
     : activeTableSession?.employeeId && selectedEmployeeId === activeTableSession.employeeId
     ? activeTableSession.employeeName || ''
@@ -428,10 +445,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const existing = tableSessionMap.get(nextTable);
     if (existing) {
       setCustomerName(existing.customerName || '');
-      setSelectedEmployeeId(existing.employeeId || '');
+      setSelectedEmployeeId(existing.employeeId || lockedEmployee?.id || '');
     } else {
       setCustomerName('');
-      setSelectedEmployeeId('');
+      setSelectedEmployeeId(lockedEmployee?.id ?? '');
     }
   };
 
@@ -453,7 +470,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setCheckoutError(null);
     if (activeTableSession) {
       setCustomerName(activeTableSession.customerName || '');
-      setSelectedEmployeeId(activeTableSession.employeeId || '');
+      setSelectedEmployeeId(activeTableSession.employeeId || lockedEmployee?.id || '');
     }
   };
 
@@ -884,7 +901,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setEditTableItems([]);
     if (!keepTable) {
       setTableNumber('');
-      setSelectedEmployeeId('');
+      setSelectedEmployeeId(lockedEmployee?.id ?? '');
       setCustomerName('');
       setCustomerPhone('');
       setCustomerAddress('');
@@ -2749,54 +2766,80 @@ export const BillingView: React.FC<BillingViewProps> = ({
           />
         )}
 
-        {/* HANDLED BY (EMPLOYEE) DROPDOWN FOR STAFF ACCOUNTABILITY */}
+        {/* HANDLED BY (EMPLOYEE) DROPDOWN / COUNTER LOCK FOR STAFF ACCOUNTABILITY */}
         <div className="pt-1 border-t border-slate-200/80 dark:border-slate-800/80">
-          <div className="flex items-center justify-between gap-2 mb-1">
-            <label
-              htmlFor="pos-employee-select"
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-400"
-            >
-              <UserCheck className="w-3 h-3 text-slate-400" />
-              <span>
-                Handled By (Employee)
-                {!isRetail && orderType === 'dine_in' && activeEmployees.length > 0 ? ' *' : ''}
-              </span>
-            </label>
-            <button
-              type="button"
-              onClick={onGoToEmployees}
-              className="text-[11px] font-semibold brand-text hover:underline cursor-pointer"
-            >
-              {activeEmployees.length === 0 ? '+ Add Staff' : 'Manage Staff'}
-            </button>
-          </div>
-          <select
-            id="pos-employee-select"
-            value={selectedEmployeeId}
-            onChange={(e) => {
-              setSelectedEmployeeId(e.target.value);
-              setCheckoutError(null);
-            }}
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
-          >
-            <option value="">
-              {activeEmployees.length === 0
-                ? '-- No staff added yet (click + Add Staff) --'
-                : '-- Select Employee --'}
-            </option>
-            {selectedEmployeeId &&
-              !activeEmployees.some((e) => e.id === selectedEmployeeId) &&
-              resolvedEmployeeName && (
-                <option value={selectedEmployeeId}>
-                  {resolvedEmployeeName} (Inactive)
+          {lockedEmployee ? (
+            <>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  <UserCheck className="w-3 h-3 text-teal-600 dark:text-teal-400" />
+                  <span>Handled By (Counter Cashier)</span>
+                </span>
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-teal-700 dark:text-teal-400">
+                  Locked
+                </span>
+              </div>
+              <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/70 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center justify-between gap-2">
+                <span className="truncate">{resolvedEmployeeName || lockedEmployee.name}</span>
+                {activeTableSession?.employeeId &&
+                  activeTableSession.employeeId !== lockedEmployee.id &&
+                  activeTableSession.employeeName && (
+                    <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400 shrink-0">
+                      (Table Waiter)
+                    </span>
+                  )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="pos-employee-select"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                >
+                  <UserCheck className="w-3 h-3 text-slate-400" />
+                  <span>
+                    Handled By (Employee)
+                    {!isRetail && orderType === 'dine_in' && activeEmployees.length > 0 ? ' *' : ''}
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={onGoToEmployees}
+                  className="text-[11px] font-semibold brand-text hover:underline cursor-pointer"
+                >
+                  {activeEmployees.length === 0 ? '+ Add Staff' : 'Manage Staff'}
+                </button>
+              </div>
+              <select
+                id="pos-employee-select"
+                value={selectedEmployeeId}
+                onChange={(e) => {
+                  setSelectedEmployeeId(e.target.value);
+                  setCheckoutError(null);
+                }}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
+              >
+                <option value="">
+                  {activeEmployees.length === 0
+                    ? '-- No staff added yet (click + Add Staff) --'
+                    : '-- Select Employee --'}
                 </option>
-              )}
-            {activeEmployees.map((emp) => (
-              <option key={emp.id} value={emp.id}>
-                {emp.name} — {emp.role}
-              </option>
-            ))}
-          </select>
+                {selectedEmployeeId &&
+                  !activeEmployees.some((e) => e.id === selectedEmployeeId) &&
+                  resolvedEmployeeName && (
+                    <option value={selectedEmployeeId}>
+                      {resolvedEmployeeName} (Inactive)
+                    </option>
+                  )}
+                {activeEmployees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.name} — {emp.role}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
         </div>
       </div>
 

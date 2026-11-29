@@ -38,7 +38,7 @@ import { PublicStorefrontSections } from './PublicStorefrontSections';
 interface AuthScreenProps {
   darkMode?: boolean;
   onToggleDarkMode?: () => void;
-  onSignedIn?: (user: User, mode: 'owner' | 'waiter') => void;
+  onSignedIn?: (user: User, mode: 'owner' | 'counter' | 'waiter') => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
@@ -60,13 +60,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedPlanInterest, setSelectedPlanInterest] = useState<PlanTier | null>(null);
   const { isInstallable, isIOS, install } = usePWAInstall();
-  const [loginMode, setLoginMode] = useState<'owner' | 'waiter'>(() => {
+  const [loginMode, setLoginMode] = useState<'owner' | 'counter' | 'waiter'>(() => {
     if (typeof window === 'undefined') return 'owner';
-    if (new URLSearchParams(window.location.search).get('mode') === 'waiter') return 'waiter';
-    return window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter' ? 'waiter' : 'owner';
+    const qMode = new URLSearchParams(window.location.search).get('mode');
+    if (qMode === 'waiter') return 'waiter';
+    if (qMode === 'counter') return 'counter';
+    const saved = window.sessionStorage.getItem('bazaarflow_login_mode');
+    if (saved === 'waiter' || saved === 'counter') return saved;
+    return 'owner';
   });
 
-  const focusPortal = (mode: 'owner' | 'waiter', action: 'signin' | 'signup', planTier?: PlanTier) => {
+  const focusPortal = (
+    mode: 'owner' | 'counter' | 'waiter',
+    action: 'signin' | 'signup',
+    planTier?: PlanTier
+  ) => {
     handleSelectLoginMode(mode);
     if (mode === 'owner') {
       handleSelectAuthAction(action);
@@ -92,9 +100,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     document.getElementById('download')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const handleSelectLoginMode = (mode: 'owner' | 'waiter') => {
+  const handleSelectLoginMode = (mode: 'owner' | 'counter' | 'waiter') => {
     setLoginMode(mode);
-    if (mode === 'waiter') {
+    if (mode !== 'owner') {
       setAuthAction('signin');
     }
     setError(null);
@@ -187,7 +195,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         message:
           loginMode === 'waiter'
             ? 'Incorrect waiter email or password. Confirm your credentials with your restaurant owner.'
-            : 'Incorrect email or password. If you do not have an account yet, switch to Create Account or use Google Sign-In.',
+            : loginMode === 'counter'
+              ? 'Incorrect cashier email or password. Confirm your Counter POS credentials with your store owner.'
+              : 'Incorrect email or password. If you do not have an account yet, switch to Create Account or use Google Sign-In.',
       };
     }
     if (code === 'auth/too-many-requests') {
@@ -488,30 +498,42 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         <div id="portal" className="lg:col-span-5 order-first lg:order-last">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-7">
-            {/* Owner vs Waiter Login Mode Switch */}
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 mb-5">
+            {/* Owner vs Counter POS vs Waiter Login Mode Switch */}
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 mb-5">
               <button
                 type="button"
                 onClick={() => handleSelectLoginMode('owner')}
-                className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`flex items-center justify-center gap-1 rounded-md py-2 px-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                   loginMode === 'owner'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                <Store className="w-3.5 h-3.5" />
-                <span>Owner / Counter</span>
+                <Store className="w-3.5 h-3.5 shrink-0" />
+                <span>Owner</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectLoginMode('counter')}
+                className={`flex items-center justify-center gap-1 rounded-md py-2 px-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  loginMode === 'counter'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Monitor className="w-3.5 h-3.5 shrink-0" />
+                <span>Counter POS</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleSelectLoginMode('waiter')}
-                className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`flex items-center justify-center gap-1 rounded-md py-2 px-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                   loginMode === 'waiter'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                <Smartphone className="w-3.5 h-3.5" />
+                <Smartphone className="w-3.5 h-3.5 shrink-0" />
                 <span>Waiter Mobile</span>
               </button>
             </div>
@@ -519,18 +541,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             <h2 className="text-xl font-bold font-display text-slate-900 dark:text-slate-100">
               {loginMode === 'waiter'
                 ? 'Waiter Mobile App Sign-In'
-                : authAction === 'signup'
-                  ? 'Create Owner Account'
-                  : 'Sign in to Owner Console'}
+                : loginMode === 'counter'
+                  ? 'Counter POS Cashier Sign-In'
+                  : authAction === 'signup'
+                    ? 'Create Owner Account'
+                    : 'Sign in to Owner Console'}
             </h2>
             <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
               {loginMode === 'waiter'
                 ? 'Sign in with the Email & Password created by your restaurant owner (under Employees / Staff). Your restaurant tables & menu will open directly.'
-                : authAction === 'signup'
-                  ? selectedPlanInterest
-                    ? `Selected package: ${PLAN_PRESETS[selectedPlanInterest].label} · Starts with a ${DEFAULT_TRIAL_DAYS}-day free trial.`
-                    : `Create your BazaarFlow POS owner account and get a ${DEFAULT_TRIAL_DAYS}-day free trial automatically.`
-                  : 'Sign in with your email & password, create a new account, or continue with Google.'}
+                : loginMode === 'counter'
+                  ? 'Sign in with the Cashier Email & Password created by your store owner (under Employees / Staff). Your billing counter & cash drawer will open directly.'
+                  : authAction === 'signup'
+                    ? selectedPlanInterest
+                      ? `Selected package: ${PLAN_PRESETS[selectedPlanInterest].label} · Starts with a ${DEFAULT_TRIAL_DAYS}-day free trial.`
+                      : `Create your BazaarFlow POS owner account and get a ${DEFAULT_TRIAL_DAYS}-day free trial automatically.`
+                    : 'Sign in with your email & password, create a new account, or continue with Google.'}
             </p>
 
             {/* Sign In vs Create Account Toggle (Owner mode only) */}
@@ -717,9 +743,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       : 'Signing in...'
                     : loginMode === 'waiter'
                       ? 'Waiter Sign In with Email'
-                      : authAction === 'signup'
-                        ? 'Create Account & Continue'
-                        : 'Sign In with Email'}
+                      : loginMode === 'counter'
+                        ? 'Counter Sign In with Email'
+                        : authAction === 'signup'
+                          ? 'Create Account & Continue'
+                          : 'Sign In with Email'}
                 </span>
               </button>
             </form>
@@ -731,7 +759,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
               <div className="relative flex justify-center text-[11px]">
                 <span className="bg-white dark:bg-slate-900 px-2.5 text-slate-400">
-                  {loginMode === 'waiter'
+                  {loginMode !== 'owner'
                     ? 'or if your owner invited your Gmail'
                     : 'or continue with Google'}
                 </span>
@@ -767,7 +795,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   ? 'Waiting for Google Sign-In...'
                   : loginMode === 'waiter'
                     ? 'Sign in as Waiter with Google'
-                    : 'Continue with Google'}
+                    : loginMode === 'counter'
+                      ? 'Sign in as Cashier with Google'
+                      : 'Continue with Google'}
               </span>
             </button>
 

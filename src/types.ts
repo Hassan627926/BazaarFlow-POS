@@ -270,6 +270,11 @@ export interface CustomerLedgerEntry {
   createdAt?: Timestamp | null;
 }
 
+export interface LockedEmployeeInfo {
+  id: string;
+  name: string;
+}
+
 export interface Employee {
   id: string;
   ownerId: string;
@@ -287,6 +292,30 @@ export interface Employee {
   canPrintKot?: boolean;
   canViewPrices?: boolean;
   canSettleBills?: boolean;
+  counterUid?: string;
+  counterAccess?: boolean;
+  canVoidBills?: boolean;
+  canManageDrawer?: boolean;
+  canManageCustomers?: boolean;
+  active: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface CounterAccess {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  storeName: string;
+  businessType: BusinessType;
+  employeeId: string;
+  employeeName: string;
+  role: string;
+  counterEmail: string;
+  counterUid?: string;
+  canVoidBills?: boolean;
+  canManageDrawer?: boolean;
+  canManageCustomers?: boolean;
   active: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;

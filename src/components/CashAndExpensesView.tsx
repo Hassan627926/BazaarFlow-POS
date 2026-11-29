@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownCircle,
   ArrowUpCircle,
@@ -23,6 +23,7 @@ import {
   type Employee,
   type Expense,
   type ExpensePaymentMethod,
+  type LockedEmployeeInfo,
   type PrintJob,
   type PurchaseBill,
   type Sale,
@@ -49,6 +50,9 @@ interface CashAndExpensesViewProps {
   purchaseBills?: PurchaseBill[];
   employees: Employee[];
   ownerId: string;
+  lockedEmployee?: LockedEmployeeInfo | null;
+  allowDeleteExpense?: boolean;
+  hideProfit?: boolean;
   onPrintJob: (job: PrintJob) => void;
 }
 
@@ -62,6 +66,9 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
   purchaseBills = [],
   employees,
   ownerId,
+  lockedEmployee = null,
+  allowDeleteExpense = true,
+  hideProfit = false,
   onPrintJob,
 }) => {
   const todayKey = getTodayDateKey();
@@ -231,6 +238,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
     const todayNetProfit = todayGrossProfit - todayTotalExpenses;
 
     return {
+      todayCompletedCount: todayCompleted.length,
       todayCashSales: Number(todayCashSales.toFixed(2)),
       todayGrossProfit: Number(todayGrossProfit.toFixed(2)),
       todayTotalExpenses: Number(todayTotalExpenses.toFixed(2)),
@@ -246,7 +254,9 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       ? String(closedShifts[0].actualClosingCash)
       : '0'
   );
-  const [openedByInput, setOpenedByInput] = useState<string>('Owner / Counter');
+  const [openedByInput, setOpenedByInput] = useState<string>(
+    () => lockedEmployee?.name || 'Owner / Counter'
+  );
   const [openShiftNote, setOpenShiftNote] = useState<string>('');
   const [shiftBusy, setShiftBusy] = useState(false);
   const [shiftError, setShiftError] = useState<string | null>(null);
@@ -259,8 +269,17 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
   // ── Close Shift State ──────────────────────────────────────────────────────
   const [closePanelOpen, setClosePanelOpen] = useState(false);
   const [actualClosingInput, setActualClosingInput] = useState<string>('');
-  const [closedByInput, setClosedByInput] = useState<string>('Owner / Counter');
+  const [closedByInput, setClosedByInput] = useState<string>(
+    () => lockedEmployee?.name || 'Owner / Counter'
+  );
   const [closeNoteInput, setCloseNoteInput] = useState<string>('');
+
+  useEffect(() => {
+    if (lockedEmployee?.name) {
+      setOpenedByInput(lockedEmployee.name);
+      setClosedByInput(lockedEmployee.name);
+    }
+  }, [lockedEmployee?.name]);
 
   const parsedActualClosing = useMemo(() => {
     const n = Number(actualClosingInput);
@@ -530,7 +549,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
     setExpAmount('');
     setExpMethod('cash');
     setExpPaidTo('');
-    setExpEmployeeId('');
+    setExpEmployeeId(lockedEmployee?.id ?? '');
     setExpNote('');
     setExpError(null);
   };
@@ -579,7 +598,9 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       return;
     }
 
-    const selectedEmp = activeEmployees.find((emp) => emp.id === expEmployeeId) ?? null;
+    const selectedEmp = lockedEmployee
+      ? lockedEmployee
+      : activeEmployees.find((emp) => emp.id === expEmployeeId) ?? null;
     const cleanPaidTo = expPaidTo.trim().slice(0, BLUEPRINT_LIMITS.EXPENSE_PAID_TO_MAX);
     const cleanNote = expNote.trim().slice(0, BLUEPRINT_LIMITS.EXPENSE_NOTE_MAX);
     const safeAmount = Number(amt.toFixed(2));
@@ -652,8 +673,8 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* 4-Card Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 4-Card Summary Strip (3 cards when hideProfit is true) */}
+      <div className={`grid grid-cols-2 ${hideProfit ? 'lg:grid-cols-3' : 'lg:grid-cols-4'} gap-4`}>
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>Cash Drawer</span>
@@ -696,6 +717,8 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             {openShift
               ? `${liveShiftTotals.cashOrdersCount} cash/split bills in shift`
+              : hideProfit
+              ? `${todayOverview.todayCompletedCount} completed bills today`
               : `Today Gross Profit: ${formatMoney(todayOverview.todayGrossProfit, store.currency)}`}
           </div>
         </div>
@@ -711,23 +734,25 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            Today&apos;s Net Profit
+        {!hideProfit && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Today&apos;s Net Profit
+            </div>
+            <div
+              className={`mt-1 text-2xl font-bold font-mono tabular-nums ${
+                todayOverview.todayNetProfit >= 0
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-red-600 dark:text-red-400'
+              }`}
+            >
+              {formatMoney(todayOverview.todayNetProfit, store.currency)}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              Gross Profit − Daily Expenses
+            </div>
           </div>
-          <div
-            className={`mt-1 text-2xl font-bold font-mono tabular-nums ${
-              todayOverview.todayNetProfit >= 0
-                ? 'text-emerald-700 dark:text-emerald-400'
-                : 'text-red-600 dark:text-red-400'
-            }`}
-          >
-            {formatMoney(todayOverview.todayNetProfit, store.currency)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            Gross Profit − Daily Expenses
-          </div>
-        </div>
+        )}
       </div>
 
       {/* Section 1: Cash Drawer Opening & Closing */}
@@ -798,7 +823,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                 onClick={() => {
                   setClosePanelOpen((v) => !v);
                   setActualClosingInput(String(liveShiftTotals.expectedClosingCash));
-                  setClosedByInput(openShift.openedBy || 'Owner / Counter');
+                  setClosedByInput(lockedEmployee?.name || openShift.openedBy || 'Owner / Counter');
                   setCloseNoteInput(openShift.notes || '');
                   setShiftError(null);
                 }}
@@ -844,20 +869,29 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                 </label>
                 <input
                   type="text"
-                  list="shift-staff-options"
+                  list={lockedEmployee ? undefined : 'shift-staff-options'}
                   required
+                  readOnly={Boolean(lockedEmployee)}
                   maxLength={BLUEPRINT_LIMITS.SHIFT_STAFF_MAX}
                   value={openedByInput}
-                  onChange={(e) => setOpenedByInput(e.target.value)}
+                  onChange={(e) => {
+                    if (!lockedEmployee) setOpenedByInput(e.target.value);
+                  }}
                   placeholder="Owner / Cashier name"
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                  className={`w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 ${
+                    lockedEmployee
+                      ? 'bg-slate-100 dark:bg-slate-800/70 font-semibold'
+                      : 'bg-slate-50 dark:bg-slate-950'
+                  }`}
                 />
-                <datalist id="shift-staff-options">
-                  <option value="Owner / Counter" />
-                  {activeEmployees.map((emp) => (
-                    <option key={emp.id} value={emp.name} />
-                  ))}
-                </datalist>
+                {!lockedEmployee && (
+                  <datalist id="shift-staff-options">
+                    <option value="Owner / Counter" />
+                    {activeEmployees.map((emp) => (
+                      <option key={emp.id} value={emp.name} />
+                    ))}
+                  </datalist>
+                )}
               </div>
 
               <div className="md:col-span-4">
@@ -1054,11 +1088,18 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                       </label>
                       <input
                         type="text"
-                        list="shift-staff-options"
+                        list={lockedEmployee ? undefined : 'shift-staff-options'}
+                        readOnly={Boolean(lockedEmployee)}
                         maxLength={BLUEPRINT_LIMITS.SHIFT_STAFF_MAX}
                         value={closedByInput}
-                        onChange={(e) => setClosedByInput(e.target.value)}
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                        onChange={(e) => {
+                          if (!lockedEmployee) setClosedByInput(e.target.value);
+                        }}
+                        className={`w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 ${
+                          lockedEmployee
+                            ? 'bg-slate-100 dark:bg-slate-800/70 font-semibold'
+                            : 'bg-white dark:bg-slate-900'
+                        }`}
                       />
                     </div>
 
@@ -1349,18 +1390,24 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Staff Member
                 </label>
-                <select
-                  value={expEmployeeId}
-                  onChange={(e) => setExpEmployeeId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
-                >
-                  <option value="">Owner / Counter</option>
-                  {activeEmployees.map((emp) => (
-                    <option key={emp.id} value={emp.id}>
-                      {emp.name} ({emp.role})
-                    </option>
-                  ))}
-                </select>
+                {lockedEmployee ? (
+                  <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 px-3 py-2 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                    {lockedEmployee.name} (Cashier)
+                  </div>
+                ) : (
+                  <select
+                    value={expEmployeeId}
+                    onChange={(e) => setExpEmployeeId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Owner / Counter</option>
+                    {activeEmployees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.name} ({emp.role})
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
 
               <div>
@@ -1540,15 +1587,17 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteExpId(exp.id)}
-                            className="rounded-md p-1.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                            title="Delete expense"
-                            aria-label="Delete expense"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {allowDeleteExpense && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteExpId(exp.id)}
+                              className="rounded-md p-1.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                              title="Delete expense"
+                              aria-label="Delete expense"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       )}
                     </td>

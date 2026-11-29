@@ -12,6 +12,7 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  Monitor,
   Moon,
   Package,
   Plus,
@@ -54,6 +55,7 @@ import {
   type AppTab,
   BLUEPRINT_LIMITS,
   type CashShift,
+  type CounterAccess,
   type CounterPrintJob,
   type Customer,
   type CustomerLedgerEntry,
@@ -61,6 +63,7 @@ import {
   type Expense,
   type KotKitchenStatus,
   type KotTicket,
+  type LockedEmployeeInfo,
   type PrintJob,
   type Product,
   type PurchaseBill,
@@ -298,9 +301,15 @@ function POSWorkspace() {
     initKitchenAudioUnlock();
     // Preload primary POS view chunk immediately in parallel with Firebase Auth
     if (typeof window !== 'undefined') {
-      const urlWaiter = new URLSearchParams(window.location.search).get('mode') === 'waiter';
-      const storedWaiter = window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
-      if (urlWaiter || storedWaiter) {
+      const qMode = new URLSearchParams(window.location.search).get('mode');
+      const storedMode = window.sessionStorage.getItem('bazaarflow_login_mode');
+      const initialMode =
+        qMode === 'waiter' || qMode === 'counter'
+          ? qMode
+          : storedMode === 'waiter' || storedMode === 'counter'
+          ? storedMode
+          : 'owner';
+      if (initialMode === 'waiter') {
         void import('./components/WaiterOrderView');
       } else {
         void import('./components/BillingView');
@@ -333,12 +342,18 @@ function POSWorkspace() {
     }
   }, [counterAutoPrint]);
 
-  // Waiter Mobile App access state
-  const [preferWaiterMode, setPreferWaiterMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    if (new URLSearchParams(window.location.search).get('mode') === 'waiter') return true;
-    return window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
+  // Portal login mode preference (Owner POS vs Counter POS vs Waiter Mobile)
+  const [preferPortalMode, setPreferPortalMode] = useState<'owner' | 'counter' | 'waiter'>(() => {
+    if (typeof window === 'undefined') return 'owner';
+    const qMode = new URLSearchParams(window.location.search).get('mode');
+    if (qMode === 'waiter' || qMode === 'counter') return qMode;
+    const saved = window.sessionStorage.getItem('bazaarflow_login_mode');
+    return saved === 'waiter' || saved === 'counter' ? saved : 'owner';
   });
+  const preferWaiterMode = preferPortalMode === 'waiter';
+  const preferCounterMode = preferPortalMode === 'counter';
+
+  // Waiter Mobile App access state
   const [waiterGrants, setWaiterGrants] = useState<WaiterAccess[]>([]);
   const [waiterGrantsLoaded, setWaiterGrantsLoaded] = useState(false);
   const [waiterMemberReady, setWaiterMemberReady] = useState(false);
@@ -349,6 +364,13 @@ function POSWorkspace() {
   const [waiterKotTickets, setWaiterKotTickets] = useState<KotTicket[]>([]);
   const waiterKotHydratedRef = useRef(false);
   const seenWaiterReadyKotIdsRef = useRef<Set<string>>(new Set());
+
+  // Counter Cashier POS access state
+  const [counterGrants, setCounterGrants] = useState<CounterAccess[]>([]);
+  const [counterGrantsLoaded, setCounterGrantsLoaded] = useState(false);
+  const [counterMemberReady, setCounterMemberReady] = useState(false);
+  const [counterSyncError, setCounterSyncError] = useState<string | null>(null);
+  const [counterStore, setCounterStore] = useState<StoreConfig | null>(null);
 
   // Post-sign-in Create/Change Password modal state
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -367,17 +389,22 @@ function POSWorkspace() {
     createStoreOpen ||
       (storesLoaded &&
         waiterGrantsLoaded &&
+        counterGrantsLoaded &&
         stores.length === 0 &&
         !isSuperAdminUser &&
         !waiterGrants.some((g) => g.active) &&
-        !preferWaiterMode)
+        !counterGrants.some((g) => g.active) &&
+        preferPortalMode === 'owner')
   );
 
   // Prompt user right after sign-in to create a password if they haven't linked Email/Password yet
   useEffect(() => {
-    if (!authReady || !user || !user.email || !storesLoaded || !waiterGrantsLoaded) return;
+    if (!authReady || !user || !user.email || !storesLoaded || !waiterGrantsLoaded || !counterGrantsLoaded) {
+      return;
+    }
     if (hasPasswordProvider || onboardingRequired) return;
     if (preferWaiterMode && !waiterGrants.some((g) => g.active)) return;
+    if (preferCounterMode && !counterGrants.some((g) => g.active)) return;
     const dismissKey = `bazaarflow_pwd_prompt_dismissed_${user.uid}`;
     if (typeof window !== 'undefined' && window.sessionStorage.getItem(dismissKey) === '1') {
       return;
@@ -388,10 +415,13 @@ function POSWorkspace() {
     user,
     storesLoaded,
     waiterGrantsLoaded,
+    counterGrantsLoaded,
     hasPasswordProvider,
     onboardingRequired,
     preferWaiterMode,
+    preferCounterMode,
     waiterGrants,
+    counterGrants,
   ]);
 
   const handleClosePasswordModal = () => {
@@ -445,14 +475,18 @@ function POSWorkspace() {
       if (nextUser) {
         lastUid = nextUser.uid;
         if (typeof window !== 'undefined') {
-          const urlWaiter = new URLSearchParams(window.location.search).get('mode') === 'waiter';
+          const urlMode = new URLSearchParams(window.location.search).get('mode');
           const isSuper = isSuperAdminEmail(nextUser.email);
-          if (isSuper && !urlWaiter) {
+          if (isSuper && urlMode !== 'waiter' && urlMode !== 'counter') {
             window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
-            setPreferWaiterMode(false);
+            setPreferPortalMode('owner');
+          } else if (urlMode === 'waiter' || urlMode === 'counter') {
+            setPreferPortalMode(urlMode);
           } else {
-            const storedWaiter = window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
-            setPreferWaiterMode(urlWaiter || storedWaiter);
+            const savedMode = window.sessionStorage.getItem('bazaarflow_login_mode');
+            setPreferPortalMode(
+              savedMode === 'waiter' || savedMode === 'counter' ? savedMode : 'owner'
+            );
           }
         }
       } else {
@@ -502,6 +536,11 @@ function POSWorkspace() {
         setWaiterKotTickets([]);
         waiterKotHydratedRef.current = false;
         seenWaiterReadyKotIdsRef.current.clear();
+        setCounterGrants([]);
+        setCounterGrantsLoaded(false);
+        setCounterMemberReady(false);
+        setCounterSyncError(null);
+        setCounterStore(null);
       }
     });
     return () => unsub();
@@ -606,29 +645,99 @@ function POSWorkspace() {
     return () => unsub();
   }, [authReady, user]);
 
+  // Subscribe to any Counter Cashier POS grants assigned to this signed-in email
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const emailLower = user.email?.trim().toLowerCase() ?? '';
+    if (!emailLower) {
+      setCounterGrants([]);
+      setCounterGrantsLoaded(true);
+      return;
+    }
+
+    const cachedGrants = readWarmCache<CounterAccess[]>(`${user.uid}_counterGrants`);
+    if (cachedGrants) {
+      setCounterGrants(cachedGrants.filter((g) => g.active));
+      setCounterGrantsLoaded(true);
+    }
+
+    const grantsQuery = query(
+      collection(db, 'counterAccess'),
+      where('counterEmail', '==', emailLower)
+    );
+    const unsub = onSnapshot(
+      grantsQuery,
+      (snap) => {
+        const list: CounterAccess[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<CounterAccess, 'id'>),
+          }))
+          .filter((g) => g.active);
+        setCounterGrants(list);
+        setCounterGrantsLoaded(true);
+        window.setTimeout(() => writeWarmCache(`${user.uid}_counterGrants`, list), 0);
+      },
+      () => {
+        if (!cachedGrants) {
+          setCounterGrants([]);
+          setCounterGrantsLoaded(true);
+        }
+      }
+    );
+    return () => unsub();
+  }, [authReady, user]);
+
   const activeWaiterGrant = useMemo(
     () => waiterGrants.find((g) => g.active) ?? null,
     [waiterGrants]
+  );
+  const activeCounterGrant = useMemo(
+    () => counterGrants.find((g) => g.active) ?? null,
+    [counterGrants]
   );
 
   const isStandaloneWaiterMode = useMemo(() => {
     if (!activeWaiterGrant) return false;
     if (preferWaiterMode) return true;
+    if (preferCounterMode && activeCounterGrant) return false;
+    return !isSuperAdminUser && storesLoaded && stores.length === 0 && !activeCounterGrant;
+  }, [
+    activeWaiterGrant,
+    activeCounterGrant,
+    preferWaiterMode,
+    preferCounterMode,
+    isSuperAdminUser,
+    storesLoaded,
+    stores.length,
+  ]);
+
+  const isStandaloneCounterMode = useMemo(() => {
+    if (!activeCounterGrant || isStandaloneWaiterMode) return false;
+    if (preferCounterMode) return true;
     return !isSuperAdminUser && storesLoaded && stores.length === 0;
-  }, [activeWaiterGrant, preferWaiterMode, isSuperAdminUser, storesLoaded, stores.length]);
+  }, [
+    activeCounterGrant,
+    isStandaloneWaiterMode,
+    preferCounterMode,
+    isSuperAdminUser,
+    storesLoaded,
+    stores.length,
+  ]);
 
   const handleSwitchToOwnerMode = useCallback(() => {
     if (typeof window !== 'undefined') {
       window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
       const params = new URLSearchParams(window.location.search);
-      if (params.get('mode') === 'waiter') {
+      const qMode = params.get('mode');
+      if (qMode === 'waiter' || qMode === 'counter') {
         params.delete('mode');
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
         window.history.replaceState(window.history.state, '', nextUrl);
       }
     }
-    setPreferWaiterMode(false);
+    setPreferPortalMode('owner');
     if (isSuperAdminUser && stores.length === 0) {
       setActiveTab('super_admin');
     }
@@ -904,59 +1013,262 @@ function POSWorkspace() {
     };
   }, [isStandaloneWaiterMode, waiterMemberReady, activeWaiterGrant, user]);
 
+  // Bind /stores/{storeId}/counterMembers/{user.uid} & subscribe to Counter Store config
+  useEffect(() => {
+    if (!isStandaloneCounterMode || !user || !user.email || !activeCounterGrant) {
+      setCounterMemberReady(false);
+      setCounterSyncError(null);
+      setCounterStore(null);
+      return;
+    }
+
+    let cancelled = false;
+    const storeId = activeCounterGrant.storeId;
+    const cPrefix = `${user.uid}_c_${storeId}`;
+    const boundCacheKey = `bf_counter_bound_${storeId}_${user.uid}_${activeCounterGrant.id}`;
+    const hasCachedBinding =
+      typeof window !== 'undefined' && window.localStorage.getItem(boundCacheKey) === '1';
+
+    setCounterMemberReady(hasCachedBinding);
+    setCounterSyncError(null);
+
+    const cachedCStore = readWarmCache<StoreConfig>(`${cPrefix}_store`);
+    if (cachedCStore) {
+      setCounterStore(cachedCStore);
+      document.documentElement.style.setProperty('--brand-primary', cachedCStore.primaryColor);
+      document.documentElement.style.setProperty('--brand-accent', cachedCStore.accentColor);
+    }
+
+    const bindCounterMember = async () => {
+      if (hasCachedBinding && typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!cancelled) {
+          setCounterMemberReady(true);
+        }
+        return;
+      }
+
+      const memberRef = doc(db, 'stores', storeId, 'counterMembers', user.uid);
+      const emailLower = user.email!.trim().toLowerCase();
+      try {
+        const snap = await getDoc(memberRef);
+        if (snap.exists()) {
+          const data = snap.data();
+          const alreadySynced =
+            data?.active === true &&
+            data?.accessId === activeCounterGrant.id &&
+            data?.employeeId === activeCounterGrant.employeeId &&
+            data?.counterEmail === emailLower &&
+            data?.canVoidBills === (activeCounterGrant.canVoidBills !== false) &&
+            data?.canManageDrawer === (activeCounterGrant.canManageDrawer !== false) &&
+            data?.canManageCustomers === (activeCounterGrant.canManageCustomers !== false);
+          if (!alreadySynced) {
+            await commitFirestoreWrite(() =>
+              updateDoc(memberRef, {
+                accessId: activeCounterGrant.id,
+                employeeId: activeCounterGrant.employeeId,
+                employeeName: activeCounterGrant.employeeName,
+                counterEmail: emailLower,
+                canVoidBills: activeCounterGrant.canVoidBills !== false,
+                canManageDrawer: activeCounterGrant.canManageDrawer !== false,
+                canManageCustomers: activeCounterGrant.canManageCustomers !== false,
+                active: true,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
+        } else {
+          await commitFirestoreWrite(() =>
+            setDoc(memberRef, {
+              ownerId: activeCounterGrant.ownerId,
+              storeId,
+              accessId: activeCounterGrant.id,
+              employeeId: activeCounterGrant.employeeId,
+              employeeName: activeCounterGrant.employeeName,
+              counterUid: user.uid,
+              counterEmail: emailLower,
+              canVoidBills: activeCounterGrant.canVoidBills !== false,
+              canManageDrawer: activeCounterGrant.canManageDrawer !== false,
+              canManageCustomers: activeCounterGrant.canManageCustomers !== false,
+              active: true,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(boundCacheKey, '1');
+        }
+        if (!cancelled) {
+          setCounterMemberReady(true);
+        }
+      } catch (err) {
+        const rawMsg =
+          err instanceof Error ? err.message : 'Unable to activate Counter POS session.';
+        const isOfflineErr =
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          rawMsg.toLowerCase().includes('offline') ||
+          rawMsg.toLowerCase().includes('unavailable');
+        if (hasCachedBinding && isOfflineErr) {
+          if (!cancelled) {
+            setCounterMemberReady(true);
+          }
+          return;
+        }
+        if (typeof window !== 'undefined') {
+          window.localStorage.removeItem(boundCacheKey);
+        }
+        if (!cancelled) {
+          setCounterMemberReady(false);
+          setCounterSyncError(
+            rawMsg.toLowerCase().includes('permission')
+              ? 'First-time cashier activation requires Google Sign-In once (or ask your store owner to create your Cashier Account directly inside Owner POS → Employees / Staff).'
+              : rawMsg
+          );
+        }
+      }
+    };
+
+    void bindCounterMember();
+
+    const unsubCounterStore = onSnapshot(
+      doc(db, 'stores', storeId),
+      (snap) => {
+        if (!snap.metadata.fromCache) {
+          markFirestoreOnline();
+        }
+        if (snap.exists()) {
+          const cfg: StoreConfig = {
+            id: snap.id,
+            ...(snap.data({ serverTimestamps: 'estimate' }) as Omit<StoreConfig, 'id'>),
+          };
+          setCounterStore(cfg);
+          document.documentElement.style.setProperty('--brand-primary', cfg.primaryColor);
+          document.documentElement.style.setProperty('--brand-accent', cfg.accentColor);
+          window.setTimeout(() => writeWarmCache(`${cPrefix}_store`, cfg), 0);
+        } else if (!snap.metadata.fromCache || !cachedCStore) {
+          setCounterStore(null);
+        }
+      },
+      (err) => {
+        setCounterSyncError(
+          err instanceof Error ? err.message : 'Access to store workspace was revoked.'
+        );
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubCounterStore();
+    };
+  }, [isStandaloneCounterMode, user, activeCounterGrant]);
+
   const activeStore = useMemo(
     () => stores.find((s) => s.id === activeStoreId) ?? null,
     [stores, activeStoreId]
   );
 
+  const workspaceStore = isStandaloneCounterMode ? counterStore : activeStore;
+  const workspaceStoreId = workspaceStore?.id ?? null;
+  const workspaceOwnerId = workspaceStore?.ownerId ?? user?.uid ?? '';
   const activeStoreSub = useMemo(() => evaluateStoreSubscription(activeStore), [activeStore]);
   const waiterStoreSub = useMemo(() => evaluateStoreSubscription(waiterStore), [waiterStore]);
+  const counterStoreSub = useMemo(() => evaluateStoreSubscription(counterStore), [counterStore]);
+  const workspaceStoreSub = isStandaloneCounterMode ? counterStoreSub : activeStoreSub;
+  const lockedCounterEmployee: LockedEmployeeInfo | null = useMemo(
+    () =>
+      isStandaloneCounterMode && activeCounterGrant
+        ? { id: activeCounterGrant.employeeId, name: activeCounterGrant.employeeName }
+        : null,
+    [isStandaloneCounterMode, activeCounterGrant]
+  );
 
   useEffect(() => {
-    if (isSuperAdminUser && storesLoaded && stores.length === 0 && activeTab === 'billing') {
+    if (
+      isSuperAdminUser &&
+      storesLoaded &&
+      stores.length === 0 &&
+      !isStandaloneCounterMode &&
+      !isStandaloneWaiterMode &&
+      activeTab === 'billing'
+    ) {
       setActiveTab('super_admin');
     }
-  }, [isSuperAdminUser, storesLoaded, stores.length, activeTab]);
+  }, [
+    isSuperAdminUser,
+    storesLoaded,
+    stores.length,
+    isStandaloneCounterMode,
+    isStandaloneWaiterMode,
+    activeTab,
+  ]);
 
-  // Persist selected store and apply dynamic Brand CSS custom properties
+  // Persist selected store (Owner mode) and apply dynamic Brand CSS custom properties & role/mode tab guards
   useEffect(() => {
-    if (!activeStore || isStandaloneWaiterMode) return;
-    window.localStorage.setItem('bazaarflow_active_store', activeStore.id);
-    document.documentElement.style.setProperty('--brand-primary', activeStore.primaryColor);
-    document.documentElement.style.setProperty('--brand-accent', activeStore.accentColor);
+    if (!workspaceStore || isStandaloneWaiterMode) return;
+    if (!isStandaloneCounterMode) {
+      window.localStorage.setItem('bazaarflow_active_store', workspaceStore.id);
+    }
+    document.documentElement.style.setProperty('--brand-primary', workspaceStore.primaryColor);
+    document.documentElement.style.setProperty('--brand-accent', workspaceStore.accentColor);
+
+    if (isStandaloneCounterMode) {
+      const allowedCounterTabs = new Set<AppTab>(['billing', 'sales']);
+      if (workspaceStore.businessType === 'restaurant') {
+        allowedCounterTabs.add('waiter');
+        allowedCounterTabs.add('kot_queue');
+      } else {
+        allowedCounterTabs.add('barcodes');
+      }
+      if (activeCounterGrant?.canManageCustomers !== false) {
+        allowedCounterTabs.add('customers');
+      }
+      if (activeCounterGrant?.canManageDrawer !== false) {
+        allowedCounterTabs.add('cash_expenses');
+      }
+      if (!allowedCounterTabs.has(activeTab)) {
+        setActiveTab('billing');
+      }
+      return;
+    }
 
     // Ensure Restaurant stores never stay on Retail-only Barcode tab, and Retail stores never stay on Restaurant-only tabs
-    if (activeStore.businessType === 'restaurant' && activeTab === 'barcodes') {
+    if (workspaceStore.businessType === 'restaurant' && activeTab === 'barcodes') {
       setActiveTab('billing');
     } else if (
-      activeStore.businessType === 'retail' &&
+      workspaceStore.businessType === 'retail' &&
       (activeTab === 'waiter' || activeTab === 'kot_queue')
     ) {
       setActiveTab('billing');
     }
-  }, [activeStore, activeTab, isStandaloneWaiterMode]);
+  }, [
+    workspaceStore,
+    activeTab,
+    isStandaloneWaiterMode,
+    isStandaloneCounterMode,
+    activeCounterGrant,
+  ]);
 
-  const activeStoreBusinessType = activeStore?.businessType ?? null;
+  const workspaceBusinessType = workspaceStore?.businessType ?? null;
+  const counterQueryReady = !isStandaloneCounterMode || counterMemberReady;
 
   // Subscribe to core active store collections (products, employees) with instant warm-cache hydration
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+    if (!user || !workspaceStoreId || isStandaloneWaiterMode || !counterQueryReady) {
       setProducts([]);
       setEmployees([]);
       return;
     }
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
     const cachedProducts = readWarmCache<Product[]>(`${cachePrefix}_products`);
-    const cachedEmployees = readWarmCache<Employee[]>(`${cachePrefix}_employees`);
     if (cachedProducts) setProducts(cachedProducts);
-    if (cachedEmployees) setEmployees(cachedEmployees);
 
-    const productsPath = `stores/${activeStoreId}/products`;
-    const employeesPath = `stores/${activeStoreId}/employees`;
-
+    const productsPath = `stores/${workspaceStoreId}/products`;
     const unsubProducts = onSnapshot(
-      query(collection(db, productsPath), where('ownerId', '==', user.uid)),
+      query(collection(db, productsPath), queryConstraint),
       (snap) => {
         if (snap.metadata.fromCache && snap.empty && cachedProducts && cachedProducts.length > 0) {
           return;
@@ -976,34 +1288,43 @@ function POSWorkspace() {
       (err) => reportSnapshotError(err, OperationType.LIST, productsPath)
     );
 
-    const unsubEmployees = onSnapshot(
-      query(collection(db, employeesPath), where('ownerId', '==', user.uid)),
-      (snap) => {
-        if (snap.metadata.fromCache && snap.empty && cachedEmployees && cachedEmployees.length > 0) {
-          return;
-        }
-        reportCollectionPendingWrites(
-          'employees',
-          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
-        );
-        const list: Employee[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Employee, 'id'>),
-        }));
-        list.sort((a, b) => a.name.localeCompare(b.name));
-        setEmployees(list);
-        window.setTimeout(() => writeWarmCache(`${cachePrefix}_employees`, list), 0);
-      },
-      (err) => reportSnapshotError(err, OperationType.LIST, employeesPath)
-    );
+    let unsubEmployees: (() => void) | null = null;
+    if (isStandaloneCounterMode) {
+      // Counter Cashiers do not have access to read full Staff/Salary PII records
+      setEmployees([]);
+    } else {
+      const cachedEmployees = readWarmCache<Employee[]>(`${cachePrefix}_employees`);
+      if (cachedEmployees) setEmployees(cachedEmployees);
+      const employeesPath = `stores/${workspaceStoreId}/employees`;
+      unsubEmployees = onSnapshot(
+        query(collection(db, employeesPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (snap.metadata.fromCache && snap.empty && cachedEmployees && cachedEmployees.length > 0) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'employees',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: Employee[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Employee, 'id'>),
+          }));
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          setEmployees(list);
+          window.setTimeout(() => writeWarmCache(`${cachePrefix}_employees`, list), 0);
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, employeesPath)
+      );
+    }
 
     return () => {
       reportCollectionPendingWrites('products', 0);
       reportCollectionPendingWrites('employees', 0);
       unsubProducts();
-      unsubEmployees();
+      unsubEmployees?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode]);
+  }, [user, workspaceStoreId, isStandaloneWaiterMode, isStandaloneCounterMode, counterQueryReady]);
 
   // Subscribe to sales ledger — defer slightly when booting on POS Billing so products & tables load at full speed
   const salesNeededImmediately =
@@ -1013,7 +1334,7 @@ function POSWorkspace() {
     activeTab === 'employees';
 
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+    if (!user || !workspaceStoreId || isStandaloneWaiterMode || !counterQueryReady) {
       setSales([]);
       setRecentWaiterBills([]);
       salesHydratedRef.current = false;
@@ -1025,7 +1346,10 @@ function POSWorkspace() {
     seenWaiterBillIdsRef.current.clear();
     setRecentWaiterBills([]);
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
     const cachedRecentSales = readWarmCache<Sale[]>(`${cachePrefix}_recentSales`);
     if (cachedRecentSales) {
       setSales(cachedRecentSales);
@@ -1037,9 +1361,9 @@ function POSWorkspace() {
 
     const attachSalesListener = () => {
       if (disposed) return;
-      const salesPath = `stores/${activeStoreId}/sales`;
+      const salesPath = `stores/${workspaceStoreId}/sales`;
       unsubSales = onSnapshot(
-        query(collection(db, salesPath), where('ownerId', '==', user.uid)),
+        query(collection(db, salesPath), queryConstraint),
         (snap) => {
           if (
             snap.metadata.fromCache &&
@@ -1104,15 +1428,16 @@ function POSWorkspace() {
       reportCollectionPendingWrites('sales', 0);
       unsubSales?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, salesNeededImmediately]);
+  }, [user, workspaceStoreId, isStandaloneWaiterMode, isStandaloneCounterMode, counterQueryReady, salesNeededImmediately]);
 
   // Subscribe to tables, kotQueue & counter printQueue ONLY when active store is a restaurant
   useEffect(() => {
     if (
       !user ||
-      !activeStoreId ||
+      !workspaceStoreId ||
       isStandaloneWaiterMode ||
-      activeStoreBusinessType !== 'restaurant'
+      !counterQueryReady ||
+      workspaceBusinessType !== 'restaurant'
     ) {
       setTableSessions([]);
       setKotTickets([]);
@@ -1129,7 +1454,10 @@ function POSWorkspace() {
       return;
     }
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
     const cachedTables = readWarmCache<TableSession[]>(`${cachePrefix}_tables`);
     const cachedKots = readWarmCache<KotTicket[]>(`${cachePrefix}_kotQueue`);
     if (cachedTables) setTableSessions(cachedTables);
@@ -1141,11 +1469,11 @@ function POSWorkspace() {
     seenOwnerReadyKotIdsRef.current.clear();
     autoDispatchedKotIdsRef.current.clear();
 
-    const tablesPath = `stores/${activeStoreId}/tables`;
-    const kotQueuePath = `stores/${activeStoreId}/kotQueue`;
+    const tablesPath = `stores/${workspaceStoreId}/tables`;
+    const kotQueuePath = `stores/${workspaceStoreId}/kotQueue`;
 
     const unsubTables = onSnapshot(
-      query(collection(db, tablesPath), where('ownerId', '==', user.uid)),
+      query(collection(db, tablesPath), queryConstraint),
       (snap) => {
         reportCollectionPendingWrites(
           'tables',
@@ -1163,7 +1491,7 @@ function POSWorkspace() {
     );
 
     const unsubKotQueue = onSnapshot(
-      query(collection(db, kotQueuePath), where('ownerId', '==', user.uid)),
+      query(collection(db, kotQueuePath), queryConstraint),
       (snap) => {
         reportCollectionPendingWrites(
           'kotQueue',
@@ -1218,13 +1546,13 @@ function POSWorkspace() {
       (err) => reportSnapshotError(err, OperationType.LIST, kotQueuePath)
     );
 
-    const printQueuePath = `stores/${activeStoreId}/printQueue`;
+    const printQueuePath = `stores/${workspaceStoreId}/printQueue`;
     counterPrintHydratedRef.current = false;
     seenPendingCounterPrintIdsRef.current.clear();
     autoDispatchedCounterPrintIdsRef.current.clear();
 
     const unsubPrintQueue = onSnapshot(
-      query(collection(db, printQueuePath), where('ownerId', '==', user.uid)),
+      query(collection(db, printQueuePath), queryConstraint),
       (snap) => {
         setPrintQueueError(null);
         reportCollectionPendingWrites(
@@ -1273,19 +1601,22 @@ function POSWorkspace() {
       unsubKotQueue();
       unsubPrintQueue();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, activeStoreBusinessType]);
+  }, [user, workspaceStoreId, isStandaloneWaiterMode, isStandaloneCounterMode, counterQueryReady, workspaceBusinessType]);
 
-  // Subscribe to customers across owner workspace (needed for POS Billing Udhaar, Sales void reversal, & Customer Khata)
+  // Subscribe to customers across workspace (needed for POS Billing Udhaar, Sales void reversal, & Customer Khata)
   const customersNeededImmediately =
     activeTab === 'billing' || activeTab === 'customers' || activeTab === 'sales';
 
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+    if (!user || !workspaceStoreId || isStandaloneWaiterMode || !counterQueryReady) {
       setCustomers([]);
       return;
     }
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
     const cachedCustomers = readWarmCache<Customer[]>(`${cachePrefix}_customers`);
     if (cachedCustomers) setCustomers(cachedCustomers);
 
@@ -1295,9 +1626,9 @@ function POSWorkspace() {
 
     const attachCustomersListener = () => {
       if (disposed) return;
-      const customersPath = `stores/${activeStoreId}/customers`;
+      const customersPath = `stores/${workspaceStoreId}/customers`;
       unsubCustomers = onSnapshot(
-        query(collection(db, customersPath), where('ownerId', '==', user.uid)),
+        query(collection(db, customersPath), queryConstraint),
         (snap) => {
           if (
             snap.metadata.fromCache &&
@@ -1335,19 +1666,30 @@ function POSWorkspace() {
       reportCollectionPendingWrites('customers', 0);
       unsubCustomers?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, customersNeededImmediately]);
+  }, [user, workspaceStoreId, isStandaloneWaiterMode, isStandaloneCounterMode, counterQueryReady, customersNeededImmediately]);
 
   // Subscribe to customerLedger entries for Customer Khata, Cash Drawer Wasooli sync, & Analytics
   const ledgerNeededImmediately =
     activeTab === 'customers' || activeTab === 'cash_expenses' || activeTab === 'analytics';
+  const counterCanReadCustomers =
+    !isStandaloneCounterMode || activeCounterGrant?.canManageCustomers !== false;
 
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+    if (
+      !user ||
+      !workspaceStoreId ||
+      isStandaloneWaiterMode ||
+      !counterQueryReady ||
+      !counterCanReadCustomers
+    ) {
       setCustomerLedger([]);
       return;
     }
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
     const cachedLedger = readWarmCache<CustomerLedgerEntry[]>(`${cachePrefix}_customerLedger`);
     if (cachedLedger) setCustomerLedger(cachedLedger);
 
@@ -1357,9 +1699,9 @@ function POSWorkspace() {
 
     const attachLedgerListener = () => {
       if (disposed) return;
-      const ledgerPath = `stores/${activeStoreId}/customerLedger`;
+      const ledgerPath = `stores/${workspaceStoreId}/customerLedger`;
       unsubLedger = onSnapshot(
-        query(collection(db, ledgerPath), where('ownerId', '==', user.uid)),
+        query(collection(db, ledgerPath), queryConstraint),
         (snap) => {
           if (snap.metadata.fromCache && snap.empty && cachedLedger && cachedLedger.length > 0) {
             return;
@@ -1399,16 +1741,30 @@ function POSWorkspace() {
       reportCollectionPendingWrites('customerLedger', 0);
       unsubLedger?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, ledgerNeededImmediately]);
+  }, [
+    user,
+    workspaceStoreId,
+    isStandaloneWaiterMode,
+    isStandaloneCounterMode,
+    counterQueryReady,
+    counterCanReadCustomers,
+    ledgerNeededImmediately,
+  ]);
 
-  // Defer stockLogs subscription until user opens Inventory & Stock tab
+  // Defer stockLogs subscription until owner opens Inventory & Stock tab
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode || activeTab !== 'inventory') {
+    if (
+      !user ||
+      !workspaceStoreId ||
+      isStandaloneWaiterMode ||
+      isStandaloneCounterMode ||
+      activeTab !== 'inventory'
+    ) {
       setStockLogs([]);
       return;
     }
 
-    const logsPath = `stores/${activeStoreId}/stockLogs`;
+    const logsPath = `stores/${workspaceStoreId}/stockLogs`;
     const unsubLogs = onSnapshot(
       query(collection(db, logsPath), where('ownerId', '==', user.uid)),
       (snap) => {
@@ -1434,20 +1790,31 @@ function POSWorkspace() {
       reportCollectionPendingWrites('stockLogs', 0);
       unsubLogs();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, activeTab]);
+  }, [user, workspaceStoreId, isStandaloneWaiterMode, isStandaloneCounterMode, activeTab]);
 
-  // Subscribe to daily expenses and cash drawer shifts for owner workspace
+  // Subscribe to daily expenses and cash drawer shifts for workspace
   const cashExpensesNeededImmediately =
     activeTab === 'cash_expenses' || activeTab === 'analytics';
+  const counterCanManageDrawer =
+    !isStandaloneCounterMode || activeCounterGrant?.canManageDrawer !== false;
 
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+    if (
+      !user ||
+      !workspaceStoreId ||
+      isStandaloneWaiterMode ||
+      !counterQueryReady ||
+      !counterCanManageDrawer
+    ) {
       setExpenses([]);
       setCashShifts([]);
       return;
     }
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
     const cachedExpenses = readWarmCache<Expense[]>(`${cachePrefix}_expenses`);
     const cachedShifts = readWarmCache<CashShift[]>(`${cachePrefix}_cashShifts`);
     if (cachedExpenses) setExpenses(cachedExpenses);
@@ -1460,11 +1827,11 @@ function POSWorkspace() {
 
     const attachCashExpenseListeners = () => {
       if (disposed) return;
-      const expensesPath = `stores/${activeStoreId}/expenses`;
-      const shiftsPath = `stores/${activeStoreId}/cashShifts`;
+      const expensesPath = `stores/${workspaceStoreId}/expenses`;
+      const shiftsPath = `stores/${workspaceStoreId}/cashShifts`;
 
       unsubExpenses = onSnapshot(
-        query(collection(db, expensesPath), where('ownerId', '==', user.uid)),
+        query(collection(db, expensesPath), queryConstraint),
         (snap) => {
           if (
             snap.metadata.fromCache &&
@@ -1495,7 +1862,7 @@ function POSWorkspace() {
       );
 
       unsubShifts = onSnapshot(
-        query(collection(db, shiftsPath), where('ownerId', '==', user.uid)),
+        query(collection(db, shiftsPath), queryConstraint),
         (snap) => {
           if (
             snap.metadata.fromCache &&
@@ -1540,21 +1907,29 @@ function POSWorkspace() {
       unsubExpenses?.();
       unsubShifts?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, cashExpensesNeededImmediately]);
+  }, [
+    user,
+    workspaceStoreId,
+    isStandaloneWaiterMode,
+    isStandaloneCounterMode,
+    counterQueryReady,
+    counterCanManageDrawer,
+    cashExpensesNeededImmediately,
+  ]);
 
-  // Subscribe to suppliers, purchaseBills, and supplierPayments for Suppliers & Cash Drawer sync
+  // Subscribe to suppliers, purchaseBills, and supplierPayments for Owner Suppliers & Cash Drawer sync
   const suppliersNeededImmediately =
     activeTab === 'suppliers' || activeTab === 'cash_expenses';
 
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+    if (!user || !workspaceStoreId || isStandaloneWaiterMode || isStandaloneCounterMode) {
       setSuppliers([]);
       setPurchaseBills([]);
       setSupplierPayments([]);
       return;
     }
 
-    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
     const cachedSuppliers = readWarmCache<Supplier[]>(`${cachePrefix}_suppliers`);
     const cachedPurchaseBills = readWarmCache<PurchaseBill[]>(`${cachePrefix}_purchaseBills`);
     const cachedSupplierPayments = readWarmCache<SupplierPayment[]>(
@@ -1572,9 +1947,9 @@ function POSWorkspace() {
 
     const attachSupplierListeners = () => {
       if (disposed) return;
-      const suppliersPath = `stores/${activeStoreId}/suppliers`;
-      const billsPath = `stores/${activeStoreId}/purchaseBills`;
-      const paymentsPath = `stores/${activeStoreId}/supplierPayments`;
+      const suppliersPath = `stores/${workspaceStoreId}/suppliers`;
+      const billsPath = `stores/${workspaceStoreId}/purchaseBills`;
+      const paymentsPath = `stores/${workspaceStoreId}/supplierPayments`;
 
       unsubSuppliers = onSnapshot(
         query(collection(db, suppliersPath), where('ownerId', '==', user.uid)),
@@ -1690,7 +2065,13 @@ function POSWorkspace() {
       unsubBills?.();
       unsubPayments?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, suppliersNeededImmediately]);
+  }, [
+    user,
+    workspaceStoreId,
+    isStandaloneWaiterMode,
+    isStandaloneCounterMode,
+    suppliersNeededImmediately,
+  ]);
 
   const pendingKotTickets = useMemo(() => {
     return kotTickets
@@ -1751,11 +2132,11 @@ function POSWorkspace() {
 
   const handleMarkKotPrinted = useCallback(
     async (kotId: string) => {
-      if (!activeStoreId) return;
-      const path = `stores/${activeStoreId}/kotQueue/${kotId}`;
+      if (!workspaceStoreId) return;
+      const path = `stores/${workspaceStoreId}/kotQueue/${kotId}`;
       try {
         await commitFirestoreWrite(() =>
-          updateDoc(doc(db, 'stores', activeStoreId, 'kotQueue', kotId), {
+          updateDoc(doc(db, 'stores', workspaceStoreId, 'kotQueue', kotId), {
             status: 'printed',
             updatedAt: serverTimestamp(),
           })
@@ -1764,7 +2145,7 @@ function POSWorkspace() {
         reportSnapshotError(err, OperationType.UPDATE, path);
       }
     },
-    [activeStoreId]
+    [workspaceStoreId]
   );
 
   const handleUpdateKotKitchenStatus = useCallback(
@@ -1794,24 +2175,24 @@ function POSWorkspace() {
   );
 
   const handleClearPrintedKots = useCallback(async () => {
-    if (!activeStoreId) return;
+    if (!workspaceStoreId) return;
     const clearable = kotTickets.filter(
       (t) =>
         t.status === 'printed' &&
         (t.kitchenStatus === 'served' || t.ticketKind === 'reprint')
     );
     if (clearable.length === 0) return;
-    const path = `stores/${activeStoreId}/kotQueue`;
+    const path = `stores/${workspaceStoreId}/kotQueue`;
     try {
       const batch = writeBatch(db);
       clearable.slice(0, 400).forEach((ticket) => {
-        batch.delete(doc(db, 'stores', activeStoreId, 'kotQueue', ticket.id));
+        batch.delete(doc(db, 'stores', workspaceStoreId, 'kotQueue', ticket.id));
       });
       await commitFirestoreWrite(() => batch.commit());
     } catch (err) {
       reportSnapshotError(err, OperationType.DELETE, path);
     }
-  }, [activeStoreId, kotTickets]);
+  }, [workspaceStoreId, kotTickets]);
 
   const handlePrintKotTicket = useCallback(
     (ticket: KotTicket, autoPrint = false) => {
@@ -1824,8 +2205,8 @@ function POSWorkspace() {
   useEffect(() => {
     if (
       !kotAutoPrint ||
-      !activeStore ||
-      activeStore.businessType !== 'restaurant' ||
+      !workspaceStore ||
+      workspaceStore.businessType !== 'restaurant' ||
       isStandaloneWaiterMode ||
       printJob
     ) {
@@ -1837,7 +2218,7 @@ function POSWorkspace() {
     if (!nextTicket) return;
     autoDispatchedKotIdsRef.current.add(nextTicket.id);
     setPrintJob(buildPrintJobFromKot(nextTicket, true));
-  }, [kotAutoPrint, activeStore, isStandaloneWaiterMode, printJob, pendingKotTickets, buildPrintJobFromKot]);
+  }, [kotAutoPrint, workspaceStore, isStandaloneWaiterMode, printJob, pendingKotTickets, buildPrintJobFromKot]);
 
   const pendingCounterPrintJobs = useMemo(() => {
     return counterPrintJobs
@@ -1916,10 +2297,10 @@ function POSWorkspace() {
 
   const handleMarkCounterPrintDone = useCallback(
     async (printQueueId: string) => {
-      if (!activeStoreId || !printQueueId) return;
+      if (!workspaceStoreId || !printQueueId) return;
       try {
         await commitFirestoreWrite(() =>
-          updateDoc(doc(db, 'stores', activeStoreId, 'printQueue', printQueueId), {
+          updateDoc(doc(db, 'stores', workspaceStoreId, 'printQueue', printQueueId), {
             status: 'printed',
             updatedAt: serverTimestamp(),
           })
@@ -1928,15 +2309,15 @@ function POSWorkspace() {
         // Non-blocking
       }
     },
-    [activeStoreId]
+    [workspaceStoreId]
   );
 
-  // Auto-open & trigger print on Main Admin Counter POS whenever Waiter sends a remote print job
+  // Auto-open & trigger print on Main Admin / Counter POS whenever Waiter sends a remote print job
   useEffect(() => {
     if (
       !counterAutoPrint ||
-      !activeStore ||
-      activeStore.businessType !== 'restaurant' ||
+      !workspaceStore ||
+      workspaceStore.businessType !== 'restaurant' ||
       isStandaloneWaiterMode ||
       printJob
     ) {
@@ -1950,7 +2331,7 @@ function POSWorkspace() {
     setPrintJob(buildPrintJobFromCounterQueue(nextJob, true));
   }, [
     counterAutoPrint,
-    activeStore,
+    workspaceStore,
     isStandaloneWaiterMode,
     printJob,
     pendingCounterPrintJobs,
@@ -2149,11 +2530,20 @@ function POSWorkspace() {
   useBackHandler(
     Boolean(user && !isStandaloneWaiterMode && !onboardingRequired && activeTab !== 'billing'),
     () => {
-      const isCurrRetail = activeStore?.businessType === 'retail';
+      const isCurrRetail = workspaceStore?.businessType === 'retail';
       while (tabHistoryRef.current.length > 0) {
         const candidate = tabHistoryRef.current.pop()!;
+        const allowedInCounter =
+          !isStandaloneCounterMode ||
+          candidate === 'billing' ||
+          candidate === 'sales' ||
+          (!isCurrRetail && (candidate === 'waiter' || candidate === 'kot_queue')) ||
+          (isCurrRetail && candidate === 'barcodes') ||
+          (candidate === 'customers' && activeCounterGrant?.canManageCustomers !== false) ||
+          (candidate === 'cash_expenses' && activeCounterGrant?.canManageDrawer !== false);
         const validForStore =
-          (candidate !== 'super_admin' || isSuperAdminUser) &&
+          allowedInCounter &&
+          (candidate !== 'super_admin' || (isSuperAdminUser && !isStandaloneCounterMode)) &&
           (isCurrRetail
             ? candidate !== 'waiter' && candidate !== 'kot_queue'
             : candidate !== 'barcodes');
@@ -2188,7 +2578,7 @@ function POSWorkspace() {
               if (typeof window !== 'undefined') {
                 window.sessionStorage.setItem('bazaarflow_login_mode', mode);
               }
-              setPreferWaiterMode(mode === 'waiter');
+              setPreferPortalMode(mode);
               setUser(signedInUser);
             }}
           />
@@ -2199,10 +2589,14 @@ function POSWorkspace() {
     );
   }
 
-  // Only block routing until the active login path (Owner vs Waiter) can be determined safely
+  // Only block routing until the active login path (Owner vs Counter vs Waiter) can be determined safely
   const routingReady =
     (preferWaiterMode && waiterGrantsLoaded && (Boolean(activeWaiterGrant) || storesLoaded)) ||
-    (!preferWaiterMode && storesLoaded && (stores.length > 0 || waiterGrantsLoaded));
+    (preferCounterMode && counterGrantsLoaded && (Boolean(activeCounterGrant) || storesLoaded)) ||
+    (!preferWaiterMode &&
+      !preferCounterMode &&
+      storesLoaded &&
+      (stores.length > 0 || (waiterGrantsLoaded && counterGrantsLoaded)));
 
   if (!routingReady) {
     return <FullScreenLoader />;
@@ -2388,7 +2782,7 @@ function POSWorkspace() {
                 if (typeof window !== 'undefined') {
                   window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
                 }
-                setPreferWaiterMode(false);
+                setPreferPortalMode('owner');
               }}
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
             >
@@ -2404,39 +2798,201 @@ function POSWorkspace() {
     );
   }
 
-  const isRetail = activeStore?.businessType === 'retail';
+  // Signed in via Counter POS mode with an account that does not have active Counter Cashier access yet
+  if (preferCounterMode && !activeCounterGrant) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-7 space-y-4 text-center">
+          <div className="w-11 h-11 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-400 flex items-center justify-center mx-auto">
+            <Monitor className="w-5 h-5" />
+          </div>
+          <h2 className="text-lg font-bold font-display text-slate-900 dark:text-slate-100">
+            No Active Counter POS Access Found
+          </h2>
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            You signed in as{' '}
+            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+              {user.email}
+            </span>
+            . Counter cashier accounts must be created or enabled inside your store owner&apos;s POS under{' '}
+            <strong>Employees / Staff → Create Cashier Account</strong> using this exact email address.
+          </p>
+          <div className="flex flex-col gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => void signOut(auth)}
+              className="w-full rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2.5 text-xs font-semibold text-white dark:text-slate-900 cursor-pointer"
+            >
+              Sign Out / Switch Account
+            </button>
+            <button
+              type="button"
+              onClick={handleSwitchToOwnerMode}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {stores.length > 0
+                ? 'Open My Owner Console Instead'
+                : "I'm an Owner — Create Brand Workspace"}
+            </button>
+          </div>
+        </div>
+        <OfflineIndicator />
+        {exitConfirmModalNode}
+      </div>
+    );
+  }
+
+  // Standalone Counter Cashier POS loading / error / subscription lock gates
+  if (isStandaloneCounterMode && activeCounterGrant) {
+    if (counterSyncError) {
+      return (
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 text-center">
+            <Monitor className="w-8 h-8 mx-auto text-red-500" />
+            <h2 className="text-lg font-bold font-display text-slate-900 dark:text-slate-100">
+              Counter POS Session Paused
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {counterSyncError}
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
+              {(stores.length > 0 || isSuperAdminUser) && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToOwnerMode}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  {isSuperAdminUser && stores.length === 0 ? 'Open Super Admin' : 'Switch to Owner POS'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void signOut(auth)}
+                className="rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+          <OfflineIndicator />
+          {exitConfirmModalNode}
+        </div>
+      );
+    }
+
+    if (!counterMemberReady || !counterStore) {
+      return (
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+          <div className="flex flex-col items-center gap-3 text-center">
+            <div className="w-8 h-8 rounded-full border-2 border-slate-300 dark:border-slate-700 border-t-slate-900 dark:border-t-slate-100 animate-spin" />
+            <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+              Connecting to {activeCounterGrant.storeName}...
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Loading counter POS & drawer for {activeCounterGrant.employeeName}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (counterStoreSub.isLocked && !isSuperAdminUser) {
+      const pauseReason = counterStoreSub.isSuspended
+        ? `${counterStore.name}'s workspace is currently suspended by the administrator.`
+        : `${counterStore.name}'s subscription or trial has expired. Please ask the store owner to renew the plan.`;
+
+      return (
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 text-center">
+            <Monitor className="w-8 h-8 mx-auto text-amber-600 dark:text-amber-400" />
+            <h2 className="text-lg font-bold font-display text-slate-900 dark:text-slate-100">
+              Counter POS Access Paused
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {pauseReason}
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
+              {(stores.length > 0 || isSuperAdminUser) && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToOwnerMode}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  {isSuperAdminUser && stores.length === 0 ? 'Open Super Admin' : 'Switch to Owner POS'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void signOut(auth)}
+                className="rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+          <OfflineIndicator />
+          {exitConfirmModalNode}
+        </div>
+      );
+    }
+  }
+
+  const isRetail = workspaceStore?.businessType === 'retail';
 
   const navItems: {
     id: AppTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
-  }[] = [
-    ...(isSuperAdminUser
-      ? [{ id: 'super_admin' as const, label: 'SaaS Super Admin', icon: ShieldCheck }]
-      : []),
-    { id: 'billing', label: 'POS Billing', icon: ShoppingCart },
-    ...(!isRetail && activeStore
-      ? [
-          { id: 'waiter' as const, label: 'Waiter Order & KOT', icon: Smartphone },
-          {
-            id: 'kot_queue' as const,
-            label: 'Kitchen Display & KOT',
-            icon: Printer,
-            badge: pendingKotTickets.length + readyKotTickets.length,
-          },
-        ]
-      : []),
-    { id: 'inventory', label: 'Inventory & Stock', icon: Package },
-    ...(isRetail ? [{ id: 'barcodes' as const, label: 'Barcode Labels', icon: Barcode }] : []),
-    { id: 'sales', label: 'Sales & Bills', icon: Receipt },
-    { id: 'customers', label: 'Customer Udhaar', icon: BookUser },
-    { id: 'suppliers', label: 'Suppliers & Purchases', icon: Truck },
-    { id: 'cash_expenses', label: 'Cash & Expenses', icon: Wallet },
-    { id: 'employees', label: 'Employees / Staff', icon: Users },
-    { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
-    { id: 'settings', label: 'Brand Settings', icon: Settings },
-  ];
+  }[] = isStandaloneCounterMode
+    ? [
+        { id: 'billing', label: 'POS Billing', icon: ShoppingCart },
+        ...(!isRetail && workspaceStore
+          ? [
+              { id: 'waiter' as const, label: 'Waiter Order & KOT', icon: Smartphone },
+              {
+                id: 'kot_queue' as const,
+                label: 'Kitchen Display & KOT',
+                icon: Printer,
+                badge: pendingKotTickets.length + readyKotTickets.length,
+              },
+            ]
+          : []),
+        ...(isRetail ? [{ id: 'barcodes' as const, label: 'Barcode Labels', icon: Barcode }] : []),
+        { id: 'sales', label: 'Sales & Bills', icon: Receipt },
+        ...(activeCounterGrant?.canManageCustomers !== false
+          ? [{ id: 'customers' as const, label: 'Customer Udhaar', icon: BookUser }]
+          : []),
+        ...(activeCounterGrant?.canManageDrawer !== false
+          ? [{ id: 'cash_expenses' as const, label: 'Cash & Expenses', icon: Wallet }]
+          : []),
+      ]
+    : [
+        ...(isSuperAdminUser
+          ? [{ id: 'super_admin' as const, label: 'SaaS Super Admin', icon: ShieldCheck }]
+          : []),
+        { id: 'billing', label: 'POS Billing', icon: ShoppingCart },
+        ...(!isRetail && workspaceStore
+          ? [
+              { id: 'waiter' as const, label: 'Waiter Order & KOT', icon: Smartphone },
+              {
+                id: 'kot_queue' as const,
+                label: 'Kitchen Display & KOT',
+                icon: Printer,
+                badge: pendingKotTickets.length + readyKotTickets.length,
+              },
+            ]
+          : []),
+        { id: 'inventory', label: 'Inventory & Stock', icon: Package },
+        ...(isRetail ? [{ id: 'barcodes' as const, label: 'Barcode Labels', icon: Barcode }] : []),
+        { id: 'sales', label: 'Sales & Bills', icon: Receipt },
+        { id: 'customers', label: 'Customer Udhaar', icon: BookUser },
+        { id: 'suppliers', label: 'Suppliers & Purchases', icon: Truck },
+        { id: 'cash_expenses', label: 'Cash & Expenses', icon: Wallet },
+        { id: 'employees', label: 'Employees / Staff', icon: Users },
+        { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
+        { id: 'settings', label: 'Brand Settings', icon: Settings },
+      ];
 
   const currentTabLabel = navItems.find((n) => n.id === activeTab)?.label ?? 'POS Billing';
   const isWriteRestrictedTab =
@@ -2461,38 +3017,51 @@ function POSWorkspace() {
             title="Refresh App"
             aria-label="Refresh App"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs overflow-hidden shrink-0 cursor-pointer transition-transform hover:scale-105 active:scale-95 focus:outline-none focus:ring-2 focus:ring-slate-400/50"
-            style={{ backgroundColor: activeStore?.primaryColor ?? '#0F766E' }}
+            style={{ backgroundColor: workspaceStore?.primaryColor ?? '#0F766E' }}
           >
-            {activeStore?.logoDataUrl ? (
+            {workspaceStore?.logoDataUrl ? (
               <img
-                src={activeStore.logoDataUrl}
-                alt={activeStore.name}
+                src={workspaceStore.logoDataUrl}
+                alt={workspaceStore.name}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-contain bg-white p-0.5"
               />
             ) : (
-              (activeStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
+              (workspaceStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => setStoreMenuOpen((v) => !v)}
-            className="flex-1 flex items-center justify-between gap-2 min-w-0 text-left rounded-md py-0.5 px-1 -my-0.5 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
-            aria-label="Switch brand or outlet"
-          >
-            <div className="min-w-0">
+          {isStandaloneCounterMode ? (
+            <div className="flex-1 min-w-0 py-0.5 px-1">
               <div className="text-sm font-bold font-display text-slate-900 dark:text-slate-100 truncate">
-                {activeStore?.name ?? 'Select Store'}
+                {workspaceStore?.name ?? 'Counter POS'}
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {activeStore?.businessType === 'restaurant' ? 'Restaurant Mode' : 'Retail Shop Mode'}
+              <div className="text-[11px] font-medium text-sky-700 dark:text-sky-400 truncate">
+                Counter Cashier · {activeCounterGrant?.employeeName ?? 'Staff'}
               </div>
             </div>
-            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-          </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setStoreMenuOpen((v) => !v)}
+              className="flex-1 flex items-center justify-between gap-2 min-w-0 text-left rounded-md py-0.5 px-1 -my-0.5 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
+              aria-label="Switch brand or outlet"
+            >
+              <div className="min-w-0">
+                <div className="text-sm font-bold font-display text-slate-900 dark:text-slate-100 truncate">
+                  {workspaceStore?.name ?? 'Select Store'}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {workspaceStore?.businessType === 'restaurant'
+                    ? 'Restaurant Mode'
+                    : 'Retail Shop Mode'}
+                </div>
+              </div>
+              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+            </button>
+          )}
         </div>
 
-        {storeMenuOpen && (
+        {!isStandaloneCounterMode && storeMenuOpen && (
           <div className="absolute left-4 right-4 top-[74px] z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1.5">
             <div className="px-3 py-1 text-[11px] font-medium text-slate-400">Your Brands & Outlets</div>
             <div className="max-h-52 overflow-y-auto">
@@ -2592,7 +3161,9 @@ function POSWorkspace() {
         <div className="flex items-center justify-between gap-2 px-1 pt-1">
           <div className="min-w-0">
             <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
-              {user.displayName || 'Store Owner'}
+              {isStandaloneCounterMode
+                ? activeCounterGrant?.employeeName || user.displayName || 'Counter Cashier'
+                : user.displayName || 'Store Owner'}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
               {user.email}
@@ -2677,21 +3248,21 @@ function POSWorkspace() {
                 title="Refresh App"
                 aria-label="Refresh App"
                 className="lg:hidden w-7 h-7 rounded-md flex items-center justify-center text-white font-display font-bold text-[11px] overflow-hidden shrink-0 cursor-pointer active:scale-95 transition-transform"
-                style={{ backgroundColor: activeStore?.primaryColor ?? '#0F766E' }}
+                style={{ backgroundColor: workspaceStore?.primaryColor ?? '#0F766E' }}
               >
-                {activeStore?.logoDataUrl ? (
+                {workspaceStore?.logoDataUrl ? (
                   <img
-                    src={activeStore.logoDataUrl}
-                    alt={activeStore.name}
+                    src={workspaceStore.logoDataUrl}
+                    alt={workspaceStore.name}
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-contain bg-white p-0.5"
                   />
                 ) : (
-                  (activeStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
+                  (workspaceStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
                 )}
               </button>
               <span className="font-semibold font-display text-slate-900 dark:text-slate-100 truncate">
-                {activeStore?.name ?? 'BazaarFlow POS'}
+                {workspaceStore?.name ?? 'BazaarFlow POS'}
               </span>
               <span className="text-slate-300 dark:text-slate-700 shrink-0">/</span>
               <span className="text-slate-600 dark:text-slate-400 truncate">{currentTabLabel}</span>
@@ -2699,7 +3270,7 @@ function POSWorkspace() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 max-w-[58vw] sm:max-w-none overflow-x-auto">
-            {isSuperAdminUser && (
+            {!isStandaloneCounterMode && isSuperAdminUser && (
               <button
                 type="button"
                 onClick={() =>
@@ -2715,7 +3286,7 @@ function POSWorkspace() {
                 <span>{activeTab === 'super_admin' ? 'Back to POS' : 'Super Admin'}</span>
               </button>
             )}
-            {!isRetail && activeStore && recentWaiterBills.length > 0 && (
+            {!isRetail && workspaceStore && recentWaiterBills.length > 0 && (
               <button
                 type="button"
                 onClick={() => setPrintJob({ type: 'receipt', sale: recentWaiterBills[0] })}
@@ -2725,7 +3296,7 @@ function POSWorkspace() {
                 <span>{recentWaiterBills.length} Bill Cleared</span>
               </button>
             )}
-            {!isRetail && activeStore && readyKotTickets.length > 0 && (
+            {!isRetail && workspaceStore && readyKotTickets.length > 0 && (
               <button
                 type="button"
                 onClick={() => setActiveTab('kot_queue')}
@@ -2735,7 +3306,7 @@ function POSWorkspace() {
                 <span>{readyKotTickets.length} Ready to Serve</span>
               </button>
             )}
-            {!isRetail && activeStore && pendingKotTickets.length > 0 && (
+            {!isRetail && workspaceStore && pendingKotTickets.length > 0 && (
               <button
                 type="button"
                 onClick={() => setActiveTab('kot_queue')}
@@ -2747,6 +3318,32 @@ function POSWorkspace() {
                 </span>
               </button>
             )}
+            {isStandaloneCounterMode && (stores.length > 0 || isSuperAdminUser) && (
+              <button
+                type="button"
+                onClick={handleSwitchToOwnerMode}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Store className="w-3.5 h-3.5" />
+                <span>{isSuperAdminUser && stores.length === 0 ? 'Super Admin' : 'Owner POS'}</span>
+              </button>
+            )}
+            {!isStandaloneCounterMode && activeCounterGrant && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined') {
+                    window.sessionStorage.setItem('bazaarflow_login_mode', 'counter');
+                  }
+                  setPreferPortalMode('counter');
+                  setActiveTab('billing');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50 dark:bg-sky-950/30 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-950/50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                <span>Counter POS</span>
+              </button>
+            )}
             {activeWaiterGrant && (
               <button
                 type="button"
@@ -2754,7 +3351,7 @@ function POSWorkspace() {
                   if (typeof window !== 'undefined') {
                     window.sessionStorage.setItem('bazaarflow_login_mode', 'waiter');
                   }
-                  setPreferWaiterMode(true);
+                  setPreferPortalMode('waiter');
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -2762,28 +3359,30 @@ function POSWorkspace() {
                 <span>Waiter Mobile</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setCreateStoreOpen(true)}
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>New Brand</span>
-            </button>
+            {!isStandaloneCounterMode && (
+              <button
+                type="button"
+                onClick={() => setCreateStoreOpen(true)}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Brand</span>
+              </button>
+            )}
           </div>
         </header>
 
         <main className="flex-1 lg:overflow-y-auto px-3 py-3 sm:p-6 w-full min-w-0 overflow-x-clip no-print">
           <div className="max-w-[1600px] w-full min-w-0 mx-auto">
-          {isSuperAdminUser && activeTab === 'super_admin' ? (
+          {!isStandaloneCounterMode && isSuperAdminUser && activeTab === 'super_admin' ? (
             <Suspense fallback={<TabPanelLoader />}>
               <SuperAdminView currentUserEmail={user.email ?? ''} />
             </Suspense>
-          ) : !storesLoaded ? (
+          ) : !isStandaloneCounterMode && !storesLoaded ? (
             <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
               Loading your workspaces...
             </div>
-          ) : !activeStore ? (
+          ) : !workspaceStore ? (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center max-w-lg mx-auto mt-10 space-y-4">
               <h2 className="text-xl font-bold font-display text-slate-900 dark:text-slate-100">
                 Set up your first shop or restaurant
@@ -2802,11 +3401,12 @@ function POSWorkspace() {
           ) : (
             <>
               {!isSuperAdminUser &&
-                !activeStoreSub.isLocked &&
-                (activeStoreSub.isTrial || activeStoreSub.isExpiringSoon) && (
+                !isStandaloneCounterMode &&
+                !workspaceStoreSub.isLocked &&
+                (workspaceStoreSub.isTrial || workspaceStoreSub.isExpiringSoon) && (
                   <div
                     className={`mb-4 rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
-                      activeStoreSub.isExpiringSoon
+                      workspaceStoreSub.isExpiringSoon
                         ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
                         : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
                     }`}
@@ -2814,28 +3414,28 @@ function POSWorkspace() {
                     <div className="flex items-center gap-2 min-w-0">
                       <Clock
                         className={`w-3.5 h-3.5 shrink-0 ${
-                          activeStoreSub.isExpiringSoon
+                          workspaceStoreSub.isExpiringSoon
                             ? 'text-amber-600 dark:text-amber-400'
                             : 'brand-text'
                         }`}
                       />
                       <span className="truncate">
                         <strong>
-                          {activeStoreSub.isTrial
+                          {workspaceStoreSub.isTrial
                             ? '14-Day Free Trial'
-                            : activeStoreSub.planLabel}
+                            : workspaceStoreSub.planLabel}
                         </strong>
                         {' · '}
                         <span className="font-mono tabular-nums font-semibold">
-                          {activeStoreSub.daysRemaining ?? 0} day
-                          {activeStoreSub.daysRemaining === 1 ? '' : 's'} left
+                          {workspaceStoreSub.daysRemaining ?? 0} day
+                          {workspaceStoreSub.daysRemaining === 1 ? '' : 's'} left
                         </span>
                         {' · '}
-                        Ends {formatSubscriptionDate(activeStoreSub.expiresAtMs)}
+                        Ends {formatSubscriptionDate(workspaceStoreSub.expiresAtMs)}
                       </span>
                     </div>
                     <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      Store ID: {activeStore.id}
+                      Store ID: {workspaceStore.id}
                     </span>
                   </div>
                 )}
@@ -2856,15 +3456,15 @@ function POSWorkspace() {
                             {bill.employeeName ? ` (${bill.employeeName})` : ''}
                           </div>
                           <div className="text-xs text-emerald-800 dark:text-emerald-300 truncate">
-                            {formatSalePaymentLabel(bill, activeStore.currency)} · Total{' '}
+                            {formatSalePaymentLabel(bill, workspaceStore.currency)} · Total{' '}
                             <strong className="font-mono">
-                              {formatMoney(bill.total, activeStore.currency)}
+                              {formatMoney(bill.total, workspaceStore.currency)}
                             </strong>
                             {bill.paymentMethod === 'cash' && (
                               <>
                                 {' · '}Received{' '}
                                 <span className="font-mono">
-                                  {formatMoney(bill.amountTendered, activeStore.currency)}
+                                  {formatMoney(bill.amountTendered, workspaceStore.currency)}
                                 </span>
                               </>
                             )}
@@ -2872,7 +3472,7 @@ function POSWorkspace() {
                               <>
                                 {' · '}Return{' '}
                                 <span className="font-mono">
-                                  {formatMoney(bill.changeDue, activeStore.currency)}
+                                  {formatMoney(bill.changeDue, workspaceStore.currency)}
                                 </span>
                               </>
                             )}
@@ -3016,10 +3616,10 @@ function POSWorkspace() {
                   </div>
                 </div>
               )}
-              {activeStoreSub.isLocked && !isSuperAdminUser && isWriteRestrictedTab ? (
+              {workspaceStoreSub.isLocked && !isSuperAdminUser && isWriteRestrictedTab ? (
                 <SubscriptionLockPanel
-                  store={activeStore}
-                  subscription={activeStoreSub}
+                  store={workspaceStore}
+                  subscription={workspaceStoreSub}
                   onGoToSales={() => setActiveTab('sales')}
                   onGoToAnalytics={() => setActiveTab('analytics')}
                 />
@@ -3027,17 +3627,18 @@ function POSWorkspace() {
                 <Suspense fallback={<TabPanelLoader />}>
                   {activeTab === 'billing' && (
                     <BillingView
-                      store={activeStore}
+                      store={workspaceStore}
                       products={products}
                       sales={sales}
                       tableSessions={tableSessions}
                       kotTickets={kotTickets}
                       customers={customers}
                       employees={employees}
-                      ownerId={user.uid}
+                      lockedEmployee={lockedCounterEmployee}
+                      ownerId={workspaceOwnerId}
                       onPrintJob={setPrintJob}
                       onUpdateKitchenStatus={(kotId, nextStatus) =>
-                        handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
+                        handleUpdateKotKitchenStatus(workspaceStore.id, kotId, nextStatus, true)
                       }
                       onGoToInventory={() => setActiveTab('inventory')}
                       onGoToEmployees={() => setActiveTab('employees')}
@@ -3045,20 +3646,20 @@ function POSWorkspace() {
                   )}
                   {activeTab === 'waiter' && !isRetail && (
                     <WaiterOrderView
-                      store={activeStore}
+                      store={workspaceStore}
                       products={products}
                       tableSessions={tableSessions}
                       kotTickets={kotTickets}
                       employees={employees}
                       onPrintJob={setPrintJob}
                       onUpdateKitchenStatus={(kotId, nextStatus) =>
-                        handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
+                        handleUpdateKotKitchenStatus(workspaceStore.id, kotId, nextStatus, true)
                       }
                     />
                   )}
                   {activeTab === 'kot_queue' && !isRetail && (
                     <KitchenKotQueueView
-                      store={activeStore}
+                      store={workspaceStore}
                       tickets={kotTickets}
                       soundEnabled={kotSoundEnabled}
                       onToggleSound={() => setKotSoundEnabled((v) => !v)}
@@ -3067,15 +3668,16 @@ function POSWorkspace() {
                       onPrintTicket={handlePrintKotTicket}
                       onMarkPrinted={handleMarkKotPrinted}
                       onUpdateKitchenStatus={(kotId, nextStatus) =>
-                        handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
+                        handleUpdateKotKitchenStatus(workspaceStore.id, kotId, nextStatus, true)
                       }
                       onClearPrinted={handleClearPrintedKots}
+                      allowClearHistory={!isStandaloneCounterMode}
                       onTestBell={playKitchenBellChime}
                     />
                   )}
-                  {activeTab === 'inventory' && (
+                  {activeTab === 'inventory' && !isStandaloneCounterMode && (
                     <InventoryView
-                      store={activeStore}
+                      store={workspaceStore}
                       products={products}
                       stockLogs={stockLogs}
                       ownerId={user.uid}
@@ -3083,35 +3685,39 @@ function POSWorkspace() {
                   )}
                   {activeTab === 'barcodes' && isRetail && (
                     <BarcodeStudioView
-                      store={activeStore}
+                      store={workspaceStore}
                       products={products}
                       onPrintJob={setPrintJob}
                     />
                   )}
                   {activeTab === 'sales' && (
                     <SalesHistoryView
-                      store={activeStore}
+                      store={workspaceStore}
                       sales={sales}
                       products={products}
                       employees={employees}
                       customers={customers}
-                      ownerId={user.uid}
+                      ownerId={workspaceOwnerId}
+                      allowVoid={!isStandaloneCounterMode || Boolean(activeCounterGrant?.canVoidBills)}
+                      hideProfit={isStandaloneCounterMode}
                       onPrintJob={setPrintJob}
                     />
                   )}
-                  {activeTab === 'customers' && (
-                    <CustomerUdhaarView
-                      store={activeStore}
-                      customers={customers}
-                      customerLedger={customerLedger}
-                      employees={employees}
-                      ownerId={user.uid}
-                      onPrintJob={setPrintJob}
-                    />
-                  )}
-                  {activeTab === 'suppliers' && (
+                  {activeTab === 'customers' &&
+                    (!isStandaloneCounterMode || activeCounterGrant?.canManageCustomers !== false) && (
+                      <CustomerUdhaarView
+                        store={workspaceStore}
+                        customers={customers}
+                        customerLedger={customerLedger}
+                        employees={employees}
+                        lockedEmployee={lockedCounterEmployee}
+                        ownerId={workspaceOwnerId}
+                        onPrintJob={setPrintJob}
+                      />
+                    )}
+                  {activeTab === 'suppliers' && !isStandaloneCounterMode && (
                     <SuppliersAndPurchasesView
-                      store={activeStore}
+                      store={workspaceStore}
                       suppliers={suppliers}
                       purchaseBills={purchaseBills}
                       supplierPayments={supplierPayments}
@@ -3121,23 +3727,27 @@ function POSWorkspace() {
                       onPrintJob={setPrintJob}
                     />
                   )}
-                  {activeTab === 'cash_expenses' && (
-                    <CashAndExpensesView
-                      store={activeStore}
-                      sales={sales}
-                      expenses={expenses}
-                      cashShifts={cashShifts}
-                      customerLedger={customerLedger}
-                      supplierPayments={supplierPayments}
-                      purchaseBills={purchaseBills}
-                      employees={employees}
-                      ownerId={user.uid}
-                      onPrintJob={setPrintJob}
-                    />
-                  )}
-                  {activeTab === 'employees' && (
+                  {activeTab === 'cash_expenses' &&
+                    (!isStandaloneCounterMode || activeCounterGrant?.canManageDrawer !== false) && (
+                      <CashAndExpensesView
+                        store={workspaceStore}
+                        sales={sales}
+                        expenses={expenses}
+                        cashShifts={cashShifts}
+                        customerLedger={customerLedger}
+                        supplierPayments={supplierPayments}
+                        purchaseBills={purchaseBills}
+                        employees={employees}
+                        lockedEmployee={lockedCounterEmployee}
+                        allowDeleteExpense={!isStandaloneCounterMode}
+                        hideProfit={isStandaloneCounterMode}
+                        ownerId={workspaceOwnerId}
+                        onPrintJob={setPrintJob}
+                      />
+                    )}
+                  {activeTab === 'employees' && !isStandaloneCounterMode && (
                     <EmployeesView
-                      store={activeStore}
+                      store={workspaceStore}
                       employees={employees}
                       sales={sales}
                       tableSessions={tableSessions}
@@ -3145,9 +3755,9 @@ function POSWorkspace() {
                       isSuperAdmin={isSuperAdminUser}
                     />
                   )}
-                  {activeTab === 'analytics' && (
+                  {activeTab === 'analytics' && !isStandaloneCounterMode && (
                     <AnalyticsView
-                      store={activeStore}
+                      store={workspaceStore}
                       sales={sales}
                       products={products}
                       employees={employees}
@@ -3156,9 +3766,10 @@ function POSWorkspace() {
                       onPrintJob={setPrintJob}
                     />
                   )}
-                  {activeTab === 'settings' && (
+                  {activeTab === 'settings' && !isStandaloneCounterMode && (
                     <SettingsView
-                      store={activeStore}
+                      store={workspaceStore}
+                      ownerId={user.uid}
                       darkMode={darkMode}
                       onToggleDarkMode={() => setDarkMode((v) => !v)}
                       userEmail={user.email}
@@ -3200,11 +3811,11 @@ function POSWorkspace() {
       )}
 
       {/* Unified Thermal Receipt, KOT, Barcode Sheet & Daily Z-Report Printer */}
-      {activeStore && printJob && (
+      {workspaceStore && printJob && (
         <Suspense fallback={null}>
           <PrintModal
             job={printJob}
-            store={activeStore}
+            store={workspaceStore}
             onClose={() => setPrintJob(null)}
             onMarkKotPrinted={(kotId) => void handleMarkKotPrinted(kotId)}
             onMarkCounterPrintDone={(printQueueId) => void handleMarkCounterPrintDone(printQueueId)}

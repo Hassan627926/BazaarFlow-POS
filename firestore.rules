@@ -134,6 +134,51 @@ service cloud.firestore {
         getAfter(/databases/$(database)/documents/waiterAccess/$(data.accessId)).data.waiterEmail == data.waiterEmail;
     }
 
+    // Master Gate: Synchronous Counter / Cashier RBAC verification backed by owner-controlled /counterAccess grant
+    function isActiveCounterStaff(storeId) {
+      return isAuthenticatedUser() &&
+        exists(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.active == true &&
+        exists(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)) &&
+        get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data.storeId == storeId &&
+        get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data.active == true &&
+        get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data.counterEmail == authEmailLower();
+    }
+
+    function counterCanVoidBills(storeId) {
+      return ('canVoidBills' in get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data) &&
+        get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data.canVoidBills == true;
+    }
+
+    function counterCanManageDrawer(storeId) {
+      return !('canManageDrawer' in get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data) ||
+        get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data.canManageDrawer == true;
+    }
+
+    function counterCanManageCustomers(storeId) {
+      return !('canManageCustomers' in get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data) ||
+        get(/databases/$(database)/documents/counterAccess/$(get(/databases/$(database)/documents/stores/$(storeId)/counterMembers/$(request.auth.uid)).data.accessId)).data.canManageCustomers == true;
+    }
+
+    function hasMatchingActiveCounterGrant(data, storeId) {
+      return isValidId(data.accessId) &&
+        exists(/databases/$(database)/documents/counterAccess/$(data.accessId)) &&
+        get(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.storeId == storeId &&
+        get(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.ownerId == data.ownerId &&
+        get(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.employeeId == data.employeeId &&
+        get(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.counterEmail == authEmailLower() &&
+        get(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.active == true;
+    }
+
+    function hasOwnerMatchingCounterGrantAfter(data, storeId) {
+      return isValidId(data.accessId) &&
+        existsAfter(/databases/$(database)/documents/counterAccess/$(data.accessId)) &&
+        getAfter(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.storeId == storeId &&
+        getAfter(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.ownerId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.employeeId == data.employeeId &&
+        getAfter(/databases/$(database)/documents/counterAccess/$(data.accessId)).data.counterEmail == data.counterEmail;
+    }
+
     // ── Validation Blueprints (Anti-Update-Gap) ─────────────────────────────
     function isValidStore(data) {
       return data.keys().hasAll([
@@ -332,7 +377,6 @@ service cloud.firestore {
           'totalCreditPaid', 'creditLimit', 'notes', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
         isValidId(data.storeId) &&
         data.storeId == storeId &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
@@ -360,7 +404,6 @@ service cloud.firestore {
           'saleId', 'invoiceNumber', 'note', 'employeeId', 'employeeName', 'createdAt'
         ]) &&
         isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
         isValidId(data.storeId) &&
         data.storeId == storeId &&
         isValidId(data.customerId) &&
@@ -388,6 +431,7 @@ service cloud.firestore {
           'ownerId', 'storeId', 'name', 'role', 'phone', 'cnic',
           'shift', 'notes', 'loginEmail', 'waiterUid', 'mobileAccess',
           'canEditOrders', 'canPrintKot', 'canViewPrices', 'canSettleBills',
+          'counterUid', 'counterAccess', 'canVoidBills', 'canManageDrawer', 'canManageCustomers',
           'active', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -407,6 +451,11 @@ service cloud.firestore {
         (!('canPrintKot' in data) || data.canPrintKot is bool) &&
         (!('canViewPrices' in data) || data.canViewPrices is bool) &&
         (!('canSettleBills' in data) || data.canSettleBills is bool) &&
+        (!('counterUid' in data) || (data.counterUid is string && data.counterUid.size() <= 128)) &&
+        (!('counterAccess' in data) || data.counterAccess is bool) &&
+        (!('canVoidBills' in data) || data.canVoidBills is bool) &&
+        (!('canManageDrawer' in data) || data.canManageDrawer is bool) &&
+        (!('canManageCustomers' in data) || data.canManageCustomers is bool) &&
         data.active is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -458,6 +507,57 @@ service cloud.firestore {
         isValidId(data.waiterUid) &&
         data.waiterUid == memberUid &&
         data.waiterEmail is string && data.waiterEmail.size() >= 3 && data.waiterEmail.size() <= 120 &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCounterAccess(data) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'storeName', 'businessType', 'employeeId', 'employeeName',
+          'role', 'counterEmail', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'storeName', 'businessType', 'employeeId', 'employeeName',
+          'role', 'counterEmail', 'counterUid', 'canVoidBills', 'canManageDrawer',
+          'canManageCustomers', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 80 &&
+        data.businessType in ['retail', 'restaurant'] &&
+        isValidId(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 80 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 40 &&
+        data.counterEmail is string && data.counterEmail.size() >= 3 && data.counterEmail.size() <= 120 &&
+        (!('counterUid' in data) || (data.counterUid is string && data.counterUid.size() <= 128)) &&
+        (!('canVoidBills' in data) || data.canVoidBills is bool) &&
+        (!('canManageDrawer' in data) || data.canManageDrawer is bool) &&
+        (!('canManageCustomers' in data) || data.canManageCustomers is bool) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCounterMember(data, storeId, memberUid) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'accessId', 'employeeId', 'employeeName',
+          'counterUid', 'counterEmail', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'accessId', 'employeeId', 'employeeName',
+          'counterUid', 'counterEmail', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        isValidId(data.accessId) &&
+        isValidId(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 80 &&
+        isValidId(data.counterUid) &&
+        data.counterUid == memberUid &&
+        data.counterEmail is string && data.counterEmail.size() >= 3 && data.counterEmail.size() <= 120 &&
         data.active is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -574,7 +674,6 @@ service cloud.firestore {
           'employeeId', 'employeeName', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
         isValidId(data.storeId) &&
         data.storeId == storeId &&
         data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
@@ -606,7 +705,6 @@ service cloud.firestore {
           'notes', 'openedAt', 'closedAt', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
         isValidId(data.storeId) &&
         data.storeId == storeId &&
         data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
@@ -781,13 +879,63 @@ service cloud.firestore {
         isStoreOwner(existing().storeId);
     }
 
+    // ── /counterAccess/{accessId} ───────────────────────────────────────────
+    // Owner manages Counter/Cashier POS grants; cashier can only read their own grant
+    match /counterAccess/{accessId} {
+      allow get: if isAuthenticatedUser() &&
+        isValidId(accessId) && (
+          existing().ownerId == request.auth.uid ||
+          existing().counterEmail == authEmailLower() ||
+          ('counterUid' in existing() && existing().counterUid == request.auth.uid)
+        );
+
+      allow list: if isAuthenticatedUser() && (
+        existing().ownerId == request.auth.uid ||
+        existing().counterEmail == authEmailLower() ||
+        ('counterUid' in existing() && existing().counterUid == request.auth.uid)
+      );
+
+      allow create: if isAuthenticatedUser() &&
+        isValidId(accessId) &&
+        isValidCounterAccess(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isStoreOwner(incoming().storeId) &&
+        storeHasActiveSubscription(incoming().storeId);
+
+      allow update: if isAuthenticatedUser() &&
+        isValidId(accessId) &&
+        isValidCounterAccess(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().storeId == existing().storeId &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isStoreOwner(existing().storeId) &&
+        (
+          incoming().active == false ||
+          storeHasActiveSubscription(existing().storeId)
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'storeName', 'businessType', 'employeeName', 'role', 'counterEmail', 'counterUid',
+          'canVoidBills', 'canManageDrawer', 'canManageCustomers', 'active', 'updatedAt'
+        ]);
+
+      allow delete: if isAuthenticatedUser() &&
+        isValidId(accessId) &&
+        existing().ownerId == request.auth.uid &&
+        isStoreOwner(existing().storeId);
+    }
+
     // ── /stores/{storeId} ───────────────────────────────────────────────────
     match /stores/{storeId} {
       allow get: if isAuthenticatedUser() &&
         isValidId(storeId) && (
           existing().ownerId == request.auth.uid ||
           isSuperAdmin() ||
-          isActiveWaiter(storeId)
+          isActiveWaiter(storeId) ||
+          isActiveCounterStaff(storeId)
         );
 
       allow list: if isAuthenticatedUser() && (
@@ -925,18 +1073,88 @@ service cloud.firestore {
           );
       }
 
+      // ── /stores/{storeId}/counterMembers/{memberUid} ──────────────────────
+      match /counterMembers/{memberUid} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(memberUid) && (
+            memberUid == request.auth.uid ||
+            isStoreOwner(storeId)
+          );
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(memberUid) &&
+          isValidCounterMember(incoming(), storeId, memberUid) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            // Tier 1 (Owner): Provisioning a counter/cashier login account directly inside Owner POS
+            (
+              isStoreOwner(storeId) &&
+              incoming().ownerId == request.auth.uid &&
+              hasOwnerMatchingCounterGrantAfter(incoming(), storeId)
+            ) ||
+            // Tier 2 (Verified Counter Staff): Self-binding on Google sign-in against active owner grant
+            (
+              isVerifiedEmailUser() &&
+              memberUid == request.auth.uid &&
+              incoming().counterEmail == authEmailLower() &&
+              incoming().active == true &&
+              storeExists(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId) &&
+              hasMatchingActiveCounterGrant(incoming(), storeId)
+            )
+          );
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(memberUid) &&
+          isValidCounterMember(incoming(), storeId, memberUid) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().counterUid == existing().counterUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'accessId', 'employeeId', 'employeeName', 'counterEmail', 'active', 'updatedAt'
+          ]) && (
+            // Tier 1 (Owner): Updating/pausing counter membership
+            (
+              existing().ownerId == request.auth.uid &&
+              isStoreOwner(storeId)
+            ) ||
+            // Tier 2 (Counter Staff): Refreshing own active membership
+            (
+              memberUid == request.auth.uid &&
+              incoming().counterEmail == authEmailLower() &&
+              incoming().active == true &&
+              hasMatchingActiveCounterGrant(incoming(), storeId)
+            )
+          );
+
+        allow delete: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(memberUid) && (
+            memberUid == request.auth.uid ||
+            isStoreOwner(storeId)
+          );
+      }
+
       // ── /stores/{storeId}/products/{productId} ────────────────────────────
       match /products/{productId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(productId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveWaiter(storeId))
+            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
           );
 
         allow list: if isAuthenticatedUser() && (
           existing().ownerId == request.auth.uid ||
-          (existing().storeId == storeId && isActiveWaiter(storeId))
+          (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
         );
 
         allow create: if isAuthenticatedUser() &&
@@ -979,6 +1197,11 @@ service cloud.firestore {
               isActiveWaiter(storeId) &&
               isRestaurantStore(storeId) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
+            ) ||
+            // Tier 3 (Active Counter Staff): Stock adjustment ONLY during billing or authorized void restore
+            (
+              isActiveCounterStaff(storeId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
             )
           );
 
@@ -991,16 +1214,18 @@ service cloud.firestore {
       }
 
       // ── /stores/{storeId}/sales/{saleId} ──────────────────────────────────
-      // Strictly owner-only: waiters cannot settle bills, void sales, or read revenue/profit
       match /sales/{saleId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
-          isValidId(saleId) &&
-          existing().ownerId == request.auth.uid &&
-          isStoreOwner(storeId);
+          isValidId(saleId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+          );
 
-        allow list: if isAuthenticatedUser() &&
-          existing().ownerId == request.auth.uid;
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId))
+        );
 
         allow create: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1024,6 +1249,11 @@ service cloud.firestore {
               incoming().orderType == 'dine_in' &&
               'settledBy' in incoming() &&
               incoming().settledBy == 'waiter_mobile'
+            ) ||
+            // Tier 3 (Active Counter Staff): Full counter billing for assigned store
+            (
+              isActiveCounterStaff(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
             )
           );
 
@@ -1031,17 +1261,18 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(saleId) &&
           isValidSale(incoming(), storeId) &&
-          existing().ownerId == request.auth.uid &&
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
           storeHasActiveSubscription(storeId) &&
           // Terminal State Locking: only 'completed' -> 'voided' transition allowed
           existing().status == 'completed' &&
           incoming().status == 'voided' &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanVoidBills(storeId))
+          );
 
         allow delete: if false;
       }
@@ -1069,6 +1300,14 @@ service cloud.firestore {
               isRestaurantStore(storeId) &&
               incoming().ownerId == storeOwnerId(storeId) &&
               incoming().reason in ['sale', 'adjustment']
+            ) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId) &&
+              (
+                incoming().reason == 'sale' ||
+                (incoming().reason == 'void_restore' && counterCanVoidBills(storeId))
+              )
             )
           );
 
@@ -1081,12 +1320,12 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(tableId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveWaiter(storeId))
+            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
           );
 
         allow list: if isAuthenticatedUser() && (
           existing().ownerId == request.auth.uid ||
-          (existing().storeId == storeId && isActiveWaiter(storeId))
+          (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
         );
 
         allow create: if isAuthenticatedUser() &&
@@ -1098,7 +1337,7 @@ service cloud.firestore {
           storeHasActiveSubscription(storeId) && (
             (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
             (
-              isActiveWaiter(storeId) &&
+              (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)) &&
               isRestaurantStore(storeId) &&
               incoming().ownerId == storeOwnerId(storeId)
             )
@@ -1115,7 +1354,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           storeHasActiveSubscription(storeId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (isActiveWaiter(storeId) && isRestaurantStore(storeId))
+            ((isActiveWaiter(storeId) || isActiveCounterStaff(storeId)) && isRestaurantStore(storeId))
           ) && (
             // Action: Update Occupied Table Items / Assigned Staff
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1133,21 +1372,27 @@ service cloud.firestore {
               isActiveWaiter(storeId) &&
               isRestaurantStore(storeId) &&
               (waiterCanEditOrders(storeId) || waiterCanSettleBills(storeId))
+            ) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              isRestaurantStore(storeId)
             )
           );
       }
 
       // ── /stores/{storeId}/customers/{customerId} ──────────────────────────
-      // PII (phone, address) strictly owner-isolated (no waiter reads)
       match /customers/{customerId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
-          isValidId(customerId) &&
-          existing().ownerId == request.auth.uid &&
-          isStoreOwner(storeId);
+          isValidId(customerId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+          );
 
-        allow list: if isAuthenticatedUser() &&
-          existing().ownerId == request.auth.uid;
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId))
+        );
 
         allow create: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1155,26 +1400,36 @@ service cloud.firestore {
           isValidCustomer(incoming(), storeId) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
-          storeHasActiveSubscription(storeId);
+          storeHasActiveSubscription(storeId) && (
+            (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanManageCustomers(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            )
+          );
 
         allow update: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(customerId) &&
           isValidCustomer(incoming(), storeId) &&
-          existing().ownerId == request.auth.uid &&
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().phoneDigits == existing().phoneDigits &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
-          storeHasActiveSubscription(storeId) && (
-            // Action: Update Customer Profile / Order Count / Udhaar Credit Balances
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'phone', 'address', 'orderCount', 'creditBalance',
-              'totalCreditIssued', 'totalCreditPaid', 'creditLimit', 'notes', 'updatedAt'
-            ])
+          storeHasActiveSubscription(storeId) &&
+          // Action: Update Customer Profile / Order Count / Udhaar Credit Balances
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phone', 'address', 'orderCount', 'creditBalance',
+            'totalCreditIssued', 'totalCreditPaid', 'creditLimit', 'notes', 'updatedAt'
+          ]) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              existing().storeId == storeId &&
+              isActiveCounterStaff(storeId) &&
+              counterCanManageCustomers(storeId)
+            )
           );
 
         allow delete: if isAuthenticatedUser() &&
@@ -1190,26 +1445,35 @@ service cloud.firestore {
       match /customerLedger/{entryId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
-          isValidId(entryId) &&
-          existing().ownerId == request.auth.uid &&
-          isStoreOwner(storeId);
+          isValidId(entryId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+          );
 
-        allow list: if isAuthenticatedUser() &&
-          existing().ownerId == request.auth.uid;
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId))
+        );
 
         allow create: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(entryId) &&
           isValidCustomerLedgerEntry(incoming(), storeId) &&
           incoming().createdAt == request.time &&
-          isStoreOwner(storeId) &&
-          storeHasActiveSubscription(storeId);
+          storeHasActiveSubscription(storeId) && (
+            (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanManageCustomers(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            )
+          );
 
         allow update, delete: if false;
       }
 
       // ── /stores/{storeId}/employees/{employeeId} ──────────────────────────
-      // Staff PII (phone, cnic, notes) strictly owner-isolated (no waiter reads)
+      // Staff PII (phone, cnic, notes) strictly owner-isolated (no waiter or counter reads)
       match /employees/{employeeId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1238,11 +1502,13 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           isStoreOwner(storeId) && (
-            // Action: Edit Employee Profile, Mobile Access, Permissions, or Active Status
+            // Action: Edit Employee Profile, Waiter/Counter Access, Permissions, or Active Status
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'role', 'phone', 'cnic', 'shift', 'notes',
               'loginEmail', 'waiterUid', 'mobileAccess',
-              'canEditOrders', 'canPrintKot', 'canViewPrices', 'canSettleBills', 'active', 'updatedAt'
+              'canEditOrders', 'canPrintKot', 'canViewPrices', 'canSettleBills',
+              'counterUid', 'counterAccess', 'canVoidBills', 'canManageDrawer', 'canManageCustomers',
+              'active', 'updatedAt'
             ])
           );
 
@@ -1260,12 +1526,12 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(kotId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveWaiter(storeId))
+            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
           );
 
         allow list: if isAuthenticatedUser() && (
           existing().ownerId == request.auth.uid ||
-          (existing().storeId == storeId && isActiveWaiter(storeId))
+          (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
         );
 
         allow create: if isAuthenticatedUser() &&
@@ -1279,6 +1545,12 @@ service cloud.firestore {
             (
               incoming().ownerId == request.auth.uid &&
               isStoreOwner(storeId) &&
+              incoming().status in ['pending', 'printed']
+            ) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              isRestaurantStore(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId) &&
               incoming().status in ['pending', 'printed']
             ) ||
             (
@@ -1306,7 +1578,16 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly(['tableNumber', 'updatedAt'])
               )
             ) ||
-            // Tier 2 (Active Waiter): Mark order served or update table number on table shift/merge
+            // Tier 2 (Active Counter Staff): Update print status, kitchen status, or table shift
+            (
+              existing().storeId == storeId &&
+              isActiveCounterStaff(storeId) &&
+              isRestaurantStore(storeId) && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'kitchenStatus', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['tableNumber', 'updatedAt'])
+              )
+            ) ||
+            // Tier 3 (Active Waiter): Mark order served or update table number on table shift/merge
             (
               isActiveWaiter(storeId) &&
               isRestaurantStore(storeId) && (
@@ -1331,17 +1612,19 @@ service cloud.firestore {
       }
 
       // ── /stores/{storeId}/printQueue/{printId} ──────────────────────────────
-      // Waiter Mobile -> Main Admin Counter Printer remote print queue
+      // Waiter Mobile -> Main Admin / Counter Printer remote print queue
       match /printQueue/{printId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(printId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveWaiter(storeId))
+            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
           );
 
-        allow list: if isAuthenticatedUser() &&
-          existing().ownerId == request.auth.uid;
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId))
+        );
 
         allow create: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1356,6 +1639,11 @@ service cloud.firestore {
               isStoreOwner(storeId)
             ) ||
             (
+              isActiveCounterStaff(storeId) &&
+              isRestaurantStore(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            ) ||
+            (
               isActiveWaiter(storeId) &&
               isRestaurantStore(storeId) &&
               incoming().ownerId == storeOwnerId(storeId) &&
@@ -1368,15 +1656,16 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(printId) &&
           isValidCounterPrintJob(incoming(), storeId) &&
-          existing().ownerId == request.auth.uid &&
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
           existing().status == 'pending' &&
           incoming().status == 'printed' &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId) && isRestaurantStore(storeId))
+          );
 
         allow delete: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1389,12 +1678,15 @@ service cloud.firestore {
       match /expenses/{expenseId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
-          isValidId(expenseId) &&
-          existing().ownerId == request.auth.uid &&
-          isStoreOwner(storeId);
+          isValidId(expenseId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanManageDrawer(storeId))
+          );
 
-        allow list: if isAuthenticatedUser() &&
-          existing().ownerId == request.auth.uid;
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanManageDrawer(storeId))
+        );
 
         allow create: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1402,24 +1694,35 @@ service cloud.firestore {
           isValidExpense(incoming(), storeId) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
-          storeHasActiveSubscription(storeId);
+          storeHasActiveSubscription(storeId) && (
+            (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanManageDrawer(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            )
+          );
 
         allow update: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(expenseId) &&
           isValidExpense(incoming(), storeId) &&
-          existing().ownerId == request.auth.uid &&
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
           storeHasActiveSubscription(storeId) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'dateKey', 'category', 'title', 'amount', 'paymentMethod',
             'paidTo', 'note', 'employeeId', 'employeeName', 'updatedAt'
-          ]);
+          ]) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              existing().storeId == storeId &&
+              isActiveCounterStaff(storeId) &&
+              counterCanManageDrawer(storeId)
+            )
+          );
 
         allow delete: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1433,12 +1736,15 @@ service cloud.firestore {
       match /cashShifts/{shiftId} {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
-          isValidId(shiftId) &&
-          existing().ownerId == request.auth.uid &&
-          isStoreOwner(storeId);
+          isValidId(shiftId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanManageDrawer(storeId))
+          );
 
-        allow list: if isAuthenticatedUser() &&
-          existing().ownerId == request.auth.uid;
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanManageDrawer(storeId))
+        );
 
         allow create: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1448,26 +1754,37 @@ service cloud.firestore {
           incoming().openedAt == request.time &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
-          storeHasActiveSubscription(storeId);
+          storeHasActiveSubscription(storeId) && (
+            (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanManageDrawer(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            )
+          );
 
         allow update: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(shiftId) &&
           isValidCashShift(incoming(), storeId) &&
-          existing().ownerId == request.auth.uid &&
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().openedAt == existing().openedAt &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) &&
           storeHasActiveSubscription(storeId) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'closedBy', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
             'cashSupplierPaidTotal', 'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
             'actualClosingCash', 'difference', 'notes', 'closedAt', 'updatedAt'
-          ]);
+          ]) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              existing().storeId == storeId &&
+              isActiveCounterStaff(storeId) &&
+              counterCanManageDrawer(storeId)
+            )
+          );
 
         allow delete: if isAuthenticatedUser() &&
           isValidId(storeId) &&

@@ -299,6 +299,8 @@ export async function provisionWaiterAuthAccount(
   }
 }
 
+export const provisionStaffAuthAccount = provisionWaiterAuthAccount;
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

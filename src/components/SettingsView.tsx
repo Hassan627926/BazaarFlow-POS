@@ -1,10 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  DatabaseBackup,
+  Download,
+  FileJson,
   KeyRound,
   Monitor,
   Moon,
   Printer,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
   Store,
@@ -16,11 +20,19 @@ import {
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { BLUEPRINT_LIMITS, type StoreConfig } from '../types';
+import {
+  exportStoreBackupJson,
+  parseBackupFileText,
+  restoreStoreBackupJson,
+  type ParsedBackupSummary,
+  type RestoreBackupResult,
+} from '../utils/backupRestore';
 import { compressLogoImage, CURRENCY_OPTIONS, THEME_PRESETS } from '../utils/posHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsViewProps {
   store: StoreConfig;
+  ownerId: string;
   darkMode: boolean;
   onToggleDarkMode: () => void;
   userEmail?: string | null;
@@ -30,6 +42,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   store,
+  ownerId,
   darkMode,
   onToggleDarkMode,
   userEmail,
@@ -57,6 +70,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Local JSON Backup & Restore state
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [parsedBackup, setParsedBackup] = useState<ParsedBackupSummary | null>(null);
+  const [restoreBrandSettings, setRestoreBrandSettings] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<RestoreBackupResult | null>(null);
 
   useEffect(() => {
     setName(store.name);
@@ -164,6 +187,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    setExportingBackup(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    setRestoreResult(null);
+    try {
+      const res = await exportStoreBackupJson(store, ownerId);
+      setBackupNotice(
+        `Backup downloaded (${res.filename}) — ${res.totalRecords.toLocaleString()} records saved.`
+      );
+    } catch (err) {
+      setBackupError(
+        err instanceof Error ? err.message : 'Could not export backup JSON right now.'
+      );
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBackupError(null);
+    setBackupNotice(null);
+    setRestoreResult(null);
+    try {
+      const text = await file.text();
+      const summary = parseBackupFileText(text);
+      setParsedBackup(summary);
+      setRestoreBrandSettings(false);
+    } catch (err) {
+      setParsedBackup(null);
+      setBackupError(err instanceof Error ? err.message : 'Unable to read backup file.');
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!parsedBackup) return;
+    setRestoringBackup(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const res = await restoreStoreBackupJson({
+        backup: parsedBackup.backup,
+        targetStore: store,
+        ownerId,
+        restoreBrandSettings,
+      });
+      setRestoreResult(res);
+      setParsedBackup(null);
+      setBackupNotice(
+        `Restore complete: ${res.restoredCount.toLocaleString()} records restored (${res.skippedCount.toLocaleString()} already existed or skipped).`
+      );
+    } catch (err) {
+      setBackupError(
+        err instanceof Error
+          ? err.message
+          : 'Restore failed. Ensure you are connected or signed in as the Store Owner.'
+      );
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -531,6 +619,144 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {receiptFooter || 'Thank you for your business!'}
             </div>
           </div>
+        </div>
+
+        {/* 1-Click Local Data Backup & Restore (JSON) */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-bold font-display text-slate-900 dark:text-slate-100">
+              <DatabaseBackup className="w-4 h-4 brand-text shrink-0" />
+              <span>Local Backup &amp; Restore (JSON)</span>
+            </div>
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              1-Click Export
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            Download a complete snapshot of <strong>{store.name}</strong> (items, customers &amp; Udhaar, suppliers, bills, staff, drawer shifts &amp; expenses) to keep offline on your PC or restore missing records anytime.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+            <button
+              type="button"
+              disabled={exportingBackup || restoringBackup}
+              onClick={() => void handleDownloadBackup()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg brand-bg px-4 py-2 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>{exportingBackup ? 'Exporting JSON...' : 'Download Full JSON Backup'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={exportingBackup || restoringBackup}
+              onClick={() => backupFileInputRef.current?.click()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+            >
+              <FileJson className="w-3.5 h-3.5 shrink-0" />
+              <span>Restore from Backup File</span>
+            </button>
+            <input
+              ref={backupFileInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleBackupFileSelected(e)}
+              className="hidden"
+            />
+          </div>
+
+          {backupError && (
+            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              {backupError}
+            </div>
+          )}
+
+          {backupNotice && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300">
+              {backupNotice}
+            </div>
+          )}
+
+          {parsedBackup && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-3 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-slate-100">
+                    Backup Preview: {parsedBackup.backup.sourceStoreName}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Exported {new Date(parsedBackup.backup.exportedAtIso).toLocaleString()} ·{' '}
+                    {parsedBackup.totalRecords.toLocaleString()} total records
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setParsedBackup(null)}
+                  className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono text-slate-700 dark:text-slate-300 border-y border-slate-200 dark:border-slate-800 py-2">
+                <span>Products: {parsedBackup.counts.products}</span>
+                <span>Sales: {parsedBackup.counts.sales}</span>
+                <span>Customers: {parsedBackup.counts.customers}</span>
+                <span>Udhaar Ledger: {parsedBackup.counts.customerLedger}</span>
+                <span>Suppliers: {parsedBackup.counts.suppliers}</span>
+                <span>Purchase Bills: {parsedBackup.counts.purchaseBills}</span>
+                <span>Expenses: {parsedBackup.counts.expenses}</span>
+                <span>Cash Shifts: {parsedBackup.counts.cashShifts}</span>
+                <span>Staff: {parsedBackup.counts.employees}</span>
+                <span>Stock Logs: {parsedBackup.counts.stockLogs}</span>
+              </div>
+
+              <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={restoreBrandSettings}
+                  onChange={(e) => setRestoreBrandSettings(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300"
+                />
+                <span>Also restore Brand Name, Currency, Tax &amp; Receipt Settings</span>
+              </label>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Safe merge mode: existing records in this store are kept untouched; only missing records are restored.
+              </p>
+
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => void handleConfirmRestore()}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-3.5 py-2 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-60 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>
+                  {restoringBackup
+                    ? 'Restoring Records...'
+                    : `Restore Missing Records (${parsedBackup.totalRecords})`}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {restoreResult && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                Restore Summary
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono">
+                <span>Products: +{restoreResult.perCollection.products.restored}</span>
+                <span>Sales: +{restoreResult.perCollection.sales.restored}</span>
+                <span>Customers: +{restoreResult.perCollection.customers.restored}</span>
+                <span>Suppliers: +{restoreResult.perCollection.suppliers.restored}</span>
+                <span>Expenses: +{restoreResult.perCollection.expenses.restored}</span>
+                <span>Shifts: +{restoreResult.perCollection.cashShifts.restored}</span>
+              </div>
+            </div>
+          )}
         </div>
 
         {onOpenPasswordSetup && userEmail && (

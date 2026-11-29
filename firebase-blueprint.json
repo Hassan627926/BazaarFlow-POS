@@ -354,6 +354,11 @@
         "canPrintKot": { "type": "boolean" },
         "canViewPrices": { "type": "boolean" },
         "canSettleBills": { "type": "boolean" },
+        "counterUid": { "type": "string", "maxLength": 128 },
+        "counterAccess": { "type": "boolean" },
+        "canVoidBills": { "type": "boolean" },
+        "canManageDrawer": { "type": "boolean" },
+        "canManageCustomers": { "type": "boolean" },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -430,6 +435,70 @@
         "employeeName",
         "waiterUid",
         "waiterEmail",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CounterAccess": {
+      "title": "CounterAccess",
+      "description": "Owner-issued counter/cashier POS access grant mapping a staff member's login email and counter permissions to a retail or restaurant store.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "businessType": { "type": "string", "enum": ["retail", "restaurant"] },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "counterEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "counterUid": { "type": "string", "maxLength": 128 },
+        "canVoidBills": { "type": "boolean" },
+        "canManageDrawer": { "type": "boolean" },
+        "canManageCustomers": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "storeName",
+        "businessType",
+        "employeeId",
+        "employeeName",
+        "role",
+        "counterEmail",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CounterMember": {
+      "title": "CounterMember",
+      "description": "Verified Firebase Auth UID binding created by an owner or authorized cashier backed by an active CounterAccess grant.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accessId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "counterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "counterEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "accessId",
+        "employeeId",
+        "employeeName",
+        "counterUid",
+        "counterEmail",
         "active",
         "createdAt",
         "updatedAt"
@@ -825,6 +894,14 @@
     "/stores/{storeId}/waiterMembers/{memberUid}": {
       "schema": { "$ref": "#/entities/WaiterMember" },
       "description": "Verified waiter UID membership records used by Firestore security rules for synchronous revocation."
+    },
+    "/counterAccess/{accessId}": {
+      "schema": { "$ref": "#/entities/CounterAccess" },
+      "description": "Owner-issued counter/cashier POS access grants linking staff email and permissions to a store."
+    },
+    "/stores/{storeId}/counterMembers/{memberUid}": {
+      "schema": { "$ref": "#/entities/CounterMember" },
+      "description": "Verified counter/cashier UID membership records used by Firestore security rules for synchronous revocation."
     },
     "/stores/{storeId}/kotQueue/{kotId}": {
       "schema": { "$ref": "#/entities/KotTicket" },

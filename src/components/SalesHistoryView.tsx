@@ -33,6 +33,8 @@ interface SalesHistoryViewProps {
   employees: Employee[];
   customers?: Customer[];
   ownerId: string;
+  allowVoid?: boolean;
+  hideProfit?: boolean;
   onPrintJob: (job: PrintJob) => void;
 }
 
@@ -43,6 +45,8 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   employees,
   customers = [],
   ownerId,
+  allowVoid = true,
+  hideProfit = false,
   onPrintJob,
 }) => {
   const isRetail = store.businessType === 'retail';
@@ -207,19 +211,21 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Filter Summary Header */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className={`grid grid-cols-1 ${hideProfit ? 'sm:grid-cols-2' : 'sm:grid-cols-3'} gap-4`}>
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400">Filtered Revenue</div>
           <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {formatMoney(summary.revenue, store.currency)}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Gross Profit</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-            {formatMoney(summary.profit, store.currency)}
+        {!hideProfit && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Gross Profit</div>
+            <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+              {formatMoney(summary.profit, store.currency)}
+            </div>
           </div>
-        </div>
+        )}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400">Completed Bills</div>
           <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
@@ -308,7 +314,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
 
             <button
               type="button"
-              onClick={() => exportSalesLedgerCSV(store, filteredSales)}
+              onClick={() => exportSalesLedgerCSV(store, filteredSales, { hideProfit })}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
@@ -677,17 +683,23 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               {selectedSale.status === 'completed' ? (
-                <button
-                  type="button"
-                  disabled={voidingId === selectedSale.id}
-                  onClick={() => void handleVoidSale(selectedSale)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>
-                    {voidingId === selectedSale.id ? 'Voiding...' : 'Void Sale & Restore Stock'}
+                allowVoid ? (
+                  <button
+                    type="button"
+                    disabled={voidingId === selectedSale.id}
+                    onClick={() => void handleVoidSale(selectedSale)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>
+                      {voidingId === selectedSale.id ? 'Voiding...' : 'Void Sale & Restore Stock'}
+                    </span>
+                  </button>
+                ) : (
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Voiding bills requires Owner permission.
                   </span>
-                </button>
+                )
               ) : (
                 <span className="text-xs text-red-600 dark:text-red-400 font-medium">
                   This sale is voided and stock was restored.

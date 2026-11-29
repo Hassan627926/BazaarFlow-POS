@@ -9,6 +9,7 @@ import {
   KeyRound,
   Lock,
   MessageCircle,
+  Monitor,
   Phone,
   Plus,
   Search,
@@ -34,10 +35,11 @@ import {
   db,
   handleFirestoreError,
   OperationType,
-  provisionWaiterAuthAccount,
+  provisionStaffAuthAccount,
 } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
+  type CounterAccess,
   type Employee,
   type Sale,
   type StoreConfig,
@@ -99,17 +101,32 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
-  const [mobileAccess, setMobileAccess] = useState(false);
+
+  // Portal login mode (Waiter Mobile OR Counter POS Cashier)
+  const [portalMode, setPortalMode] = useState<'none' | 'waiter' | 'counter'>('none');
+
+  // Waiter permissions
   const [canEditOrders, setCanEditOrders] = useState(true);
   const [canPrintKot, setCanPrintKot] = useState(true);
   const [canViewPrices, setCanViewPrices] = useState(true);
   const [canSettleBills, setCanSettleBills] = useState(true);
+
+  // Counter / Cashier permissions
+  const [canVoidBills, setCanVoidBills] = useState(false);
+  const [canManageDrawer, setCanManageDrawer] = useState(true);
+  const [canManageCustomers, setCanManageCustomers] = useState(true);
+
   const [active, setActive] = useState(true);
 
-  const [accessMap, setAccessMap] = useState<Map<string, WaiterAccess>>(new Map());
-  const [memberUidSet, setMemberUidSet] = useState<Set<string>>(new Set());
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [waiterAccessMap, setWaiterAccessMap] = useState<Map<string, WaiterAccess>>(new Map());
+  const [waiterMemberUidSet, setWaiterMemberUidSet] = useState<Set<string>>(new Set());
+  const [counterAccessMap, setCounterAccessMap] = useState<Map<string, CounterAccess>>(new Map());
+  const [counterMemberUidSet, setCounterMemberUidSet] = useState<Set<string>>(new Set());
+
+  const [copiedWaiterLink, setCopiedWaiterLink] = useState(false);
+  const [copiedCounterLink, setCopiedCounterLink] = useState(false);
   const [createdCredentials, setCreatedCredentials] = useState<{
+    portalType: 'waiter' | 'counter';
     name: string;
     email: string;
     password: string;
@@ -130,11 +147,16 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     return `${window.location.origin}/?mode=waiter`;
   }, []);
 
-  // Track owner's /waiterAccess grants and /stores/{storeId}/waiterMembers so batches stay atomic
+  const counterAppUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '/?mode=counter';
+    return `${window.location.origin}/?mode=counter`;
+  }, []);
+
+  // Track owner's /waiterAccess grants & /waiterMembers (restaurant)
   useEffect(() => {
     if (isRetail || !ownerId) {
-      setAccessMap(new Map());
-      setMemberUidSet(new Set());
+      setWaiterAccessMap(new Map());
+      setWaiterMemberUidSet(new Set());
       return;
     }
     const q = query(collection(db, 'waiterAccess'), where('ownerId', '==', ownerId));
@@ -148,7 +170,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             next.set(d.id, { id: d.id, ...data });
           }
         });
-        setAccessMap(next);
+        setWaiterAccessMap(next);
       },
       () => {
         // Non-blocking fallback
@@ -164,7 +186,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       (snap) => {
         const uids = new Set<string>();
         snap.docs.forEach((d) => uids.add(d.id));
-        setMemberUidSet(uids);
+        setWaiterMemberUidSet(uids);
       },
       () => {
         // Non-blocking fallback
@@ -177,32 +199,98 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     };
   }, [isRetail, ownerId, store.id]);
 
+  // Track owner's /counterAccess grants & /counterMembers (both retail & restaurant)
+  useEffect(() => {
+    if (!ownerId) {
+      setCounterAccessMap(new Map());
+      setCounterMemberUidSet(new Set());
+      return;
+    }
+    const q = query(collection(db, 'counterAccess'), where('ownerId', '==', ownerId));
+    const unsubAccess = onSnapshot(
+      q,
+      (snap) => {
+        const next = new Map<string, CounterAccess>();
+        snap.docs.forEach((d) => {
+          const data = d.data() as Omit<CounterAccess, 'id'>;
+          if (data.storeId === store.id) {
+            next.set(d.id, { id: d.id, ...data });
+          }
+        });
+        setCounterAccessMap(next);
+      },
+      () => {
+        // Non-blocking fallback
+      }
+    );
+
+    const membersQuery = query(
+      collection(db, 'stores', store.id, 'counterMembers'),
+      where('ownerId', '==', ownerId)
+    );
+    const unsubMembers = onSnapshot(
+      membersQuery,
+      (snap) => {
+        const uids = new Set<string>();
+        snap.docs.forEach((d) => uids.add(d.id));
+        setCounterMemberUidSet(uids);
+      },
+      () => {
+        // Non-blocking fallback
+      }
+    );
+
+    return () => {
+      unsubAccess();
+      unsubMembers();
+    };
+  }, [ownerId, store.id]);
+
   const handleCopyWaiterLink = async () => {
     try {
       await navigator.clipboard.writeText(waiterAppUrl);
-      setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 2200);
+      setCopiedWaiterLink(true);
+      window.setTimeout(() => setCopiedWaiterLink(false), 2200);
     } catch {
-      // Ignore clipboard failures in restricted contexts
+      // Ignore clipboard failures
+    }
+  };
+
+  const handleCopyCounterLink = async () => {
+    try {
+      await navigator.clipboard.writeText(counterAppUrl);
+      setCopiedCounterLink(true);
+      window.setTimeout(() => setCopiedCounterLink(false), 2200);
+    } catch {
+      // Ignore clipboard failures
     }
   };
 
   const buildWhatsAppInviteHref = (
+    portalType: 'waiter' | 'counter',
     emp: { name: string; phone: string; loginEmail?: string },
     password?: string
   ) => {
     const waPhone = formatWhatsAppPhone(emp.phone);
+    const link = portalType === 'counter' ? counterAppUrl : waiterAppUrl;
+    const roleTitle = portalType === 'counter' ? 'Counter POS (Cashier)' : 'Waiter Mobile App';
+    const tabTitle = portalType === 'counter' ? 'Counter POS' : 'Waiter Mobile';
+    const actionDesc =
+      portalType === 'counter'
+        ? 'billing, cash drawer aur bills handle karein.'
+        : 'direct table orders aur KOT print karein.';
+
     const lines = [
       `Assalam-o-Alaikum ${emp.name}!`,
-      `${store.name} ka Waiter Mobile App account active kar diya gaya hai.`,
+      `${store.name} ka ${roleTitle} account active kar diya gaya hai.`,
       '',
-      `1. App Link: ${waiterAppUrl}`,
+      `1. App Link: ${link}`,
       `2. Login Email: ${emp.loginEmail || ''}`,
       ...(password ? [`3. Password: ${password}`] : []),
       '',
       password
-        ? 'Link open karein, "Waiter Mobile" tab mein upar di gayi Email aur Password se sign in karein, aur direct table orders lein.'
-        : 'Link open karein, "Waiter Mobile" tab mein is email se sign in karein, aur table orders & KOT print karein.',
+        ? `Link open karein, "${tabTitle}" tab mein upar di gayi Email aur Password se sign in karein, aur ${actionDesc}`
+        : `Link open karein, "${tabTitle}" tab mein is email se sign in karein, aur ${actionDesc}`,
     ];
     const encoded = encodeURIComponent(lines.join('\n'));
     return waPhone ? `https://wa.me/${waPhone}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
@@ -210,9 +298,10 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
   const handleCopyCredentials = async () => {
     if (!createdCredentials) return;
+    const isCounter = createdCredentials.portalType === 'counter';
     const text = [
-      `${store.name} — Waiter Mobile Login`,
-      `Link: ${waiterAppUrl}`,
+      `${store.name} — ${isCounter ? 'Counter POS Cashier Login' : 'Waiter Mobile Login'}`,
+      `Link: ${isCounter ? counterAppUrl : waiterAppUrl}`,
       `Email: ${createdCredentials.email}`,
       ...(createdCredentials.password ? [`Password: ${createdCredentials.password}`] : []),
     ].join('\n');
@@ -284,7 +373,17 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     const mobileEnabledCount = employees.filter(
       (e) => e.active && e.mobileAccess && Boolean(e.loginEmail)
     ).length;
-    return { total, activeCount, attributedSales, attributedVoids, mobileEnabledCount };
+    const counterEnabledCount = employees.filter(
+      (e) => e.active && e.counterAccess && Boolean(e.loginEmail)
+    ).length;
+    return {
+      total,
+      activeCount,
+      attributedSales,
+      attributedVoids,
+      mobileEnabledCount,
+      counterEnabledCount,
+    };
   }, [employees, sales]);
 
   const filteredEmployees = useMemo(() => {
@@ -303,10 +402,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     });
   }, [employees, search, statusFilter]);
 
-  const openAddModal = (presetMobileAccess = false) => {
+  const openAddModal = (presetPortal: 'none' | 'waiter' | 'counter' = 'none') => {
     setEditingEmployee(null);
     setName('');
-    setRoleChoice(presetRoles[0]);
     setCustomRole('');
     setPhone('');
     setCnic('');
@@ -315,14 +413,31 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     setLoginEmail('');
     setLoginPassword('');
     setShowLoginPassword(false);
+
     const canAddWaiterSlot =
       isSuperAdmin ||
       (storeSub.allowWaiterApp && summary.mobileEnabledCount < storeSub.maxWaiters);
-    setMobileAccess(presetMobileAccess && !isRetail && canAddWaiterSlot);
+    const canAddCounterSlot =
+      isSuperAdmin || summary.counterEnabledCount < storeSub.maxCounters;
+
+    let initialMode: 'none' | 'waiter' | 'counter' = 'none';
+    if (presetPortal === 'waiter' && !isRetail && canAddWaiterSlot) {
+      initialMode = 'waiter';
+    } else if (presetPortal === 'counter' && canAddCounterSlot) {
+      initialMode = 'counter';
+    }
+    setPortalMode(initialMode);
+    setRoleChoice(initialMode === 'counter' ? 'Cashier' : presetRoles[0]);
+
     setCanEditOrders(true);
     setCanPrintKot(true);
     setCanViewPrices(true);
     setCanSettleBills(true);
+
+    setCanVoidBills(false);
+    setCanManageDrawer(true);
+    setCanManageCustomers(true);
+
     setActive(true);
     setFormError(null);
     setQuotaError(null);
@@ -346,11 +461,24 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     setLoginEmail(emp.loginEmail ?? '');
     setLoginPassword('');
     setShowLoginPassword(false);
-    setMobileAccess(Boolean(emp.mobileAccess));
+
+    if (emp.counterAccess) {
+      setPortalMode('counter');
+    } else if (!isRetail && emp.mobileAccess) {
+      setPortalMode('waiter');
+    } else {
+      setPortalMode('none');
+    }
+
     setCanEditOrders(emp.canEditOrders !== false);
     setCanPrintKot(emp.canPrintKot !== false);
     setCanViewPrices(emp.canViewPrices !== false);
     setCanSettleBills(emp.canSettleBills !== false);
+
+    setCanVoidBills(Boolean(emp.canVoidBills));
+    setCanManageDrawer(emp.canManageDrawer !== false);
+    setCanManageCustomers(emp.canManageCustomers !== false);
+
     setActive(emp.active);
     setFormError(null);
     setModalOpen(true);
@@ -367,7 +495,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       .toLowerCase()
       .slice(0, BLUEPRINT_LIMITS.EMPLOYEE_EMAIL_MAX);
     const cleanPassword = loginPassword;
-    const enableMobile = !isRetail && mobileAccess;
+    const enableMobile = !isRetail && portalMode === 'waiter';
+    const enableCounter = portalMode === 'counter';
+    const needsLogin = enableMobile || enableCounter;
 
     if (!cleanName) {
       setFormError('Employee name is required.');
@@ -377,15 +507,20 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       setFormError('Please select or enter a role.');
       return;
     }
-    if (enableMobile && (cleanEmail.length < 3 || !cleanEmail.includes('@'))) {
-      setFormError('Please enter a valid login email address for Waiter Mobile Access.');
+    if (needsLogin && (cleanEmail.length < 3 || !cleanEmail.includes('@'))) {
+      setFormError(
+        `Please enter a valid login email address for ${
+          enableCounter ? 'Counter POS Access' : 'Waiter Mobile Access'
+        }.`
+      );
       return;
     }
-    if (enableMobile && cleanPassword && cleanPassword.length < 6) {
-      setFormError('Waiter login password must be at least 6 characters.');
+    if (needsLogin && cleanPassword && cleanPassword.length < 6) {
+      setFormError('Staff login password must be at least 6 characters.');
       return;
     }
 
+    // Check Waiter quota
     const wasCountingAsWaiter = Boolean(
       editingEmployee &&
         editingEmployee.active &&
@@ -408,33 +543,58 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       }
     }
 
+    // Check Counter / Cashier quota
+    const wasCountingAsCounter = Boolean(
+      editingEmployee &&
+        editingEmployee.active &&
+        editingEmployee.counterAccess &&
+        editingEmployee.loginEmail
+    );
+    const willCountAsCounter = Boolean(active && enableCounter && cleanEmail);
+    if (!isSuperAdmin && willCountAsCounter) {
+      if (!wasCountingAsCounter && summary.counterEnabledCount >= storeSub.maxCounters) {
+        setFormError(
+          `Counter Cashier limit reached (${summary.counterEnabledCount} / ${storeSub.maxCounters} active on ${storeSub.planLabel}). Pause an existing cashier or upgrade to Multi-Counter.`
+        );
+        return;
+      }
+    }
+
     setSaving(true);
     setFormError(null);
 
     const empId = editingEmployee ? editingEmployee.id : generateSafeId('emp');
     const accessId = `${store.id}_${empId}`;
     const empPath = `stores/${store.id}/employees/${empId}`;
-    const existingGrant = accessMap.get(accessId);
+    const existingWaiterGrant = waiterAccessMap.get(accessId);
+    const existingCounterGrant = counterAccessMap.get(accessId);
 
-    // Preserve any existing UID if the email hasn't changed
-    let resolvedWaiterUid =
-      editingEmployee?.loginEmail?.trim().toLowerCase() === cleanEmail
-        ? editingEmployee.waiterUid || existingGrant?.waiterUid || ''
-        : '';
+    const sameEmailAsExisting = editingEmployee?.loginEmail?.trim().toLowerCase() === cleanEmail;
+    let resolvedWaiterUid = sameEmailAsExisting
+      ? editingEmployee?.waiterUid || existingWaiterGrant?.waiterUid || ''
+      : '';
+    let resolvedCounterUid = sameEmailAsExisting
+      ? editingEmployee?.counterUid || existingCounterGrant?.counterUid || ''
+      : '';
+
     let accountCreatedNow = false;
     let accountAlreadyExisted = false;
 
     try {
-      // If Owner supplied a password, provision the waiter's login account directly without logging out the Owner
-      if (enableMobile && cleanEmail && cleanPassword) {
+      // Provision Email/Password auth account directly using secondary Firebase app so Owner stays signed in
+      if (needsLogin && cleanEmail && cleanPassword) {
         try {
-          const provisionRes = await provisionWaiterAuthAccount(
+          const provisionRes = await provisionStaffAuthAccount(
             cleanEmail,
             cleanPassword,
             cleanName
           );
           if (provisionRes.status === 'created') {
-            resolvedWaiterUid = provisionRes.uid;
+            if (enableCounter) {
+              resolvedCounterUid = provisionRes.uid;
+            } else {
+              resolvedWaiterUid = provisionRes.uid;
+            }
             accountCreatedNow = true;
           } else {
             accountAlreadyExisted = true;
@@ -451,10 +611,10 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
           } else if (code === 'auth/weak-password') {
             setFormError('Password is too weak. Please use at least 6 characters.');
           } else if (code === 'auth/invalid-email') {
-            setFormError('Invalid waiter email address format.');
+            setFormError('Invalid staff email address format.');
           } else {
             setFormError(
-              authErr instanceof Error ? authErr.message : 'Unable to create waiter login account.'
+              authErr instanceof Error ? authErr.message : 'Unable to create staff login account.'
             );
           }
           setSaving(false);
@@ -470,12 +630,17 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         shift: shift.trim().slice(0, BLUEPRINT_LIMITS.EMPLOYEE_SHIFT_MAX),
         notes: notes.trim().slice(0, BLUEPRINT_LIMITS.EMPLOYEE_NOTES_MAX),
         loginEmail: cleanEmail,
-        waiterUid: resolvedWaiterUid,
+        waiterUid: enableMobile ? resolvedWaiterUid : '',
         mobileAccess: enableMobile,
         canEditOrders: enableMobile ? canEditOrders : true,
         canPrintKot: enableMobile ? canPrintKot : true,
         canViewPrices: enableMobile ? canViewPrices : true,
         canSettleBills: enableMobile ? canSettleBills : true,
+        counterUid: enableCounter ? resolvedCounterUid : '',
+        counterAccess: enableCounter,
+        canVoidBills: enableCounter ? canVoidBills : false,
+        canManageDrawer: enableCounter ? canManageDrawer : true,
+        canManageCustomers: enableCounter ? canManageCustomers : true,
         active,
       };
 
@@ -497,13 +662,14 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         });
       }
 
+      // 1. Sync /waiterAccess & /waiterMembers (restaurant)
       if (!isRetail) {
-        const accessRef = doc(db, 'waiterAccess', accessId);
-        const grantActive = active && enableMobile;
+        const waiterAccessRef = doc(db, 'waiterAccess', accessId);
+        const waiterGrantActive = active && enableMobile;
 
         if (enableMobile && cleanEmail) {
-          if (existingGrant) {
-            batch.update(accessRef, {
+          if (existingWaiterGrant) {
+            batch.update(waiterAccessRef, {
               storeName: store.name.slice(0, BLUEPRINT_LIMITS.STORE_NAME_MAX),
               employeeName: cleanName,
               role: resolvedRole,
@@ -513,11 +679,11 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               canPrintKot,
               canViewPrices,
               canSettleBills,
-              active: grantActive,
+              active: waiterGrantActive,
               updatedAt: serverTimestamp(),
             });
           } else {
-            batch.set(accessRef, {
+            batch.set(waiterAccessRef, {
               ownerId,
               storeId: store.id,
               storeName: store.name.slice(0, BLUEPRINT_LIMITS.STORE_NAME_MAX),
@@ -530,23 +696,21 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               canPrintKot,
               canViewPrices,
               canSettleBills,
-              active: grantActive,
+              active: waiterGrantActive,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
           }
 
-          // Bind /stores/{storeId}/waiterMembers/{waiterUid} directly as Owner so the waiter
-          // gets immediate access on their very first Email/Password sign-in!
           if (resolvedWaiterUid) {
             const memberRef = doc(db, 'stores', store.id, 'waiterMembers', resolvedWaiterUid);
-            if (memberUidSet.has(resolvedWaiterUid)) {
+            if (waiterMemberUidSet.has(resolvedWaiterUid)) {
               batch.update(memberRef, {
                 accessId,
                 employeeId: empId,
                 employeeName: cleanName,
                 waiterEmail: cleanEmail,
-                active: grantActive,
+                active: waiterGrantActive,
                 updatedAt: serverTimestamp(),
               });
             } else {
@@ -558,19 +722,19 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 employeeName: cleanName,
                 waiterUid: resolvedWaiterUid,
                 waiterEmail: cleanEmail,
-                active: grantActive,
+                active: waiterGrantActive,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               });
             }
           }
-        } else if (existingGrant) {
-          batch.update(accessRef, {
+        } else if (existingWaiterGrant) {
+          batch.update(waiterAccessRef, {
             active: false,
             updatedAt: serverTimestamp(),
           });
-          const prevUid = existingGrant.waiterUid || editingEmployee?.waiterUid || '';
-          if (prevUid && memberUidSet.has(prevUid)) {
+          const prevUid = existingWaiterGrant.waiterUid || editingEmployee?.waiterUid || '';
+          if (prevUid && waiterMemberUidSet.has(prevUid)) {
             batch.update(doc(db, 'stores', store.id, 'waiterMembers', prevUid), {
               active: false,
               updatedAt: serverTimestamp(),
@@ -579,11 +743,91 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         }
       }
 
+      // 2. Sync /counterAccess & /counterMembers (retail & restaurant)
+      const counterAccessRef = doc(db, 'counterAccess', accessId);
+      const counterGrantActive = active && enableCounter;
+
+      if (enableCounter && cleanEmail) {
+        if (existingCounterGrant) {
+          batch.update(counterAccessRef, {
+            storeName: store.name.slice(0, BLUEPRINT_LIMITS.STORE_NAME_MAX),
+            businessType: store.businessType,
+            employeeName: cleanName,
+            role: resolvedRole,
+            counterEmail: cleanEmail,
+            counterUid: resolvedCounterUid,
+            canVoidBills,
+            canManageDrawer,
+            canManageCustomers,
+            active: counterGrantActive,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(counterAccessRef, {
+            ownerId,
+            storeId: store.id,
+            storeName: store.name.slice(0, BLUEPRINT_LIMITS.STORE_NAME_MAX),
+            businessType: store.businessType,
+            employeeId: empId,
+            employeeName: cleanName,
+            role: resolvedRole,
+            counterEmail: cleanEmail,
+            counterUid: resolvedCounterUid,
+            canVoidBills,
+            canManageDrawer,
+            canManageCustomers,
+            active: counterGrantActive,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (resolvedCounterUid) {
+          const memberRef = doc(db, 'stores', store.id, 'counterMembers', resolvedCounterUid);
+          if (counterMemberUidSet.has(resolvedCounterUid)) {
+            batch.update(memberRef, {
+              accessId,
+              employeeId: empId,
+              employeeName: cleanName,
+              counterEmail: cleanEmail,
+              active: counterGrantActive,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(memberRef, {
+              ownerId,
+              storeId: store.id,
+              accessId,
+              employeeId: empId,
+              employeeName: cleanName,
+              counterUid: resolvedCounterUid,
+              counterEmail: cleanEmail,
+              active: counterGrantActive,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } else if (existingCounterGrant) {
+        batch.update(counterAccessRef, {
+          active: false,
+          updatedAt: serverTimestamp(),
+        });
+        const prevUid = existingCounterGrant.counterUid || editingEmployee?.counterUid || '';
+        if (prevUid && counterMemberUidSet.has(prevUid)) {
+          batch.update(doc(db, 'stores', store.id, 'counterMembers', prevUid), {
+            active: false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
       await batch.commit();
       setModalOpen(false);
 
-      if (enableMobile && (accountCreatedNow || accountAlreadyExisted)) {
+      if ((enableMobile || enableCounter) && (accountCreatedNow || accountAlreadyExisted)) {
         setCreatedCredentials({
+          portalType: enableCounter ? 'counter' : 'waiter',
           name: cleanName,
           email: cleanEmail,
           password: accountCreatedNow ? cleanPassword : '',
@@ -619,11 +863,22 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         return;
       }
     }
+    if (nextActive && emp.counterAccess && emp.loginEmail && !isSuperAdmin) {
+      if (summary.counterEnabledCount >= storeSub.maxCounters) {
+        setQuotaError(
+          `Counter Cashier limit reached (${summary.counterEnabledCount} / ${storeSub.maxCounters} active). Pause another cashier or upgrade to Multi-Counter before reactivating ${emp.name}.`
+        );
+        return;
+      }
+    }
+
     setQuotaError(null);
     setTogglingId(emp.id);
     const accessId = `${store.id}_${emp.id}`;
-    const existingGrant = accessMap.get(accessId);
-    const waiterUid = emp.waiterUid || existingGrant?.waiterUid || '';
+    const existingWaiterGrant = waiterAccessMap.get(accessId);
+    const existingCounterGrant = counterAccessMap.get(accessId);
+    const waiterUid = emp.waiterUid || existingWaiterGrant?.waiterUid || '';
+    const counterUid = emp.counterUid || existingCounterGrant?.counterUid || '';
     const path = `stores/${store.id}/employees/${emp.id}`;
     try {
       const batch = writeBatch(db);
@@ -631,14 +886,27 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         active: nextActive,
         updatedAt: serverTimestamp(),
       });
-      if (!isRetail && existingGrant) {
+      if (!isRetail && existingWaiterGrant) {
         const grantActive = nextActive && Boolean(emp.mobileAccess);
         batch.update(doc(db, 'waiterAccess', accessId), {
           active: grantActive,
           updatedAt: serverTimestamp(),
         });
-        if (waiterUid && memberUidSet.has(waiterUid)) {
+        if (waiterUid && waiterMemberUidSet.has(waiterUid)) {
           batch.update(doc(db, 'stores', store.id, 'waiterMembers', waiterUid), {
+            active: grantActive,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      if (existingCounterGrant) {
+        const grantActive = nextActive && Boolean(emp.counterAccess);
+        batch.update(doc(db, 'counterAccess', accessId), {
+          active: grantActive,
+          updatedAt: serverTimestamp(),
+        });
+        if (counterUid && counterMemberUidSet.has(counterUid)) {
+          batch.update(doc(db, 'stores', store.id, 'counterMembers', counterUid), {
             active: grantActive,
             updatedAt: serverTimestamp(),
           });
@@ -655,17 +923,25 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const handleDeleteEmployee = async (emp: Employee) => {
     setDeletingId(emp.id);
     const accessId = `${store.id}_${emp.id}`;
-    const existingGrant = accessMap.get(accessId);
-    const waiterUid = emp.waiterUid || existingGrant?.waiterUid || '';
+    const existingWaiterGrant = waiterAccessMap.get(accessId);
+    const existingCounterGrant = counterAccessMap.get(accessId);
+    const waiterUid = emp.waiterUid || existingWaiterGrant?.waiterUid || '';
+    const counterUid = emp.counterUid || existingCounterGrant?.counterUid || '';
     const path = `stores/${store.id}/employees/${emp.id}`;
     try {
       const batch = writeBatch(db);
       batch.delete(doc(db, 'stores', store.id, 'employees', emp.id));
-      if (!isRetail && existingGrant) {
+      if (!isRetail && existingWaiterGrant) {
         batch.delete(doc(db, 'waiterAccess', accessId));
       }
-      if (!isRetail && waiterUid && memberUidSet.has(waiterUid)) {
+      if (!isRetail && waiterUid && waiterMemberUidSet.has(waiterUid)) {
         batch.delete(doc(db, 'stores', store.id, 'waiterMembers', waiterUid));
+      }
+      if (existingCounterGrant) {
+        batch.delete(doc(db, 'counterAccess', accessId));
+      }
+      if (counterUid && counterMemberUidSet.has(counterUid)) {
+        batch.delete(doc(db, 'stores', store.id, 'counterMembers', counterUid));
       }
       await batch.commit();
       setConfirmDeleteId(null);
@@ -675,6 +951,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       setDeletingId(null);
     }
   };
+
+  const editingCurrentUid =
+    portalMode === 'counter' ? editingEmployee?.counterUid : editingEmployee?.waiterUid;
 
   return (
     <div className="space-y-5">
@@ -712,6 +991,57 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         </div>
       </div>
 
+      {/* Counter / Cashier POS Logins Bar (Both Retail & Restaurant) */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 flex items-center justify-center shrink-0 mt-0.5">
+            <Monitor className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-bold font-display text-slate-900 dark:text-slate-100">
+                Counter / Cashier POS Logins
+              </h3>
+              <span className="text-[11px] font-mono tabular-nums text-indigo-700 dark:text-indigo-400 font-semibold">
+                {summary.counterEnabledCount} / {isSuperAdmin ? 'Unlimited' : storeSub.maxCounters} active · {storeSub.planShortLabel}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+              Give counter cashiers their own Email &amp; Password to bill customers, print receipts, manage Cash Drawer, and receive Udhaar for <strong>{store.name}</strong> — while blocking Profit Reports, Suppliers, Purchase Costs, Staff &amp; Brand Settings.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={!isSuperAdmin && summary.counterEnabledCount >= storeSub.maxCounters}
+            onClick={() => openAddModal('counter')}
+            className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3 py-2 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50 cursor-pointer"
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Create Cashier Login</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyCounterLink()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+          >
+            {copiedCounterLink ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="text-emerald-700 dark:text-emerald-400">Counter Link Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Counter Link</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
       {/* Waiter Mobile App Access Bar (Restaurant Mode Only) */}
       {!isRetail && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -740,7 +1070,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             <button
               type="button"
               disabled={!isSuperAdmin && (!storeSub.allowWaiterApp || summary.mobileEnabledCount >= storeSub.maxWaiters)}
-              onClick={() => openAddModal(true)}
+              onClick={() => openAddModal('waiter')}
               className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3 py-2 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50 cursor-pointer"
             >
               <UserPlus className="w-3.5 h-3.5" />
@@ -751,7 +1081,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               onClick={() => void handleCopyWaiterLink()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
             >
-              {copiedLink ? (
+              {copiedWaiterLink ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-600" />
                   <span className="text-emerald-700 dark:text-emerald-400">Link Copied</span>
@@ -777,14 +1107,14 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             type="button"
             onClick={() => setQuotaError(null)}
             className="rounded-lg p-1 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
-            aria-label="Dismiss waiter limit notice"
+            aria-label="Dismiss limit notice"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Newly Provisioned Waiter Login Credentials Banner */}
+      {/* Newly Provisioned Staff Login Credentials Banner */}
       {createdCredentials && (
         <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/35 p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
@@ -793,13 +1123,17 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               <div className="space-y-1">
                 <div className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
                   {createdCredentials.alreadyExisted
-                    ? `Waiter Access Linked for ${createdCredentials.name}`
-                    : `Waiter Account Created for ${createdCredentials.name}`}
+                    ? `${createdCredentials.portalType === 'counter' ? 'Counter POS' : 'Waiter'} Access Linked for ${createdCredentials.name}`
+                    : `${createdCredentials.portalType === 'counter' ? 'Counter POS Cashier' : 'Waiter'} Account Created for ${createdCredentials.name}`}
                 </div>
                 <p className="text-xs text-emerald-900/80 dark:text-emerald-300/90 leading-relaxed">
                   {createdCredentials.alreadyExisted
-                    ? `This email already had an existing account and is now linked directly to ${store.name}. Ask the waiter to open the Waiter Mobile link and sign in with their existing password or Google account.`
-                    : `Share these login details with ${createdCredentials.name}. When they sign in on Waiter Mobile, ${store.name}'s live tables and menu will open directly.`}
+                    ? `This email already had an existing account and is now linked directly to ${store.name}. Ask them to open the ${
+                        createdCredentials.portalType === 'counter' ? 'Counter POS' : 'Waiter Mobile'
+                      } link and sign in with their existing password or Google account.`
+                    : `Share these login details with ${createdCredentials.name}. When they sign in on ${
+                        createdCredentials.portalType === 'counter' ? 'Counter POS' : 'Waiter Mobile'
+                      }, ${store.name}'s live counter workspace will open directly.`}
                 </p>
               </div>
             </div>
@@ -815,8 +1149,12 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg bg-white/85 dark:bg-slate-900/80 border border-emerald-200/80 dark:border-emerald-900/60 p-3 text-xs font-mono">
             <div className="min-w-0">
-              <div className="text-[10px] font-sans text-slate-500">Waiter App Link</div>
-              <div className="truncate text-slate-900 dark:text-slate-100">{waiterAppUrl}</div>
+              <div className="text-[10px] font-sans text-slate-500">
+                {createdCredentials.portalType === 'counter' ? 'Counter POS Link' : 'Waiter App Link'}
+              </div>
+              <div className="truncate text-slate-900 dark:text-slate-100">
+                {createdCredentials.portalType === 'counter' ? counterAppUrl : waiterAppUrl}
+              </div>
             </div>
             <div className="min-w-0">
               <div className="text-[10px] font-sans text-slate-500">Login Email</div>
@@ -843,6 +1181,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             </button>
             <a
               href={buildWhatsAppInviteHref(
+                createdCredentials.portalType,
                 {
                   name: createdCredentials.name,
                   phone: createdCredentials.phone,
@@ -902,7 +1241,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
           <button
             type="button"
-            onClick={() => openAddModal(false)}
+            onClick={() => openAddModal('none')}
             className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -917,15 +1256,15 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               No employees added yet
             </h3>
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-              Add your waiters, cashiers, or staff members here. When taking orders or booking tables, you can select who handled each table so every bill and mistake is tracked accurately.
+              Add your cashiers, waiters, or sales staff here. You can give cashiers their own Counter POS login or assign staff to every bill for accountability.
             </p>
             <button
               type="button"
-              onClick={() => openAddModal(!isRetail)}
+              onClick={() => openAddModal('counter')}
               className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              <span>{isRetail ? 'Add First Employee' : 'Create First Waiter Account'}</span>
+              <span>Create First Cashier / Staff</span>
             </button>
           </div>
         ) : (
@@ -936,7 +1275,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                   <th className="py-3 px-4">Employee</th>
                   <th className="py-3 px-4">Contact & CNIC</th>
                   <th className="py-3 px-4">Shift</th>
-                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">Status &amp; Portal</th>
                   <th className="py-3 px-4 text-right">Orders</th>
                   <th className="py-3 px-4 text-right">Sales Total</th>
                   <th className="py-3 px-4 text-right">Voided</th>
@@ -959,6 +1298,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                       discounts: 0,
                       activeTables: [],
                     };
+                    const isCounter = Boolean(emp.counterAccess && emp.loginEmail);
+                    const isWaiter = !isRetail && Boolean(emp.mobileAccess && emp.loginEmail);
+
                     return (
                       <tr
                         key={emp.id}
@@ -1021,7 +1363,36 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                               )}
                               <span>{emp.active ? 'Active' : 'Inactive'}</span>
                             </button>
-                            {!isRetail && emp.mobileAccess && emp.loginEmail && (
+
+                            {isCounter && (
+                              <div className="flex flex-col">
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                                    emp.active
+                                      ? 'text-indigo-700 dark:text-indigo-400'
+                                      : 'text-slate-400 dark:text-slate-500'
+                                  }`}
+                                >
+                                  <Monitor className="w-3 h-3" />
+                                  <span>{emp.active ? 'Counter POS ON' : 'Counter Paused'}</span>
+                                </span>
+                                <span className="text-[10px] font-mono text-slate-400 truncate max-w-[175px]">
+                                  {emp.loginEmail}
+                                </span>
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  {[
+                                    'Bills',
+                                    emp.canManageDrawer !== false ? 'Drawer' : null,
+                                    emp.canManageCustomers !== false ? 'Udhaar' : null,
+                                    emp.canVoidBills ? 'Void' : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </span>
+                              </div>
+                            )}
+
+                            {isWaiter && (
                               <div className="flex flex-col">
                                 <span
                                   className={`inline-flex items-center gap-1 text-[11px] font-medium ${
@@ -1031,7 +1402,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                                   }`}
                                 >
                                   <Smartphone className="w-3 h-3" />
-                                  <span>{emp.active ? 'Mobile App ON' : 'Mobile Paused'}</span>
+                                  <span>{emp.active ? 'Waiter App ON' : 'Waiter Paused'}</span>
                                 </span>
                                 <span className="text-[10px] font-mono text-slate-400 truncate max-w-[175px]">
                                   {emp.loginEmail}
@@ -1087,9 +1458,21 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                             </div>
                           ) : (
                             <div className="inline-flex items-center gap-1">
-                              {!isRetail && emp.active && emp.mobileAccess && emp.loginEmail && (
+                              {emp.active && isCounter && (
                                 <a
-                                  href={buildWhatsAppInviteHref(emp)}
+                                  href={buildWhatsAppInviteHref('counter', emp)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 transition-colors"
+                                  title="Send Counter POS login invite on WhatsApp"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  <span className="hidden sm:inline">Invite</span>
+                                </a>
+                              )}
+                              {emp.active && isWaiter && (
+                                <a
+                                  href={buildWhatsAppInviteHref('waiter', emp)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 transition-colors"
@@ -1142,7 +1525,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                   {editingEmployee ? 'Edit Employee' : 'Add New Employee'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Active employees appear in the Billing dropdown for every table & order.
+                  Active employees appear in Billing and can be given Counter or Waiter login access.
                 </p>
               </div>
               <button
@@ -1268,79 +1651,161 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 />
               </div>
 
-              {!isRetail && (
-                <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-3">
-                  <label className="flex items-start gap-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={mobileAccess}
-                      onChange={(e) => setMobileAccess(e.target.checked)}
-                      className="rounded border-slate-300 mt-0.5"
-                    />
-                    <span>
-                      Enable Waiter Mobile App Account
-                      <span className="block text-[11px] font-normal text-slate-500 dark:text-slate-400 mt-0.5">
-                        Creates/links a waiter login under <strong>{store.name}</strong> — no separate brand is created.
-                      </span>
-                    </span>
-                  </label>
+              {/* Portal Login Access Switcher */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-1.5">
+                    Staff Login Portal Access
+                  </div>
+                  <div className={`grid gap-1 p-1 rounded-lg bg-slate-200/80 dark:bg-slate-800 ${isRetail ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                    <button
+                      type="button"
+                      onClick={() => setPortalMode('none')}
+                      className={`rounded-md py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        portalMode === 'none'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      No Login
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPortalMode('counter')}
+                      className={`rounded-md py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        portalMode === 'counter'
+                          ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Counter POS
+                    </button>
+                    {!isRetail && (
+                      <button
+                        type="button"
+                        onClick={() => setPortalMode('waiter')}
+                        className={`rounded-md py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                          portalMode === 'waiter'
+                            ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Waiter Mobile
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                    {portalMode === 'counter'
+                      ? `Creates/links a Cashier Counter POS login under ${store.name}.`
+                      : portalMode === 'waiter'
+                        ? `Creates/links a Waiter Mobile login under ${store.name}.`
+                        : 'Staff appears in Billing dropdowns only (no separate sign-in account).'}
+                  </p>
+                </div>
 
-                  {mobileAccess && (
-                    <div className="space-y-3 pt-1 border-t border-slate-200 dark:border-slate-800">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                          Waiter Login Email *
-                        </label>
+                {portalMode !== 'none' && (
+                  <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        {portalMode === 'counter' ? 'Cashier Login Email *' : 'Waiter Login Email *'}
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        maxLength={BLUEPRINT_LIMITS.EMPLOYEE_EMAIL_MAX}
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder={
+                          portalMode === 'counter' ? 'cashier@gmail.com' : 'ali.waiter@gmail.com'
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        {editingCurrentUid
+                          ? 'Login Password (Leave blank to keep existing)'
+                          : 'Create Password (6+ characters)'}
+                      </label>
+                      <div className="relative">
+                        <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                         <input
-                          type="email"
-                          required={mobileAccess}
-                          maxLength={BLUEPRINT_LIMITS.EMPLOYEE_EMAIL_MAX}
-                          value={loginEmail}
-                          onChange={(e) => setLoginEmail(e.target.value)}
-                          placeholder="ali.waiter@gmail.com"
-                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                          {editingEmployee?.waiterUid
-                            ? 'Waiter Login Password (Leave blank to keep existing)'
-                            : 'Create Waiter Password (6+ characters)'}
-                        </label>
-                        <div className="relative">
-                          <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type={showLoginPassword ? 'text' : 'password'}
-                            minLength={6}
-                            value={loginPassword}
-                            onChange={(e) => setLoginPassword(e.target.value)}
-                            placeholder={
-                              editingEmployee?.waiterUid
-                                ? 'Already created — leave blank'
+                          type={showLoginPassword ? 'text' : 'password'}
+                          minLength={6}
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          placeholder={
+                            editingCurrentUid
+                              ? 'Already created — leave blank'
+                              : portalMode === 'counter'
+                                ? 'Set password e.g. counter123'
                                 : 'Set password e.g. waiter123'
-                            }
-                            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-9 py-2 text-sm text-slate-900 dark:text-slate-100"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowLoginPassword((v) => !v)}
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                            aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                          >
-                            {showLoginPassword ? (
-                              <EyeOff className="w-4 h-4" />
-                            ) : (
-                              <Eye className="w-4 h-4" />
-                            )}
-                          </button>
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-9 py-2 text-sm text-slate-900 dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowLoginPassword((v) => !v)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showLoginPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                        Creates the staff login directly inside your Owner console without logging you out. Leave blank only if linking an existing Google account.
+                      </p>
+                    </div>
+
+                    {portalMode === 'counter' ? (
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                          <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                          <span>Counter Permissions for This Cashier</span>
                         </div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                          Creates the waiter&apos;s login directly inside your Owner console without logging you out. Leave blank only if linking an existing Google account.
+                        <label className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <input type="checkbox" checked disabled className="rounded border-slate-300" />
+                          <span>
+                            POS Billing, Thermal Receipts{isRetail ? ', Barcode Labels' : ', Kitchen Display & KOT'} &amp; View Bills
+                          </span>
+                        </label>
+                        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={canManageDrawer}
+                            onChange={(e) => setCanManageDrawer(e.target.checked)}
+                            className="rounded border-slate-300"
+                          />
+                          <span>Open / Close Cash Drawer &amp; Record Daily Expenses</span>
+                        </label>
+                        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={canManageCustomers}
+                            onChange={(e) => setCanManageCustomers(e.target.checked)}
+                            className="rounded border-slate-300"
+                          />
+                          <span>Manage Customer Udhaar &amp; Receive Wasooli Payments</span>
+                        </label>
+                        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={canVoidBills}
+                            onChange={(e) => setCanVoidBills(e.target.checked)}
+                            className="rounded border-slate-300"
+                          />
+                          <span>Allow Voiding Completed Bills &amp; Restoring Stock</span>
+                        </label>
+                        <p className="text-[10px] text-slate-400 pt-0.5">
+                          Gross Profit reports, Purchase Bills, Suppliers, Staff PII, Backup/Restore, and Brand Settings are always hidden &amp; blocked.
                         </p>
                       </div>
-
-                      {/* Owner-Controlled Waiter Data Access Permissions */}
+                    ) : (
                       <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                           <ShieldCheck className="w-3.5 h-3.5 brand-text" />
@@ -1390,10 +1855,10 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                           Sales reports, profit, cost prices, inventory edits, and store settings are always blocked for waiters.
                         </p>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
+              </div>
 
               <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
