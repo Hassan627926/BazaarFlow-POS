@@ -7,6 +7,7 @@ import {
   Barcode,
   Bell,
   ChevronDown,
+  Clock,
   KeyRound,
   LogOut,
   Menu,
@@ -16,6 +17,7 @@ import {
   Printer,
   Receipt,
   Settings,
+  ShieldCheck,
   ShoppingCart,
   Smartphone,
   Store,
@@ -81,6 +83,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExitConfirmModal } from './components/ExitConfirmModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { SubscriptionLockPanel } from './components/SubscriptionLockPanel';
 import type { NewStorePayload } from './components/StoreOnboardingModal';
 import {
   cancelAppExit,
@@ -89,6 +92,12 @@ import {
   useRootBackController,
 } from './hooks/useBackNavigation';
 import { clearUserWarmCache, readWarmCache, writeWarmCache } from './utils/localCache';
+import {
+  createTrialStoreFields,
+  evaluateStoreSubscription,
+  formatSubscriptionDate,
+  isSuperAdminEmail,
+} from './utils/subscription';
 
 const AuthScreen = lazy(() =>
   import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen }))
@@ -128,6 +137,9 @@ const StoreOnboardingModal = lazy(() =>
 );
 const PasswordSetupModal = lazy(() =>
   import('./components/PasswordSetupModal').then((m) => ({ default: m.PasswordSetupModal }))
+);
+const SuperAdminView = lazy(() =>
+  import('./components/SuperAdminView').then((m) => ({ default: m.SuperAdminView }))
 );
 
 function FullScreenLoader({ label = 'Loading BazaarFlow POS...' }: { label?: string }) {
@@ -323,11 +335,14 @@ function POSWorkspace() {
     return activeUser.providerData.some((p) => p.providerId === 'password');
   }, [user, passwordLinkedTick]);
 
+  const isSuperAdminUser = useMemo(() => isSuperAdminEmail(user?.email), [user?.email]);
+
   const onboardingRequired = Boolean(
     createStoreOpen ||
       (storesLoaded &&
         waiterGrantsLoaded &&
         stores.length === 0 &&
+        !isSuperAdminUser &&
         !waiterGrants.some((g) => g.active) &&
         !preferWaiterMode)
   );
@@ -835,6 +850,15 @@ function POSWorkspace() {
     () => stores.find((s) => s.id === activeStoreId) ?? null,
     [stores, activeStoreId]
   );
+
+  const activeStoreSub = useMemo(() => evaluateStoreSubscription(activeStore), [activeStore]);
+  const waiterStoreSub = useMemo(() => evaluateStoreSubscription(waiterStore), [waiterStore]);
+
+  useEffect(() => {
+    if (isSuperAdminUser && storesLoaded && stores.length === 0 && activeTab === 'billing') {
+      setActiveTab('super_admin');
+    }
+  }, [isSuperAdminUser, storesLoaded, stores.length, activeTab]);
 
   // Persist selected store and apply dynamic Brand CSS custom properties
   useEffect(() => {
@@ -1653,6 +1677,7 @@ function POSWorkspace() {
         address: payload.address,
         phone: payload.phone,
         receiptFooter: 'Thank you for your business!',
+        ...createTrialStoreFields(user.email),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1714,9 +1739,11 @@ function POSWorkspace() {
       const isCurrRetail = activeStore?.businessType === 'retail';
       while (tabHistoryRef.current.length > 0) {
         const candidate = tabHistoryRef.current.pop()!;
-        const validForStore = isCurrRetail
-          ? candidate !== 'waiter' && candidate !== 'kot_queue'
-          : candidate !== 'barcodes';
+        const validForStore =
+          (candidate !== 'super_admin' || isSuperAdminUser) &&
+          (isCurrRetail
+            ? candidate !== 'waiter' && candidate !== 'kot_queue'
+            : candidate !== 'barcodes');
         if (validForStore && candidate !== activeTab) {
           poppingTabHistoryRef.current = true;
           setActiveTab(candidate);
@@ -1823,6 +1850,53 @@ function POSWorkspace() {
               Loading live tables & menu for {activeWaiterGrant.employeeName}
             </div>
           </div>
+        </div>
+      );
+    }
+
+    if ((waiterStoreSub.isLocked || !waiterStoreSub.allowWaiterApp) && !isSuperAdminUser) {
+      const pauseReason = waiterStoreSub.isSuspended
+        ? `${waiterStore.name}'s workspace is currently suspended by the administrator.`
+        : waiterStoreSub.isExpired
+        ? `${waiterStore.name}'s subscription or trial has expired. Please ask the restaurant owner to renew the plan.`
+        : `Waiter Mobile App is not enabled on ${waiterStore.name}'s current plan (${waiterStoreSub.planLabel}).`;
+
+      return (
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 text-center">
+            <Smartphone className="w-8 h-8 mx-auto text-amber-600 dark:text-amber-400" />
+            <h2 className="text-lg font-bold font-display text-slate-900 dark:text-slate-100">
+              Waiter Mobile Access Paused
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {pauseReason}
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
+              {stores.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (typeof window !== 'undefined') {
+                      window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
+                    }
+                    setPreferWaiterMode(false);
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  Switch to Owner POS
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void signOut(auth)}
+                className="rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+          <OfflineIndicator />
+          {exitConfirmModalNode}
         </div>
       );
     }
@@ -1960,9 +2034,19 @@ function POSWorkspace() {
     { id: 'employees', label: 'Employees / Staff', icon: Users },
     { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
     { id: 'settings', label: 'Brand Settings', icon: Settings },
+    ...(isSuperAdminUser
+      ? [{ id: 'super_admin' as const, label: 'SaaS Super Admin', icon: ShieldCheck }]
+      : []),
   ];
 
   const currentTabLabel = navItems.find((n) => n.id === activeTab)?.label ?? 'POS Billing';
+  const isWriteRestrictedTab =
+    activeTab === 'billing' ||
+    activeTab === 'waiter' ||
+    activeTab === 'kot_queue' ||
+    activeTab === 'inventory' ||
+    activeTab === 'barcodes' ||
+    activeTab === 'employees';
 
   const renderSidebarContent = () => (
     <div className="flex flex-col h-full min-h-0">
@@ -2273,7 +2357,11 @@ function POSWorkspace() {
 
         <main className="flex-1 lg:overflow-y-auto px-3 py-3 sm:p-6 w-full min-w-0 overflow-x-clip no-print">
           <div className="max-w-[1600px] w-full min-w-0 mx-auto">
-          {!storesLoaded ? (
+          {isSuperAdminUser && activeTab === 'super_admin' ? (
+            <Suspense fallback={<TabPanelLoader />}>
+              <SuperAdminView currentUserEmail={user.email ?? ''} />
+            </Suspense>
+          ) : !storesLoaded ? (
             <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
               Loading your workspaces...
             </div>
@@ -2295,6 +2383,44 @@ function POSWorkspace() {
             </div>
           ) : (
             <>
+              {!isSuperAdminUser &&
+                !activeStoreSub.isLocked &&
+                (activeStoreSub.isTrial || activeStoreSub.isExpiringSoon) && (
+                  <div
+                    className={`mb-4 rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                      activeStoreSub.isExpiringSoon
+                        ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Clock
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          activeStoreSub.isExpiringSoon
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'brand-text'
+                        }`}
+                      />
+                      <span className="truncate">
+                        <strong>
+                          {activeStoreSub.isTrial
+                            ? '14-Day Free Trial'
+                            : activeStoreSub.planLabel}
+                        </strong>
+                        {' · '}
+                        <span className="font-mono tabular-nums font-semibold">
+                          {activeStoreSub.daysRemaining ?? 0} day
+                          {activeStoreSub.daysRemaining === 1 ? '' : 's'} left
+                        </span>
+                        {' · '}
+                        Ends {formatSubscriptionDate(activeStoreSub.expiresAtMs)}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      Store ID: {activeStore.id}
+                    </span>
+                  </div>
+                )}
               {!isRetail && recentWaiterBills.length > 0 && (
                 <div className="mb-4 space-y-2">
                   {recentWaiterBills.slice(0, 3).map((bill) => (
@@ -2472,109 +2598,119 @@ function POSWorkspace() {
                   </div>
                 </div>
               )}
-              <Suspense fallback={<TabPanelLoader />}>
-                {activeTab === 'billing' && (
-                  <BillingView
-                    store={activeStore}
-                    products={products}
-                    sales={sales}
-                    tableSessions={tableSessions}
-                    kotTickets={kotTickets}
-                    customers={customers}
-                    employees={employees}
-                    ownerId={user.uid}
-                    onPrintJob={setPrintJob}
-                    onUpdateKitchenStatus={(kotId, nextStatus) =>
-                      handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
-                    }
-                    onGoToInventory={() => setActiveTab('inventory')}
-                    onGoToEmployees={() => setActiveTab('employees')}
-                  />
-                )}
-                {activeTab === 'waiter' && !isRetail && (
-                  <WaiterOrderView
-                    store={activeStore}
-                    products={products}
-                    tableSessions={tableSessions}
-                    kotTickets={kotTickets}
-                    employees={employees}
-                    onPrintJob={setPrintJob}
-                    onUpdateKitchenStatus={(kotId, nextStatus) =>
-                      handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
-                    }
-                  />
-                )}
-                {activeTab === 'kot_queue' && !isRetail && (
-                  <KitchenKotQueueView
-                    store={activeStore}
-                    tickets={kotTickets}
-                    soundEnabled={kotSoundEnabled}
-                    onToggleSound={() => setKotSoundEnabled((v) => !v)}
-                    autoPrintEnabled={kotAutoPrint}
-                    onToggleAutoPrint={() => setKotAutoPrint((v) => !v)}
-                    onPrintTicket={handlePrintKotTicket}
-                    onMarkPrinted={handleMarkKotPrinted}
-                    onUpdateKitchenStatus={(kotId, nextStatus) =>
-                      handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
-                    }
-                    onClearPrinted={handleClearPrintedKots}
-                    onTestBell={playKitchenBellChime}
-                  />
-                )}
-                {activeTab === 'inventory' && (
-                  <InventoryView
-                    store={activeStore}
-                    products={products}
-                    stockLogs={stockLogs}
-                    ownerId={user.uid}
-                  />
-                )}
-                {activeTab === 'barcodes' && isRetail && (
-                  <BarcodeStudioView
-                    store={activeStore}
-                    products={products}
-                    onPrintJob={setPrintJob}
-                  />
-                )}
-                {activeTab === 'sales' && (
-                  <SalesHistoryView
-                    store={activeStore}
-                    sales={sales}
-                    products={products}
-                    employees={employees}
-                    ownerId={user.uid}
-                    onPrintJob={setPrintJob}
-                  />
-                )}
-                {activeTab === 'employees' && (
-                  <EmployeesView
-                    store={activeStore}
-                    employees={employees}
-                    sales={sales}
-                    tableSessions={tableSessions}
-                    ownerId={user.uid}
-                  />
-                )}
-                {activeTab === 'analytics' && (
-                  <AnalyticsView
-                    store={activeStore}
-                    sales={sales}
-                    products={products}
-                    employees={employees}
-                    onPrintJob={setPrintJob}
-                  />
-                )}
-                {activeTab === 'settings' && (
-                  <SettingsView
-                    store={activeStore}
-                    darkMode={darkMode}
-                    onToggleDarkMode={() => setDarkMode((v) => !v)}
-                    userEmail={user.email}
-                    hasPassword={hasPasswordProvider}
-                    onOpenPasswordSetup={() => setPasswordModalOpen(true)}
-                  />
-                )}
-              </Suspense>
+              {activeStoreSub.isLocked && !isSuperAdminUser && isWriteRestrictedTab ? (
+                <SubscriptionLockPanel
+                  store={activeStore}
+                  subscription={activeStoreSub}
+                  onGoToSales={() => setActiveTab('sales')}
+                  onGoToAnalytics={() => setActiveTab('analytics')}
+                />
+              ) : (
+                <Suspense fallback={<TabPanelLoader />}>
+                  {activeTab === 'billing' && (
+                    <BillingView
+                      store={activeStore}
+                      products={products}
+                      sales={sales}
+                      tableSessions={tableSessions}
+                      kotTickets={kotTickets}
+                      customers={customers}
+                      employees={employees}
+                      ownerId={user.uid}
+                      onPrintJob={setPrintJob}
+                      onUpdateKitchenStatus={(kotId, nextStatus) =>
+                        handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
+                      }
+                      onGoToInventory={() => setActiveTab('inventory')}
+                      onGoToEmployees={() => setActiveTab('employees')}
+                    />
+                  )}
+                  {activeTab === 'waiter' && !isRetail && (
+                    <WaiterOrderView
+                      store={activeStore}
+                      products={products}
+                      tableSessions={tableSessions}
+                      kotTickets={kotTickets}
+                      employees={employees}
+                      onPrintJob={setPrintJob}
+                      onUpdateKitchenStatus={(kotId, nextStatus) =>
+                        handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
+                      }
+                    />
+                  )}
+                  {activeTab === 'kot_queue' && !isRetail && (
+                    <KitchenKotQueueView
+                      store={activeStore}
+                      tickets={kotTickets}
+                      soundEnabled={kotSoundEnabled}
+                      onToggleSound={() => setKotSoundEnabled((v) => !v)}
+                      autoPrintEnabled={kotAutoPrint}
+                      onToggleAutoPrint={() => setKotAutoPrint((v) => !v)}
+                      onPrintTicket={handlePrintKotTicket}
+                      onMarkPrinted={handleMarkKotPrinted}
+                      onUpdateKitchenStatus={(kotId, nextStatus) =>
+                        handleUpdateKotKitchenStatus(activeStore.id, kotId, nextStatus, true)
+                      }
+                      onClearPrinted={handleClearPrintedKots}
+                      onTestBell={playKitchenBellChime}
+                    />
+                  )}
+                  {activeTab === 'inventory' && (
+                    <InventoryView
+                      store={activeStore}
+                      products={products}
+                      stockLogs={stockLogs}
+                      ownerId={user.uid}
+                    />
+                  )}
+                  {activeTab === 'barcodes' && isRetail && (
+                    <BarcodeStudioView
+                      store={activeStore}
+                      products={products}
+                      onPrintJob={setPrintJob}
+                    />
+                  )}
+                  {activeTab === 'sales' && (
+                    <SalesHistoryView
+                      store={activeStore}
+                      sales={sales}
+                      products={products}
+                      employees={employees}
+                      ownerId={user.uid}
+                      onPrintJob={setPrintJob}
+                    />
+                  )}
+                  {activeTab === 'employees' && (
+                    <EmployeesView
+                      store={activeStore}
+                      employees={employees}
+                      sales={sales}
+                      tableSessions={tableSessions}
+                      ownerId={user.uid}
+                      isSuperAdmin={isSuperAdminUser}
+                    />
+                  )}
+                  {activeTab === 'analytics' && (
+                    <AnalyticsView
+                      store={activeStore}
+                      sales={sales}
+                      products={products}
+                      employees={employees}
+                      onPrintJob={setPrintJob}
+                    />
+                  )}
+                  {activeTab === 'settings' && (
+                    <SettingsView
+                      store={activeStore}
+                      darkMode={darkMode}
+                      onToggleDarkMode={() => setDarkMode((v) => !v)}
+                      userEmail={user.email}
+                      hasPassword={hasPasswordProvider}
+                      onOpenPasswordSetup={() => setPasswordModalOpen(true)}
+                    />
+                  )}
+                </Suspense>
+              )}
             </>
           )}
           </div>

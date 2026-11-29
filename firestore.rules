@@ -27,6 +27,10 @@ service cloud.firestore {
       return request.auth.token.email.lower();
     }
 
+    function isSuperAdmin() {
+      return isVerifiedEmailUser() && authEmailLower() == 'hassanashfaq6666@gmail.com';
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -61,6 +65,29 @@ service cloud.firestore {
 
     function isRestaurantStore(storeId) {
       return get(/databases/$(database)/documents/stores/$(storeId)).data.businessType == 'restaurant';
+    }
+
+    function storeHasActiveSubscription(storeId) {
+      return isSuperAdmin() || (
+        storeExists(storeId) && (
+          !('subscriptionStatus' in get(/databases/$(database)/documents/stores/$(storeId)).data) ||
+          (
+            get(/databases/$(database)/documents/stores/$(storeId)).data.subscriptionStatus in ['trial', 'active'] &&
+            'subscriptionExpiresAt' in get(/databases/$(database)/documents/stores/$(storeId)).data &&
+            get(/databases/$(database)/documents/stores/$(storeId)).data.subscriptionExpiresAt is timestamp &&
+            request.time <= get(/databases/$(database)/documents/stores/$(storeId)).data.subscriptionExpiresAt
+          )
+        )
+      );
+    }
+
+    function storeAllowsWaiterApp(storeId) {
+      return isSuperAdmin() || (
+        storeExists(storeId) && (
+          !('allowWaiterApp' in get(/databases/$(database)/documents/stores/$(storeId)).data) ||
+          get(/databases/$(database)/documents/stores/$(storeId)).data.allowWaiterApp == true
+        )
+      );
     }
 
     // Master Gate: Synchronous Waiter RBAC verification backed by owner-controlled /waiterAccess grant
@@ -116,10 +143,13 @@ service cloud.firestore {
         data.keys().hasOnly([
           'ownerId', 'name', 'businessType', 'logoDataUrl', 'primaryColor',
           'accentColor', 'currency', 'taxRate', 'tableCount', 'serviceChargeRate',
-          'defaultDeliveryFee', 'address', 'phone', 'receiptFooter', 'createdAt', 'updatedAt'
+          'defaultDeliveryFee', 'address', 'phone', 'receiptFooter',
+          'ownerEmail', 'planTier', 'subscriptionStatus', 'subscriptionExpiresAt',
+          'trialStartedAt', 'maxWaiters', 'maxCounters', 'allowWaiterApp',
+          'allowCloudSync', 'monthlyFeePkr', 'billingNotes',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
         data.businessType in ['retail', 'restaurant'] &&
         data.logoDataUrl is string && data.logoDataUrl.size() <= 120000 &&
@@ -133,6 +163,17 @@ service cloud.firestore {
         data.address is string && data.address.size() <= 200 &&
         data.phone is string && data.phone.size() <= 32 &&
         data.receiptFooter is string && data.receiptFooter.size() <= 180 &&
+        (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 120)) &&
+        (!('planTier' in data) || data.planTier in ['trial', 'offline_starter', 'online_standard', 'multi_counter', 'enterprise']) &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus in ['trial', 'active', 'suspended']) &&
+        (!('subscriptionExpiresAt' in data) || data.subscriptionExpiresAt is timestamp) &&
+        (!('trialStartedAt' in data) || data.trialStartedAt is timestamp) &&
+        (!('maxWaiters' in data) || (data.maxWaiters is number && data.maxWaiters >= 0 && data.maxWaiters <= 100)) &&
+        (!('maxCounters' in data) || (data.maxCounters is number && data.maxCounters >= 1 && data.maxCounters <= 25)) &&
+        (!('allowWaiterApp' in data) || data.allowWaiterApp is bool) &&
+        (!('allowCloudSync' in data) || data.allowCloudSync is bool) &&
+        (!('monthlyFeePkr' in data) || (data.monthlyFeePkr is number && data.monthlyFeePkr >= 0 && data.monthlyFeePkr <= 1000000)) &&
+        (!('billingNotes' in data) || (data.billingNotes is string && data.billingNotes.size() <= 240)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -500,7 +541,9 @@ service cloud.firestore {
         isValidWaiterAccess(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isStoreOwner(incoming().storeId);
+        isStoreOwner(incoming().storeId) &&
+        storeHasActiveSubscription(incoming().storeId) &&
+        storeAllowsWaiterApp(incoming().storeId);
 
       allow update: if isAuthenticatedUser() &&
         isValidId(accessId) &&
@@ -512,6 +555,13 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         isStoreOwner(existing().storeId) &&
+        (
+          incoming().active == false ||
+          (
+            storeHasActiveSubscription(existing().storeId) &&
+            storeAllowsWaiterApp(existing().storeId)
+          )
+        ) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'storeName', 'employeeName', 'role', 'waiterEmail', 'waiterUid',
           'canEditOrders', 'canPrintKot', 'canViewPrices', 'canSettleBills', 'active', 'updatedAt'
@@ -528,31 +578,69 @@ service cloud.firestore {
       allow get: if isAuthenticatedUser() &&
         isValidId(storeId) && (
           existing().ownerId == request.auth.uid ||
+          isSuperAdmin() ||
           isActiveWaiter(storeId)
         );
 
-      allow list: if isAuthenticatedUser() &&
-        existing().ownerId == request.auth.uid;
+      allow list: if isAuthenticatedUser() && (
+        existing().ownerId == request.auth.uid ||
+        isSuperAdmin()
+      );
 
       allow create: if isAuthenticatedUser() &&
         isValidId(storeId) &&
         isValidStore(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isSuperAdmin() ||
+          (
+            incoming().planTier == 'trial' &&
+            incoming().subscriptionStatus == 'trial' &&
+            'trialStartedAt' in incoming() &&
+            incoming().trialStartedAt == request.time &&
+            'subscriptionExpiresAt' in incoming() &&
+            incoming().subscriptionExpiresAt >= request.time + duration.value(13, 'd') &&
+            incoming().subscriptionExpiresAt <= request.time + duration.value(15, 'd') &&
+            'maxWaiters' in incoming() &&
+            incoming().maxWaiters >= 0 && incoming().maxWaiters <= 3 &&
+            'maxCounters' in incoming() &&
+            incoming().maxCounters == 1 &&
+            'allowWaiterApp' in incoming() &&
+            incoming().allowWaiterApp == true &&
+            'allowCloudSync' in incoming() &&
+            incoming().allowCloudSync == true &&
+            'monthlyFeePkr' in incoming() &&
+            incoming().monthlyFeePkr == 0 &&
+            (!('billingNotes' in incoming()) || incoming().billingNotes == '') &&
+            (!('ownerEmail' in incoming()) || incoming().ownerEmail == authEmailLower())
+          )
+        );
 
       allow update: if isAuthenticatedUser() &&
         isValidId(storeId) &&
         isValidStore(incoming()) &&
-        existing().ownerId == request.auth.uid &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Action: Update Brand & Store Settings
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'businessType', 'logoDataUrl', 'primaryColor', 'accentColor',
-            'currency', 'taxRate', 'tableCount', 'serviceChargeRate', 'defaultDeliveryFee',
-            'address', 'phone', 'receiptFooter', 'updatedAt'
-          ])
+          // Tier 1 (Owner): Update Brand & Store Settings ONLY (subscription & limits locked)
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'businessType', 'logoDataUrl', 'primaryColor', 'accentColor',
+              'currency', 'taxRate', 'tableCount', 'serviceChargeRate', 'defaultDeliveryFee',
+              'address', 'phone', 'receiptFooter', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2 (Super Admin): SaaS Plan, Trial, Expiry, Limits & Billing Notes
+          (
+            isSuperAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'planTier', 'subscriptionStatus', 'subscriptionExpiresAt', 'trialStartedAt',
+              'maxWaiters', 'maxCounters', 'allowWaiterApp', 'allowCloudSync',
+              'monthlyFeePkr', 'billingNotes', 'ownerEmail', 'updatedAt'
+            ])
+          )
         );
 
       allow delete: if isAuthenticatedUser() &&
@@ -651,6 +739,7 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
           (isRetailStore(storeId) || incoming().barcode == '');
 
         allow update: if isAuthenticatedUser() &&
@@ -660,7 +749,8 @@ service cloud.firestore {
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             // Tier 1 (Owner): Full product edits or stock updates
             (
               existing().ownerId == request.auth.uid &&
@@ -687,7 +777,8 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(productId) &&
           existing().ownerId == request.auth.uid &&
-          isStoreOwner(storeId);
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
       }
 
       // ── /stores/{storeId}/sales/{saleId} ──────────────────────────────────
@@ -708,7 +799,8 @@ service cloud.firestore {
           isValidSale(incoming(), storeId) &&
           incoming().status == 'completed' &&
           incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             // Tier 1 (Owner): Full counter billing
             (
               incoming().ownerId == request.auth.uid &&
@@ -736,6 +828,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
           // Terminal State Locking: only 'completed' -> 'voided' transition allowed
           existing().status == 'completed' &&
           incoming().status == 'voided' &&
@@ -759,7 +852,8 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(logId) &&
           isValidStockLog(incoming(), storeId) &&
-          incoming().createdAt == request.time && (
+          incoming().createdAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
             (
               isActiveWaiter(storeId) &&
@@ -791,7 +885,8 @@ service cloud.firestore {
           isValidId(tableId) &&
           isValidTableSession(incoming(), storeId) &&
           incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
             (
               isActiveWaiter(storeId) &&
@@ -808,7 +903,8 @@ service cloud.firestore {
           incoming().storeId == existing().storeId &&
           incoming().tableNumber == existing().tableNumber &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
             (isActiveWaiter(storeId) && isRestaurantStore(storeId))
           ) && (
@@ -821,7 +917,8 @@ service cloud.firestore {
 
         allow delete: if isAuthenticatedUser() &&
           isValidId(storeId) &&
-          isValidId(tableId) && (
+          isValidId(tableId) &&
+          storeHasActiveSubscription(storeId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
             (
               isActiveWaiter(storeId) &&
@@ -941,7 +1038,8 @@ service cloud.firestore {
           isValidKotTicket(incoming(), storeId) &&
           (!('kitchenStatus' in incoming()) || incoming().kitchenStatus == 'preparing') &&
           incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             (
               incoming().ownerId == request.auth.uid &&
               isStoreOwner(storeId) &&
@@ -962,7 +1060,8 @@ service cloud.firestore {
           incoming().ownerId == existing().ownerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             // Tier 1 (Owner / Kitchen Station): Update print status, kitchen status, or table shift
             (
               existing().ownerId == request.auth.uid &&
@@ -1014,7 +1113,8 @@ service cloud.firestore {
           isValidCounterPrintJob(incoming(), storeId) &&
           incoming().status == 'pending' &&
           incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
             (
               incoming().ownerId == request.auth.uid &&
               isStoreOwner(storeId)

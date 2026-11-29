@@ -67,6 +67,45 @@
           "type": "string",
           "maxLength": 180
         },
+        "ownerEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "planTier": {
+          "type": "string",
+          "enum": ["trial", "offline_starter", "online_standard", "multi_counter", "enterprise"]
+        },
+        "subscriptionStatus": {
+          "type": "string",
+          "enum": ["trial", "active", "suspended"]
+        },
+        "subscriptionExpiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "trialStartedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "maxWaiters": {
+          "type": "number"
+        },
+        "maxCounters": {
+          "type": "number"
+        },
+        "allowWaiterApp": {
+          "type": "boolean"
+        },
+        "allowCloudSync": {
+          "type": "boolean"
+        },
+        "monthlyFeePkr": {
+          "type": "number"
+        },
+        "billingNotes": {
+          "type": "string",
+          "maxLength": 240
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

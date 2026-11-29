@@ -46,6 +46,7 @@ import {
 } from '../types';
 import { formatMoney, generateSafeId } from '../utils/posHelpers';
 import { useBackHandler } from '../hooks/useBackNavigation';
+import { evaluateStoreSubscription } from '../utils/subscription';
 
 interface EmployeesViewProps {
   store: StoreConfig;
@@ -53,6 +54,7 @@ interface EmployeesViewProps {
   sales: Sale[];
   tableSessions: TableSession[];
   ownerId: string;
+  isSuperAdmin?: boolean;
 }
 
 const RESTAURANT_ROLES = ['Waiter', 'Cashier', 'Order Taker', 'Delivery Rider', 'Manager', 'Chef'];
@@ -74,9 +76,11 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   sales,
   tableSessions,
   ownerId,
+  isSuperAdmin = false,
 }) => {
   const isRetail = store.businessType === 'retail';
   const presetRoles = isRetail ? RETAIL_ROLES : RESTAURANT_ROLES;
+  const storeSub = useMemo(() => evaluateStoreSubscription(store), [store]);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
@@ -119,6 +123,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [quotaError, setQuotaError] = useState<string | null>(null);
 
   const waiterAppUrl = useMemo(() => {
     if (typeof window === 'undefined') return '/?mode=waiter';
@@ -310,13 +315,17 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     setLoginEmail('');
     setLoginPassword('');
     setShowLoginPassword(false);
-    setMobileAccess(presetMobileAccess && !isRetail);
+    const canAddWaiterSlot =
+      isSuperAdmin ||
+      (storeSub.allowWaiterApp && summary.mobileEnabledCount < storeSub.maxWaiters);
+    setMobileAccess(presetMobileAccess && !isRetail && canAddWaiterSlot);
     setCanEditOrders(true);
     setCanPrintKot(true);
     setCanViewPrices(true);
     setCanSettleBills(true);
     setActive(true);
     setFormError(null);
+    setQuotaError(null);
     setModalOpen(true);
   };
 
@@ -375,6 +384,28 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     if (enableMobile && cleanPassword && cleanPassword.length < 6) {
       setFormError('Waiter login password must be at least 6 characters.');
       return;
+    }
+
+    const wasCountingAsWaiter = Boolean(
+      editingEmployee &&
+        editingEmployee.active &&
+        editingEmployee.mobileAccess &&
+        editingEmployee.loginEmail
+    );
+    const willCountAsWaiter = Boolean(active && enableMobile && cleanEmail);
+    if (!isSuperAdmin && willCountAsWaiter) {
+      if (!storeSub.allowWaiterApp) {
+        setFormError(
+          `Waiter Mobile App is not included in your ${storeSub.planLabel} plan. Upgrade to Online POS or Multi-Counter to enable mobile waiters.`
+        );
+        return;
+      }
+      if (!wasCountingAsWaiter && summary.mobileEnabledCount >= storeSub.maxWaiters) {
+        setFormError(
+          `Waiter Mobile limit reached (${summary.mobileEnabledCount} / ${storeSub.maxWaiters} active on ${storeSub.planLabel}). Pause an existing waiter or upgrade your plan.`
+        );
+        return;
+      }
     }
 
     setSaving(true);
@@ -573,8 +604,23 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   };
 
   const handleToggleActive = async (emp: Employee) => {
-    setTogglingId(emp.id);
     const nextActive = !emp.active;
+    if (nextActive && !isRetail && emp.mobileAccess && emp.loginEmail && !isSuperAdmin) {
+      if (!storeSub.allowWaiterApp) {
+        setQuotaError(
+          `Waiter Mobile App is disabled on your ${storeSub.planLabel} plan. Edit ${emp.name} and turn off Mobile Access or upgrade your plan.`
+        );
+        return;
+      }
+      if (summary.mobileEnabledCount >= storeSub.maxWaiters) {
+        setQuotaError(
+          `Waiter Mobile limit reached (${summary.mobileEnabledCount} / ${storeSub.maxWaiters} active). Pause another waiter before reactivating ${emp.name}.`
+        );
+        return;
+      }
+    }
+    setQuotaError(null);
+    setTogglingId(emp.id);
     const accessId = `${store.id}_${emp.id}`;
     const existingGrant = accessMap.get(accessId);
     const waiterUid = emp.waiterUid || existingGrant?.waiterUid || '';
@@ -678,12 +724,14 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 <h3 className="text-sm font-bold font-display text-slate-900 dark:text-slate-100">
                   Waiter Mobile App Accounts
                 </h3>
-                <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
-                  {summary.mobileEnabledCount} active waiter{summary.mobileEnabledCount === 1 ? '' : 's'}
+                <span className="text-[11px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-semibold">
+                  {summary.mobileEnabledCount} / {isSuperAdmin ? 'Unlimited' : storeSub.maxWaiters} active · {storeSub.planShortLabel}
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                Create each waiter&apos;s login Email &amp; Password right here inside your restaurant. Waiters only see <strong>{store.name}</strong>&apos;s tables &amp; menu with the permissions you allow — never your sales, profits, or settings.
+                {storeSub.allowWaiterApp || isSuperAdmin
+                  ? <>Create each waiter&apos;s login Email &amp; Password right here inside your restaurant. Waiters only see <strong>{store.name}</strong>&apos;s tables &amp; menu with the permissions you allow — never your sales, profits, or settings.</>
+                  : <>Waiter Mobile App is disabled on your <strong>{storeSub.planLabel}</strong> plan. Contact your provider to upgrade to Online POS or Multi-Counter.</>}
               </p>
             </div>
           </div>
@@ -691,8 +739,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              disabled={!isSuperAdmin && (!storeSub.allowWaiterApp || summary.mobileEnabledCount >= storeSub.maxWaiters)}
               onClick={() => openAddModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3 py-2 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50 cursor-pointer"
             >
               <UserPlus className="w-3.5 h-3.5" />
               <span>Create Waiter Account</span>
@@ -715,6 +764,23 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               )}
             </button>
           </div>
+        </div>
+      )}
+
+      {quotaError && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <span>{quotaError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setQuotaError(null)}
+            className="rounded-lg p-1 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+            aria-label="Dismiss waiter limit notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 

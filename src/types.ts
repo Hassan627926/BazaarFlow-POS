@@ -12,6 +12,15 @@ export type OrderType = 'retail' | 'dine_in' | 'takeaway' | 'delivery';
 export type SaleStatus = 'completed' | 'voided';
 export type StockReason = 'restock' | 'sale' | 'void_restore' | 'damage' | 'adjustment';
 
+export type PlanTier =
+  | 'trial'
+  | 'offline_starter'
+  | 'online_standard'
+  | 'multi_counter'
+  | 'enterprise';
+
+export type SubscriptionStatus = 'trial' | 'active' | 'suspended';
+
 export type AppTab =
   | 'billing'
   | 'waiter'
@@ -21,7 +30,8 @@ export type AppTab =
   | 'sales'
   | 'employees'
   | 'analytics'
-  | 'settings';
+  | 'settings'
+  | 'super_admin';
 
 export const BLUEPRINT_LIMITS = {
   STORE_NAME_MAX: 80,
@@ -56,6 +66,7 @@ export const BLUEPRINT_LIMITS = {
   KITCHEN_NOTE_MAX: 100,
   VARIANTS_MAX: 12,
   SALE_ITEMS_MAX: 100,
+  BILLING_NOTES_MAX: 240,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
   ID_REGEX: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -76,6 +87,17 @@ export interface StoreConfig {
   address: string;
   phone: string;
   receiptFooter: string;
+  ownerEmail?: string;
+  planTier?: PlanTier;
+  subscriptionStatus?: SubscriptionStatus;
+  subscriptionExpiresAt?: Timestamp | null;
+  trialStartedAt?: Timestamp | null;
+  maxWaiters?: number;
+  maxCounters?: number;
+  allowWaiterApp?: boolean;
+  allowCloudSync?: boolean;
+  monthlyFeePkr?: number;
+  billingNotes?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
