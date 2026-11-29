@@ -28,6 +28,7 @@ export type AppTab =
   | 'inventory'
   | 'barcodes'
   | 'sales'
+  | 'cash_expenses'
   | 'employees'
   | 'analytics'
   | 'settings'
@@ -67,6 +68,12 @@ export const BLUEPRINT_LIMITS = {
   VARIANTS_MAX: 12,
   SALE_ITEMS_MAX: 100,
   BILLING_NOTES_MAX: 240,
+  EXPENSE_CATEGORY_MAX: 50,
+  EXPENSE_TITLE_MAX: 100,
+  EXPENSE_PAID_TO_MAX: 80,
+  EXPENSE_NOTE_MAX: 160,
+  SHIFT_STAFF_MAX: 80,
+  SHIFT_NOTE_MAX: 240,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
   ID_REGEX: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -333,6 +340,50 @@ export interface CounterPrintJob {
   updatedAt?: Timestamp | null;
 }
 
+export type ExpensePaymentMethod = 'cash' | 'card' | 'bank_qr';
+
+export interface Expense {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  dateKey: string;
+  category: string;
+  title: string;
+  amount: number;
+  paymentMethod: ExpensePaymentMethod;
+  paidTo?: string;
+  note: string;
+  employeeId?: string;
+  employeeName?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export type CashShiftStatus = 'open' | 'closed';
+
+export interface CashShift {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  dateKey: string;
+  status: CashShiftStatus;
+  openedBy: string;
+  closedBy?: string;
+  openingCash: number;
+  cashSalesTotal: number;
+  cashExpensesTotal: number;
+  cashInAdjustments: number;
+  cashOutAdjustments: number;
+  expectedClosingCash: number;
+  actualClosingCash: number;
+  difference: number;
+  notes: string;
+  openedAt?: Timestamp | null;
+  closedAt?: Timestamp | null;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
 export interface CartItem {
   lineKey: string;
   product: Product;
@@ -367,4 +418,14 @@ export type PrintJob =
       initialPaperWidth?: '80mm' | '58mm';
     }
   | { type: 'barcodes'; labels: BarcodeLabelPrintItem[] }
-  | { type: 'daily_report'; dateKey: string; sales: Sale[]; products: Product[] };
+  | {
+      type: 'daily_report';
+      dateKey: string;
+      sales: Sale[];
+      products: Product[];
+      expenses?: Expense[];
+    }
+  | {
+      type: 'shift_report';
+      shift: CashShift;
+    };

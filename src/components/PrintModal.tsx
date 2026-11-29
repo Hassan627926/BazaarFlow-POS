@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, ExternalLink, FileText, MessageCircle, Printer, X } from 'lucide-react';
-import type { PrintJob, Sale, StoreConfig } from '../types';
+import type { CashShift, Expense, PrintJob, Sale, StoreConfig } from '../types';
 import {
   formatDailyToken,
   formatDateTime,
@@ -771,18 +771,148 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     );
   };
 
+  const renderShiftReport = (shift: CashShift) => {
+    const isNarrow = paperWidth === '58mm';
+    const isClosed = shift.status === 'closed';
+    const diff = Number(shift.difference ?? 0);
+    return (
+      <div
+        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+          isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
+        }`}
+      >
+        <div className="text-center border-b border-dashed border-slate-300 pb-3">
+          <div className="text-base font-bold font-display tracking-tight">{store.name}</div>
+          {store.address && <div className="text-[11px] text-slate-600 mt-0.5">{store.address}</div>}
+          {store.phone && <div className="text-[11px] text-slate-600">Tel: {store.phone}</div>}
+          <div className="mt-2 py-1 border-y border-slate-900 text-[11px] font-bold tracking-wider uppercase">
+            {isClosed ? 'CASH DRAWER SHIFT SLIP' : 'LIVE DRAWER SNAPSHOT'}
+          </div>
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[11px]">
+          <div className="flex justify-between">
+            <span>Shift Date</span>
+            <span className="font-semibold">{shift.dateKey}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>Status</span>
+            <span className="font-semibold uppercase">{shift.status}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span>Opened By</span>
+            <span className="text-right font-semibold">{shift.openedBy}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span>Opened At</span>
+            <span className="text-right">{formatDateTime(shift.openedAt ?? new Date())}</span>
+          </div>
+          {isClosed && (
+            <>
+              <div className="flex justify-between gap-2">
+                <span>Closed By</span>
+                <span className="text-right font-semibold">{shift.closedBy || shift.openedBy}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Closed At</span>
+                <span className="text-right">{formatDateTime(shift.closedAt ?? new Date())}</span>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1.5 text-[11px]">
+          <div className="flex justify-between">
+            <span>Opening Cash Float</span>
+            <span className="tabular-nums">{formatMoney(shift.openingCash, store.currency)}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>+ Cash Sales</span>
+            <span className="tabular-nums">{formatMoney(shift.cashSalesTotal, store.currency)}</span>
+          </div>
+          {(shift.cashInAdjustments ?? 0) > 0 && (
+            <div className="flex justify-between">
+              <span>+ Cash Added</span>
+              <span className="tabular-nums">
+                {formatMoney(shift.cashInAdjustments, store.currency)}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between">
+            <span>- Cash Expenses</span>
+            <span className="tabular-nums">
+              -{formatMoney(shift.cashExpensesTotal, store.currency)}
+            </span>
+          </div>
+          {(shift.cashOutAdjustments ?? 0) > 0 && (
+            <div className="flex justify-between">
+              <span>- Cash Drops</span>
+              <span className="tabular-nums">
+                -{formatMoney(shift.cashOutAdjustments, store.currency)}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between border-t border-slate-300 pt-1.5 font-bold text-xs">
+            <span>Expected Drawer</span>
+            <span className="tabular-nums">
+              {formatMoney(shift.expectedClosingCash, store.currency)}
+            </span>
+          </div>
+          {isClosed && (
+            <>
+              <div className="flex justify-between font-bold text-xs">
+                <span>Actual Counted</span>
+                <span className="tabular-nums">
+                  {formatMoney(shift.actualClosingCash, store.currency)}
+                </span>
+              </div>
+              <div className="flex justify-between font-bold border-t border-dashed border-slate-300 pt-1.5">
+                <span>Difference</span>
+                <span className="tabular-nums">
+                  {Math.abs(diff) < 0.01
+                    ? 'EXACT (0.00)'
+                    : `${diff > 0 ? '+' : ''}${formatMoney(diff, store.currency)} ${
+                        diff > 0 ? 'EXCESS' : 'SHORT'
+                      }`}
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+
+        {shift.notes && (
+          <div className="py-2 text-[11px] text-slate-700 border-b border-dashed border-slate-300">
+            <span className="font-semibold">Notes: </span>
+            {shift.notes}
+          </div>
+        )}
+
+        <div className="mt-3 text-center text-[10px] text-slate-500">
+          Printed {formatDateTime(new Date())}
+        </div>
+      </div>
+    );
+  };
+
   const renderDailyReport = (
     dateKey: string,
     sales: Extract<PrintJob, { type: 'daily_report' }>['sales'],
-    products: Extract<PrintJob, { type: 'daily_report' }>['products']
+    products: Extract<PrintJob, { type: 'daily_report' }>['products'],
+    expenses: Expense[] = []
   ) => {
     const daySales = sales.filter((s) => s.dateKey === dateKey);
+    const dayExpenses = expenses.filter((e) => e.dateKey === dateKey);
     const completed = daySales.filter((s) => s.status === 'completed');
     const voided = daySales.filter((s) => s.status === 'voided');
 
     const grossRevenue = completed.reduce((acc, s) => acc + s.total, 0);
     const totalCost = completed.reduce((acc, s) => acc + s.totalCost, 0);
-    const netProfit = completed.reduce((acc, s) => acc + s.profit, 0);
+    const grossProfit = completed.reduce((acc, s) => acc + s.profit, 0);
+    const totalExpenses = dayExpenses.reduce((acc, e) => acc + e.amount, 0);
+    const cashExpenses = dayExpenses
+      .filter((e) => e.paymentMethod === 'cash')
+      .reduce((acc, e) => acc + e.amount, 0);
+    const netProfit = grossProfit - totalExpenses;
     const totalTax = completed.reduce((acc, s) => acc + s.taxAmount, 0);
     const totalDiscount = completed.reduce((acc, s) => acc + s.discount, 0);
     const totalServiceCharge = completed.reduce((acc, s) => acc + (s.serviceChargeAmount ?? 0), 0);
@@ -827,29 +957,39 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div className="border border-slate-200 rounded-lg p-3">
             <div className="text-xs text-slate-500">Gross Revenue</div>
-            <div className="text-lg font-bold font-mono tabular-nums mt-1">
+            <div className="text-base font-bold font-mono tabular-nums mt-1">
               {formatMoney(grossRevenue, store.currency)}
             </div>
           </div>
           <div className="border border-slate-200 rounded-lg p-3">
             <div className="text-xs text-slate-500">Gross Profit</div>
-            <div className="text-lg font-bold font-mono tabular-nums mt-1">
+            <div className="text-base font-bold font-mono tabular-nums mt-1">
+              {formatMoney(grossProfit, store.currency)}
+            </div>
+          </div>
+          <div className="border border-slate-200 rounded-lg p-3">
+            <div className="text-xs text-slate-500">Daily Expenses</div>
+            <div className="text-base font-bold font-mono tabular-nums mt-1 text-red-700">
+              {formatMoney(totalExpenses, store.currency)}
+            </div>
+          </div>
+          <div className="border border-slate-200 rounded-lg p-3">
+            <div className="text-xs text-slate-500">Net Profit</div>
+            <div className="text-base font-bold font-mono tabular-nums mt-1 text-emerald-700">
               {formatMoney(netProfit, store.currency)}
             </div>
           </div>
           <div className="border border-slate-200 rounded-lg p-3">
             <div className="text-xs text-slate-500">Completed Orders</div>
-            <div className="text-lg font-bold font-mono tabular-nums mt-1">
+            <div className="text-base font-bold font-mono tabular-nums mt-1">
               {completed.length}{' '}
-              <span className="text-xs font-normal text-slate-500">({voided.length} void)</span>
+              <span className="text-xs font-normal text-slate-500">
+                ({voided.length} void · {lowStockCount} low)
+              </span>
             </div>
-          </div>
-          <div className="border border-slate-200 rounded-lg p-3">
-            <div className="text-xs text-slate-500">Low Stock SKUs</div>
-            <div className="text-lg font-bold font-mono tabular-nums mt-1">{lowStockCount}</div>
           </div>
         </div>
 
@@ -857,7 +997,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           <div className="border border-slate-200 rounded-lg p-4 space-y-2">
             <div className="font-semibold text-sm text-slate-900">Payment Tender Breakdown</div>
             <div className="flex justify-between">
-              <span>Cash Drawer</span>
+              <span>Cash Drawer Sales</span>
               <span className="font-mono tabular-nums">{formatMoney(cashSales, store.currency)}</span>
             </div>
             <div className="flex justify-between">
@@ -867,6 +1007,10 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             <div className="flex justify-between">
               <span>Bank Transfer / QR</span>
               <span className="font-mono tabular-nums">{formatMoney(qrSales, store.currency)}</span>
+            </div>
+            <div className="flex justify-between border-t border-slate-200 pt-1.5 text-red-700">
+              <span>Cash Paid Expenses</span>
+              <span className="font-mono tabular-nums">-{formatMoney(cashExpenses, store.currency)}</span>
             </div>
           </div>
 
@@ -899,6 +1043,12 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             <div className="flex justify-between">
               <span>Discounts Granted</span>
               <span className="font-mono tabular-nums">{formatMoney(totalDiscount, store.currency)}</span>
+            </div>
+            <div className="flex justify-between font-semibold border-t border-slate-200 pt-1.5">
+              <span>Total Expenses ({dayExpenses.length})</span>
+              <span className="font-mono tabular-nums text-red-700">
+                -{formatMoney(totalExpenses, store.currency)}
+              </span>
             </div>
           </div>
         </div>
@@ -959,8 +1109,9 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               {job.type === 'kot' && 'Kitchen Order Ticket (KOT)'}
               {job.type === 'barcodes' && 'Print Retail Barcode Labels'}
               {job.type === 'daily_report' && `Daily Summary Z-Report · ${job.dateKey}`}
+              {job.type === 'shift_report' && 'Cash Drawer Shift Report'}
             </h3>
-            {job.type === 'receipt' && (
+            {(job.type === 'receipt' || job.type === 'shift_report') && (
               <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
                 {(['80mm', '58mm'] as const).map((w) => (
                   <button
@@ -1003,6 +1154,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   ? 'Print Bill'
                   : job.type === 'barcodes'
                   ? 'Print Labels'
+                  : job.type === 'shift_report'
+                  ? 'Print Shift Slip'
                   : 'Print Report'}
               </span>
             </button>
@@ -1117,7 +1270,9 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           {job.type === 'receipt' && renderReceipt(job.sale, isProformaReceipt)}
           {job.type === 'kot' && renderKOT(job.sale, job.isAddOn, job.isRevised, job.changeNotes)}
           {job.type === 'barcodes' && renderBarcodeSheet(job.labels)}
-          {job.type === 'daily_report' && renderDailyReport(job.dateKey, job.sales, job.products)}
+          {job.type === 'daily_report' &&
+            renderDailyReport(job.dateKey, job.sales, job.products, job.expenses)}
+          {job.type === 'shift_report' && renderShiftReport(job.shift)}
         </div>
       </div>
     </div>

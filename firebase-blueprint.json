@@ -538,6 +538,83 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Daily operational expense entry scoped to a store (supplies, utilities, salaries, maintenance).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "category": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr"] },
+        "paidTo": { "type": "string", "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 160 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "dateKey",
+        "category",
+        "title",
+        "amount",
+        "paymentMethod",
+        "note",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CashShift": {
+      "title": "CashShift",
+      "description": "Cash drawer opening/closing shift session with expected vs counted cash reconciliation.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openedBy": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "closedBy": { "type": "string", "maxLength": 80 },
+        "openingCash": { "type": "number" },
+        "cashSalesTotal": { "type": "number" },
+        "cashExpensesTotal": { "type": "number" },
+        "cashInAdjustments": { "type": "number" },
+        "cashOutAdjustments": { "type": "number" },
+        "expectedClosingCash": { "type": "number" },
+        "actualClosingCash": { "type": "number" },
+        "difference": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 240 },
+        "openedAt": { "type": "string", "format": "date-time" },
+        "closedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "dateKey",
+        "status",
+        "openedBy",
+        "openingCash",
+        "cashSalesTotal",
+        "cashExpensesTotal",
+        "cashInAdjustments",
+        "cashOutAdjustments",
+        "expectedClosingCash",
+        "actualClosingCash",
+        "difference",
+        "notes",
+        "openedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -584,6 +661,14 @@
     "/stores/{storeId}/printQueue/{printId}": {
       "schema": { "$ref": "#/entities/CounterPrintJob" },
       "description": "Real-time counter print requests sent by Waiter Mobile devices for automatic printing via the Main Admin Counter system."
+    },
+    "/stores/{storeId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Private store-owned daily expenses ledger."
+    },
+    "/stores/{storeId}/cashShifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/CashShift" },
+      "description": "Private store-owned cash drawer opening/closing shift logs."
     }
   }
 }

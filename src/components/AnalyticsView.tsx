@@ -11,7 +11,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Calendar, Download, FileSpreadsheet, Printer } from 'lucide-react';
-import type { Employee, PrintJob, Product, Sale, StoreConfig } from '../types';
+import type { Employee, Expense, PrintJob, Product, Sale, StoreConfig } from '../types';
 import {
   exportDailySummaryCSV,
   exportInventoryCSV,
@@ -27,6 +27,7 @@ interface AnalyticsViewProps {
   sales: Sale[];
   products: Product[];
   employees: Employee[];
+  expenses?: Expense[];
   onPrintJob: (job: PrintJob) => void;
 }
 
@@ -35,6 +36,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   sales,
   products,
   employees,
+  expenses = [],
   onPrintJob,
 }) => {
   const [reportDate, setReportDate] = useState(getTodayDateKey());
@@ -48,9 +50,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const dayStats = useMemo(() => {
     const dayCompleted = completedSales.filter((s) => s.dateKey === reportDate);
     const dayVoided = sales.filter((s) => s.dateKey === reportDate && s.status === 'voided');
+    const dayExpenses = expenses.filter((e) => e.dateKey === reportDate);
 
     const revenue = dayCompleted.reduce((a, s) => a + s.total, 0);
     const profit = dayCompleted.reduce((a, s) => a + s.profit, 0);
+    const totalExpenses = dayExpenses.reduce((a, e) => a + e.amount, 0);
+    const cashExpenses = dayExpenses
+      .filter((e) => e.paymentMethod === 'cash')
+      .reduce((a, e) => a + e.amount, 0);
+    const netProfit = profit - totalExpenses;
     const tax = dayCompleted.reduce((a, s) => a + s.taxAmount, 0);
     const orders = dayCompleted.length;
     const avgTicket = orders > 0 ? revenue / orders : 0;
@@ -71,6 +79,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return {
       revenue,
       profit,
+      totalExpenses,
+      cashExpenses,
+      expensesCount: dayExpenses.length,
+      netProfit,
       tax,
       orders,
       voidedCount: dayVoided.length,
@@ -82,7 +94,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         { method: 'Bank/QR', amount: Number(bankQr.toFixed(2)) },
       ],
     };
-  }, [completedSales, sales, reportDate]);
+  }, [completedSales, sales, expenses, reportDate]);
 
   const trendData = useMemo(() => {
     const days: { dateKey: string; label: string; revenue: number; profit: number }[] = [];
@@ -194,7 +206,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => exportDailySummaryCSV(store, reportDate, sales)}
+            onClick={() => exportDailySummaryCSV(store, reportDate, sales, expenses)}
             className="inline-flex items-center gap-2 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4" />
@@ -209,6 +221,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 dateKey: reportDate,
                 sales,
                 products,
+                expenses,
               })
             }
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
@@ -237,11 +250,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       </div>
 
-      {/* 4-Column Owner KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 5-Column Owner KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400">Revenue ({reportDate})</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+          <div className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {formatMoney(dayStats.revenue, store.currency)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
@@ -251,7 +264,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400">Gross Profit</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+          <div className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {formatMoney(dayStats.profit, store.currency)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
@@ -260,22 +273,41 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Orders Completed</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {dayStats.orders}
+          <div className="text-xs text-slate-500 dark:text-slate-400">Daily Expenses</div>
+          <div className="mt-1 text-xl font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
+            {formatMoney(dayStats.totalExpenses, store.currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {dayStats.voidedCount} voided on this day
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {dayStats.expensesCount} entries · Cash {formatMoney(dayStats.cashExpenses, store.currency)}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Average Bill Size</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {formatMoney(dayStats.avgTicket, store.currency)}
+          <div className="text-xs text-slate-500 dark:text-slate-400">Net Profit</div>
+          <div
+            className={`mt-1 text-xl font-bold font-mono tabular-nums ${
+              dayStats.netProfit >= 0
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-red-600 dark:text-red-400'
+            }`}
+          >
+            {formatMoney(dayStats.netProfit, store.currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {lowStockItems.length} items need restock
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            After daily expenses
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 col-span-2 sm:col-span-1">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Orders & Avg Bill</div>
+          <div className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            {dayStats.orders}{' '}
+            <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+              ({dayStats.voidedCount} void)
+            </span>
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            Avg: {formatMoney(dayStats.avgTicket, store.currency)}
           </div>
         </div>
       </div>

@@ -521,6 +521,71 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidExpense(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'dateKey', 'category', 'title',
+          'amount', 'paymentMethod', 'note', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'dateKey', 'category', 'title',
+          'amount', 'paymentMethod', 'paidTo', 'note',
+          'employeeId', 'employeeName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        data.paymentMethod in ['cash', 'card', 'bank_qr'] &&
+        (!('paidTo' in data) || (data.paidTo is string && data.paidTo.size() <= 80)) &&
+        data.note is string && data.note.size() <= 160 &&
+        (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128)) &&
+        (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCashShift(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'dateKey', 'status', 'openedBy',
+          'openingCash', 'cashSalesTotal', 'cashExpensesTotal',
+          'cashInAdjustments', 'cashOutAdjustments',
+          'expectedClosingCash', 'actualClosingCash', 'difference',
+          'notes', 'openedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'dateKey', 'status', 'openedBy', 'closedBy',
+          'openingCash', 'cashSalesTotal', 'cashExpensesTotal',
+          'cashInAdjustments', 'cashOutAdjustments',
+          'expectedClosingCash', 'actualClosingCash', 'difference',
+          'notes', 'openedAt', 'closedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.status in ['open', 'closed'] &&
+        data.openedBy is string && data.openedBy.size() >= 1 && data.openedBy.size() <= 80 &&
+        (!('closedBy' in data) || (data.closedBy is string && data.closedBy.size() <= 80)) &&
+        data.openingCash is number && data.openingCash >= 0 && data.openingCash <= 100000000 &&
+        data.cashSalesTotal is number && data.cashSalesTotal >= 0 && data.cashSalesTotal <= 100000000 &&
+        data.cashExpensesTotal is number && data.cashExpensesTotal >= 0 && data.cashExpensesTotal <= 100000000 &&
+        data.cashInAdjustments is number && data.cashInAdjustments >= 0 && data.cashInAdjustments <= 100000000 &&
+        data.cashOutAdjustments is number && data.cashOutAdjustments >= 0 && data.cashOutAdjustments <= 100000000 &&
+        data.expectedClosingCash is number && data.expectedClosingCash >= -100000000 && data.expectedClosingCash <= 100000000 &&
+        data.actualClosingCash is number && data.actualClosingCash >= 0 && data.actualClosingCash <= 100000000 &&
+        data.difference is number && data.difference >= -100000000 && data.difference <= 100000000 &&
+        data.notes is string && data.notes.size() <= 240 &&
+        data.openedAt is timestamp &&
+        (!('closedAt' in data) || data.closedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ── /waiterAccess/{accessId} ────────────────────────────────────────────
     // Owner manages mobile waiter grants; waiter can only read their own grant
     match /waiterAccess/{accessId} {
@@ -1148,6 +1213,98 @@ service cloud.firestore {
           isValidId(printId) &&
           existing().ownerId == request.auth.uid &&
           isStoreOwner(storeId);
+      }
+
+      // ── /stores/{storeId}/expenses/{expenseId} ────────────────────────────
+      match /expenses/{expenseId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(expenseId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(expenseId) &&
+          isValidExpense(incoming(), storeId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(expenseId) &&
+          isValidExpense(incoming(), storeId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'dateKey', 'category', 'title', 'amount', 'paymentMethod',
+            'paidTo', 'note', 'employeeId', 'employeeName', 'updatedAt'
+          ]);
+
+        allow delete: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(expenseId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+      }
+
+      // ── /stores/{storeId}/cashShifts/{shiftId} ────────────────────────────
+      match /cashShifts/{shiftId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(shiftId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(shiftId) &&
+          isValidCashShift(incoming(), storeId) &&
+          incoming().status == 'open' &&
+          incoming().openedAt == request.time &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(shiftId) &&
+          isValidCashShift(incoming(), storeId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().openedAt == existing().openedAt &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'closedBy', 'cashSalesTotal', 'cashExpensesTotal',
+            'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
+            'actualClosingCash', 'difference', 'notes', 'closedAt', 'updatedAt'
+          ]);
+
+        allow delete: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(shiftId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
       }
     }
   }

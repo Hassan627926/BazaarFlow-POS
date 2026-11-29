@@ -24,6 +24,7 @@ import {
   Sun,
   Users,
   UtensilsCrossed,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -50,9 +51,11 @@ import {
 import {
   type AppTab,
   BLUEPRINT_LIMITS,
+  type CashShift,
   type CounterPrintJob,
   type Customer,
   type Employee,
+  type Expense,
   type KotKitchenStatus,
   type KotTicket,
   type PrintJob,
@@ -120,6 +123,9 @@ const BarcodeStudioView = lazy(() =>
 const SalesHistoryView = lazy(() =>
   import('./components/SalesHistoryView').then((m) => ({ default: m.SalesHistoryView }))
 );
+const CashAndExpensesView = lazy(() =>
+  import('./components/CashAndExpensesView').then((m) => ({ default: m.CashAndExpensesView }))
+);
 const EmployeesView = lazy(() =>
   import('./components/EmployeesView').then((m) => ({ default: m.EmployeesView }))
 );
@@ -178,6 +184,8 @@ function POSWorkspace() {
   const [tableSessions, setTableSessions] = useState<TableSession[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
   const [kotTickets, setKotTickets] = useState<KotTicket[]>([]);
   const [counterPrintJobs, setCounterPrintJobs] = useState<CounterPrintJob[]>([]);
   const [printQueueError, setPrintQueueError] = useState<string | null>(null);
@@ -446,6 +454,8 @@ function POSWorkspace() {
         setTableSessions([]);
         setCustomers([]);
         setEmployees([]);
+        setExpenses([]);
+        setCashShifts([]);
         setKotTickets([]);
         setCounterPrintJobs([]);
         setPrintQueueError(null);
@@ -975,7 +985,10 @@ function POSWorkspace() {
 
   // Subscribe to sales ledger — defer slightly when booting on POS Billing so products & tables load at full speed
   const salesNeededImmediately =
-    activeTab === 'sales' || activeTab === 'analytics' || activeTab === 'employees';
+    activeTab === 'sales' ||
+    activeTab === 'cash_expenses' ||
+    activeTab === 'analytics' ||
+    activeTab === 'employees';
 
   useEffect(() => {
     if (!user || !activeStoreId || isStandaloneWaiterMode) {
@@ -1304,6 +1317,112 @@ function POSWorkspace() {
       unsubLogs();
     };
   }, [user, activeStoreId, isStandaloneWaiterMode, activeTab]);
+
+  // Subscribe to daily expenses and cash drawer shifts for owner workspace
+  const cashExpensesNeededImmediately =
+    activeTab === 'cash_expenses' || activeTab === 'analytics';
+
+  useEffect(() => {
+    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+      setExpenses([]);
+      setCashShifts([]);
+      return;
+    }
+
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedExpenses = readWarmCache<Expense[]>(`${cachePrefix}_expenses`);
+    const cachedShifts = readWarmCache<CashShift[]>(`${cachePrefix}_cashShifts`);
+    if (cachedExpenses) setExpenses(cachedExpenses);
+    if (cachedShifts) setCashShifts(cachedShifts);
+
+    let unsubExpenses: (() => void) | null = null;
+    let unsubShifts: (() => void) | null = null;
+    let delayTimer: number | null = null;
+    let disposed = false;
+
+    const attachCashExpenseListeners = () => {
+      if (disposed) return;
+      const expensesPath = `stores/${activeStoreId}/expenses`;
+      const shiftsPath = `stores/${activeStoreId}/cashShifts`;
+
+      unsubExpenses = onSnapshot(
+        query(collection(db, expensesPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedExpenses &&
+            cachedExpenses.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'expenses',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: Expense[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Expense, 'id'>),
+          }));
+          list.sort((a, b) => {
+            if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+            const tA = a.createdAt?.toMillis?.() ?? 0;
+            const tB = b.createdAt?.toMillis?.() ?? 0;
+            return tB - tA;
+          });
+          setExpenses(list);
+          window.setTimeout(() => writeWarmCache(`${cachePrefix}_expenses`, list.slice(0, 80)), 0);
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, expensesPath)
+      );
+
+      unsubShifts = onSnapshot(
+        query(collection(db, shiftsPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedShifts &&
+            cachedShifts.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'cashShifts',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: CashShift[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CashShift, 'id'>),
+          }));
+          list.sort((a, b) => {
+            if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
+            const tA = a.openedAt?.toMillis?.() ?? a.createdAt?.toMillis?.() ?? 0;
+            const tB = b.openedAt?.toMillis?.() ?? b.createdAt?.toMillis?.() ?? 0;
+            return tB - tA;
+          });
+          setCashShifts(list);
+          window.setTimeout(() => writeWarmCache(`${cachePrefix}_cashShifts`, list.slice(0, 40)), 0);
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, shiftsPath)
+      );
+    };
+
+    if (cashExpensesNeededImmediately) {
+      attachCashExpenseListeners();
+    } else {
+      delayTimer = window.setTimeout(attachCashExpenseListeners, 1150);
+    }
+
+    return () => {
+      disposed = true;
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
+      reportCollectionPendingWrites('expenses', 0);
+      reportCollectionPendingWrites('cashShifts', 0);
+      unsubExpenses?.();
+      unsubShifts?.();
+    };
+  }, [user, activeStoreId, isStandaloneWaiterMode, cashExpensesNeededImmediately]);
 
   const pendingKotTickets = useMemo(() => {
     return kotTickets
@@ -2043,6 +2162,7 @@ function POSWorkspace() {
     { id: 'inventory', label: 'Inventory & Stock', icon: Package },
     ...(isRetail ? [{ id: 'barcodes' as const, label: 'Barcode Labels', icon: Barcode }] : []),
     { id: 'sales', label: 'Sales & Bills', icon: Receipt },
+    { id: 'cash_expenses', label: 'Cash & Expenses', icon: Wallet },
     { id: 'employees', label: 'Employees / Staff', icon: Users },
     { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
     { id: 'settings', label: 'Brand Settings', icon: Settings },
@@ -2055,6 +2175,7 @@ function POSWorkspace() {
     activeTab === 'kot_queue' ||
     activeTab === 'inventory' ||
     activeTab === 'barcodes' ||
+    activeTab === 'cash_expenses' ||
     activeTab === 'employees';
 
   const renderSidebarContent = () => (
@@ -2705,6 +2826,17 @@ function POSWorkspace() {
                       onPrintJob={setPrintJob}
                     />
                   )}
+                  {activeTab === 'cash_expenses' && (
+                    <CashAndExpensesView
+                      store={activeStore}
+                      sales={sales}
+                      expenses={expenses}
+                      cashShifts={cashShifts}
+                      employees={employees}
+                      ownerId={user.uid}
+                      onPrintJob={setPrintJob}
+                    />
+                  )}
                   {activeTab === 'employees' && (
                     <EmployeesView
                       store={activeStore}
@@ -2721,6 +2853,7 @@ function POSWorkspace() {
                       sales={sales}
                       products={products}
                       employees={employees}
+                      expenses={expenses}
                       onPrintJob={setPrintJob}
                     />
                   )}

@@ -1,4 +1,4 @@
-import type { PaymentSplit, Product, Sale, StoreConfig } from '../types';
+import type { Expense, PaymentSplit, Product, Sale, StoreConfig } from '../types';
 
 export interface ThemePreset {
   id: string;
@@ -257,14 +257,22 @@ function triggerCsvDownload(filename: string, rows: (string | number)[][]): void
   URL.revokeObjectURL(url);
 }
 
-export function exportDailySummaryCSV(store: StoreConfig, dateKey: string, sales: Sale[]): void {
+export function exportDailySummaryCSV(
+  store: StoreConfig,
+  dateKey: string,
+  sales: Sale[],
+  expenses: Expense[] = []
+): void {
   const daySales = sales.filter((s) => s.dateKey === dateKey);
+  const dayExpenses = expenses.filter((e) => e.dateKey === dateKey);
   const completed = daySales.filter((s) => s.status === 'completed');
   const voided = daySales.filter((s) => s.status === 'voided');
 
   const totalRevenue = completed.reduce((acc, s) => acc + s.total, 0);
   const totalCost = completed.reduce((acc, s) => acc + s.totalCost, 0);
-  const totalProfit = completed.reduce((acc, s) => acc + s.profit, 0);
+  const grossProfit = completed.reduce((acc, s) => acc + s.profit, 0);
+  const totalExpenses = dayExpenses.reduce((acc, e) => acc + e.amount, 0);
+  const netProfitAfterExpenses = grossProfit - totalExpenses;
   const totalTax = completed.reduce((acc, s) => acc + s.taxAmount, 0);
   const totalDiscount = completed.reduce((acc, s) => acc + s.discount, 0);
   const totalServiceCharge = completed.reduce((acc, s) => acc + (s.serviceChargeAmount ?? 0), 0);
@@ -293,7 +301,9 @@ export function exportDailySummaryCSV(store: StoreConfig, dateKey: string, sales
     ['Voided Orders', voided.length],
     ['Gross Revenue', totalRevenue.toFixed(2)],
     ['Total Cost of Goods (COGS)', totalCost.toFixed(2)],
-    ['Net Profit', totalProfit.toFixed(2)],
+    ['Gross Profit', grossProfit.toFixed(2)],
+    ['Daily Expenses', totalExpenses.toFixed(2)],
+    ['Net Profit (After Expenses)', netProfitAfterExpenses.toFixed(2)],
     ['Tax Collected', totalTax.toFixed(2)],
     ['Service Charges Collected', totalServiceCharge.toFixed(2)],
     ['Delivery Fees Collected', totalDeliveryFee.toFixed(2)],
@@ -482,6 +492,37 @@ export const RESTAURANT_STARTER_PRODUCTS: StarterProductTemplate[] = [
   { name: 'Fresh Mint Margarita', sku: 'DRK-001', barcode: '', category: 'Drinks', costPrice: 80, sellingPrice: 260, stock: 0, minStock: 0, unit: 'glass', trackStock: false },
   { name: 'Karak Doodh Patti Chai', sku: 'DRK-002', barcode: '', category: 'Drinks', costPrice: 45, sellingPrice: 160, stock: 0, minStock: 0, unit: 'cup', trackStock: false },
 ];
+
+export const EXPENSE_CATEGORIES = [
+  'Supplies / Raw Material',
+  'Rent & Utilities',
+  'Staff Meals / Tea',
+  'Staff Salary / Advance',
+  'Gas / Fuel / Generator',
+  'Packaging & Disposables',
+  'Maintenance & Repair',
+  'Delivery / Rider Expense',
+  'Marketing & Ads',
+  'Other Expense',
+] as const;
+
+export function exportExpensesCSV(store: StoreConfig, expenses: Expense[]): void {
+  const rows: (string | number)[][] = [
+    ['Date', 'Category', 'Title / Description', 'Amount', 'Payment Method', 'Paid To', 'Staff', 'Note'],
+    ...expenses.map((e) => [
+      e.dateKey,
+      e.category,
+      e.title,
+      e.amount.toFixed(2),
+      e.paymentMethod === 'bank_qr' ? 'Bank/QR' : e.paymentMethod.toUpperCase(),
+      e.paidTo || '-',
+      e.employeeName || '-',
+      e.note || '-',
+    ]),
+  ];
+  const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  triggerCsvDownload(`${slug}-expenses-${getTodayDateKey()}.csv`, rows);
+}
 
 export function refreshApp(): void {
   if (typeof window === 'undefined') return;
