@@ -420,10 +420,19 @@ function POSWorkspace() {
         lastUid = nextUser.uid;
         if (typeof window !== 'undefined') {
           const urlWaiter = new URLSearchParams(window.location.search).get('mode') === 'waiter';
-          const storedWaiter = window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
-          setPreferWaiterMode(urlWaiter || storedWaiter);
+          const isSuper = isSuperAdminEmail(nextUser.email);
+          if (isSuper && !urlWaiter) {
+            window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
+            setPreferWaiterMode(false);
+          } else {
+            const storedWaiter = window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter';
+            setPreferWaiterMode(urlWaiter || storedWaiter);
+          }
         }
       } else {
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.removeItem('bazaarflow_login_mode');
+        }
         if (lastUid) {
           clearUserWarmCache(lastUid);
           lastUid = null;
@@ -573,8 +582,25 @@ function POSWorkspace() {
   const isStandaloneWaiterMode = useMemo(() => {
     if (!activeWaiterGrant) return false;
     if (preferWaiterMode) return true;
-    return storesLoaded && stores.length === 0;
-  }, [activeWaiterGrant, preferWaiterMode, storesLoaded, stores.length]);
+    return !isSuperAdminUser && storesLoaded && stores.length === 0;
+  }, [activeWaiterGrant, preferWaiterMode, isSuperAdminUser, storesLoaded, stores.length]);
+
+  const handleSwitchToOwnerMode = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('mode') === 'waiter') {
+        params.delete('mode');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState(window.history.state, '', nextUrl);
+      }
+    }
+    setPreferWaiterMode(false);
+    if (isSuperAdminUser && stores.length === 0) {
+      setActiveTab('super_admin');
+    }
+  }, [isSuperAdminUser, stores.length]);
 
   // Bind /stores/{storeId}/waiterMembers/{user.uid} when entering standalone Waiter Mobile App
   useEffect(() => {
@@ -1809,18 +1835,13 @@ function POSWorkspace() {
               {waiterSyncError}
             </p>
             <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
-              {stores.length > 0 && (
+              {(stores.length > 0 || isSuperAdminUser) && (
                 <button
                   type="button"
-                  onClick={() => {
-                    if (typeof window !== 'undefined') {
-                      window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
-                    }
-                    setPreferWaiterMode(false);
-                  }}
+                  onClick={handleSwitchToOwnerMode}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
-                  Switch to Owner POS
+                  {isSuperAdminUser && stores.length === 0 ? 'Open Super Admin' : 'Switch to Owner POS'}
                 </button>
               )}
               <button
@@ -1872,18 +1893,13 @@ function POSWorkspace() {
               {pauseReason}
             </p>
             <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
-              {stores.length > 0 && (
+              {(stores.length > 0 || isSuperAdminUser) && (
                 <button
                   type="button"
-                  onClick={() => {
-                    if (typeof window !== 'undefined') {
-                      window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
-                    }
-                    setPreferWaiterMode(false);
-                  }}
+                  onClick={handleSwitchToOwnerMode}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
-                  Switch to Owner POS
+                  {isSuperAdminUser && stores.length === 0 ? 'Open Super Admin' : 'Switch to Owner POS'}
                 </button>
               )}
               <button
@@ -1915,14 +1931,7 @@ function POSWorkspace() {
             onToggleDarkMode={() => setDarkMode((v) => !v)}
             onSignOut={() => void signOut(auth)}
             onSwitchToOwner={
-              stores.length > 0
-                ? () => {
-                    if (typeof window !== 'undefined') {
-                      window.sessionStorage.setItem('bazaarflow_login_mode', 'owner');
-                    }
-                    setPreferWaiterMode(false);
-                  }
-                : undefined
+              stores.length > 0 || isSuperAdminUser ? handleSwitchToOwnerMode : undefined
             }
             hasPassword={hasPasswordProvider}
             onOpenPasswordSetup={() => setPasswordModalOpen(true)}

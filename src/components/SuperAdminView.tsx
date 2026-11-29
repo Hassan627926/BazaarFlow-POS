@@ -20,6 +20,7 @@ import {
   serverTimestamp,
   Timestamp,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -68,6 +69,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<AdminFilter>('all');
   const [busyStoreId, setBusyStoreId] = useState<string | null>(null);
+  const [bulkMigrating, setBulkMigrating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
@@ -127,6 +129,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
     let onTrial = 0;
     let expiringSoon = 0;
     let lockedCount = 0;
+    let legacyCount = 0;
     let estMrrPkr = 0;
 
     for (const { sub } of evaluatedStores) {
@@ -134,7 +137,9 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
         lockedCount += 1;
       } else if (sub.isTrial) {
         onTrial += 1;
-      } else if (!sub.isLegacy) {
+      } else if (sub.isLegacy) {
+        legacyCount += 1;
+      } else {
         activePaid += 1;
         estMrrPkr += sub.monthlyFeePkr;
       }
@@ -149,6 +154,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
       onTrial,
       expiringSoon,
       lockedCount,
+      legacyCount,
       estMrrPkr,
     };
   }, [evaluatedStores]);
@@ -246,6 +252,41 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
       handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}`);
     } finally {
       setBusyStoreId(null);
+    }
+  };
+
+  const handleStartTrialForAllLegacy = async () => {
+    const legacyStores = evaluatedStores
+      .filter(({ sub }) => sub.isLegacy)
+      .map(({ store }) => store);
+    if (legacyStores.length === 0) return;
+
+    setBulkMigrating(true);
+    const trialPreset = PLAN_PRESETS.trial;
+    const nextExpiry = Timestamp.fromMillis(Date.now() + DEFAULT_TRIAL_DAYS * 86_400_000);
+
+    try {
+      const batch = writeBatch(db);
+      for (const store of legacyStores) {
+        batch.update(doc(db, 'stores', store.id), {
+          planTier: trialPreset.tier,
+          subscriptionStatus: 'trial',
+          trialStartedAt: serverTimestamp(),
+          subscriptionExpiresAt: nextExpiry,
+          maxWaiters: trialPreset.maxWaiters,
+          maxCounters: trialPreset.maxCounters,
+          allowWaiterApp: trialPreset.allowWaiterApp,
+          allowCloudSync: trialPreset.allowCloudSync,
+          monthlyFeePkr: 0,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      showToast(`14-Day Free Trial assigned to ${legacyStores.length} legacy store(s).`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'stores');
+    } finally {
+      setBulkMigrating(false);
     }
   };
 
@@ -391,11 +432,28 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
             </p>
           </div>
         </div>
-        {actionFeedback && (
-          <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 shrink-0">
-            {actionFeedback}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {metrics.legacyCount > 0 && (
+            <button
+              type="button"
+              disabled={bulkMigrating}
+              onClick={() => void handleStartTrialForAllLegacy()}
+              className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>
+                {bulkMigrating
+                  ? 'Assigning Trials...'
+                  : `Move ${metrics.legacyCount} Legacy Store${metrics.legacyCount === 1 ? '' : 's'} to 14d Trial`}
+              </span>
+            </button>
+          )}
+          {actionFeedback && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 shrink-0">
+              {actionFeedback}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* KPI Strip */}
