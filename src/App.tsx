@@ -2016,6 +2016,9 @@ function POSWorkspace() {
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }[] = [
+    ...(isSuperAdminUser
+      ? [{ id: 'super_admin' as const, label: 'SaaS Super Admin', icon: ShieldCheck }]
+      : []),
     { id: 'billing', label: 'POS Billing', icon: ShoppingCart },
     ...(!isRetail && activeStore
       ? [
@@ -2034,9 +2037,6 @@ function POSWorkspace() {
     { id: 'employees', label: 'Employees / Staff', icon: Users },
     { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
     { id: 'settings', label: 'Brand Settings', icon: Settings },
-    ...(isSuperAdminUser
-      ? [{ id: 'super_admin' as const, label: 'SaaS Super Admin', icon: ShieldCheck }]
-      : []),
   ];
 
   const currentTabLabel = navItems.find((n) => n.id === activeTab)?.label ?? 'POS Billing';
@@ -2297,6 +2297,22 @@ function POSWorkspace() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 max-w-[58vw] sm:max-w-none overflow-x-auto">
+            {isSuperAdminUser && (
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveTab((prev) => (prev === 'super_admin' ? 'billing' : 'super_admin'))
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  activeTab === 'super_admin'
+                    ? 'brand-bg border-transparent text-white'
+                    : 'border-slate-300 dark:border-slate-700 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{activeTab === 'super_admin' ? 'Back to POS' : 'Super Admin'}</span>
+              </button>
+            )}
             {!isRetail && activeStore && recentWaiterBills.length > 0 && (
               <button
                 type="button"
