@@ -12,8 +12,8 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  Barcode,
-  BarChart3,
+  ArrowRight,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -21,8 +21,6 @@ import {
   Mail,
   Monitor,
   Moon,
-  Palette,
-  Receipt,
   Smartphone,
   Store,
   Sun,
@@ -31,8 +29,11 @@ import {
 } from 'lucide-react';
 import { auth, googleProvider } from '../firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+import type { PlanTier } from '../types';
 import { refreshApp } from '../utils/posHelpers';
-import { PWAInstallButton } from './PWAInstallButton';
+import { DEFAULT_TRIAL_DAYS, PLAN_PRESETS } from '../utils/subscription';
+import { PublicStorefrontSections } from './PublicStorefrontSections';
 
 interface AuthScreenProps {
   darkMode?: boolean;
@@ -57,11 +58,39 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [selectedPlanInterest, setSelectedPlanInterest] = useState<PlanTier | null>(null);
+  const { isInstallable, isIOS, install } = usePWAInstall();
   const [loginMode, setLoginMode] = useState<'owner' | 'waiter'>(() => {
     if (typeof window === 'undefined') return 'owner';
     if (new URLSearchParams(window.location.search).get('mode') === 'waiter') return 'waiter';
     return window.sessionStorage.getItem('bazaarflow_login_mode') === 'waiter' ? 'waiter' : 'owner';
   });
+
+  const focusPortal = (mode: 'owner' | 'waiter', action: 'signin' | 'signup', planTier?: PlanTier) => {
+    handleSelectLoginMode(mode);
+    if (mode === 'owner') {
+      handleSelectAuthAction(action);
+    }
+    if (planTier) {
+      setSelectedPlanInterest(planTier);
+    }
+    if (typeof window !== 'undefined') {
+      const portalEl = document.getElementById('portal');
+      portalEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => {
+        const focusId = mode === 'owner' && action === 'signup' ? 'auth-fullname' : 'auth-email';
+        document.getElementById(focusId)?.focus();
+      }, 300);
+    }
+  };
+
+  const handleHeroInstallClick = async () => {
+    if (isInstallable && !isIOS) {
+      const accepted = await install();
+      if (accepted) return;
+    }
+    document.getElementById('download')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const handleSelectLoginMode = (mode: 'owner' | 'waiter') => {
     setLoginMode(mode);
@@ -333,102 +362,131 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             onClick={() => refreshApp()}
             title="Refresh App"
             aria-label="Refresh App"
-            className="text-base sm:text-lg font-bold tracking-tight font-display text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer hover:opacity-80 active:scale-[0.98] transition-all"
+            className="text-base sm:text-lg font-bold tracking-tight font-display text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer hover:opacity-80 transition-opacity"
           >
             BazaarFlow POS
           </button>
+
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
-            <a href="#retail-restaurant" className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0">
-              Retail & Dining
+            <a
+              href="#capabilities"
+              className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+            >
+              Capabilities
             </a>
-            <a href="#platforms" className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0">
-              Windows & Android
+            <a
+              href="#download"
+              className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+            >
+              Download App
             </a>
-            <a href="#analytics" className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0">
-              Owner Analytics
+            <a
+              href="#pricing"
+              className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+            >
+              Packages
+            </a>
+            <a
+              href="#portal"
+              className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+            >
+              Portal Login
             </a>
           </nav>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <div className="flex items-center gap-2.5 shrink-0">
             {onToggleDarkMode && (
               <button
                 type="button"
                 onClick={onToggleDarkMode}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
                 aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
                 title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
               >
-                {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                <span className="hidden sm:inline">{darkMode ? 'Light' : 'Dark'}</span>
+                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
             )}
-            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => focusPortal('owner', 'signup')}
+              className="inline-flex items-center justify-center rounded-lg brand-bg px-3.5 sm:px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Start {DEFAULT_TRIAL_DAYS}-Day Trial
+            </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 mx-auto max-w-6xl w-full px-4 sm:px-6 py-5 sm:py-10 lg:py-14 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
+      <main className="flex-1 mx-auto max-w-6xl w-full px-4 sm:px-6 py-8 sm:py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
         <div className="lg:col-span-7 space-y-6">
-          <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-            Multi-Brand SaaS Point of Sale · Windows · Android · iOS Ready
+          <p className="text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400">
+            Pakistan Retail &amp; Restaurant SaaS POS · Windows · Android · Offline Ready
           </p>
           <h1
             className="text-3xl sm:text-4xl lg:text-5xl font-bold font-display tracking-tight text-slate-900 dark:text-slate-100 leading-[1.12]"
             style={{ textWrap: 'balance' }}
           >
-            Inventory, billing, and owner reports tailored to every brand.
+            Fast counter billing, waiter KOT, and multi-outlet control—even offline.
           </h1>
           <p className="text-base text-slate-600 dark:text-slate-400 max-w-xl leading-relaxed">
-            Run retail shops with built-in barcode generation and label printing, or manage restaurants with table orders, mobile waiter ordering, and kitchen tickets—each with its own logo, colors, currency, and cloud-synced stock ledger.
+            Run retail stores with built-in EAN-13 barcode labels and stock logs, or run dine-in restaurants with live kitchen tickets and mobile waiter phones—starting with a {DEFAULT_TRIAL_DAYS}-day free trial.
           </p>
 
-          <div
-            id="retail-restaurant"
-            className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2"
-          >
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-1.5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                <Store className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                <span>Retail & Shop Mode</span>
-              </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Auto-generate EAN-13 barcodes, print sticker sheets, scan items directly into bills, and monitor low-stock alerts.
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-1.5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                <UtensilsCrossed className="w-4 h-4 text-amber-700 dark:text-amber-400" />
-                <span>Restaurant & Waiter Mobile</span>
-              </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Live table floor, mobile waiter ordering & KOT printing straight from phones, and instant sync to the counter cashier.
-              </p>
-            </div>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => void handleHeroInstallClick()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg brand-bg px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Download / Install App</span>
+            </button>
+            <a
+              href="#pricing"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>View PKR Packages</span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </a>
           </div>
 
-          <div
-            id="platforms"
-            className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400"
-          >
-            <div className="flex items-center gap-2 pt-3">
-              <Palette className="w-4 h-4 text-slate-500 shrink-0" />
-              <span>Custom Brand Themes</span>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800">
+            <div>
+              <div className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                14 Days
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Free Trial, No Card
+              </div>
             </div>
-            <div className="flex items-center gap-2 pt-3">
-              <Receipt className="w-4 h-4 text-slate-500 shrink-0" />
-              <span>58mm / 80mm Printing</span>
+            <div>
+              <div className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                58 &amp; 80mm
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Receipt &amp; KOT Print
+              </div>
             </div>
-            <div className="flex items-center gap-2 pt-3" id="analytics">
-              <BarChart3 className="w-4 h-4 text-slate-500 shrink-0" />
-              <span>Daily CSV & Z-Reports</span>
+            <div>
+              <div className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                100% Offline
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Load-Shedding Safe
+              </div>
             </div>
-            <div className="flex items-center gap-2 pt-3">
-              <Barcode className="w-4 h-4 text-slate-500 shrink-0" />
-              <span>Shop-Only Barcodes</span>
+            <div>
+              <div className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                PKR 2,500+
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                JazzCash &amp; EasyPaisa
+              </div>
             </div>
           </div>
         </div>
 
-        <div className="lg:col-span-5 order-first lg:order-last">
+        <div id="portal" className="lg:col-span-5 order-first lg:order-last">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-7">
             {/* Owner vs Waiter Login Mode Switch */}
             <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 mb-5">
@@ -469,7 +527,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {loginMode === 'waiter'
                 ? 'Sign in with the Email & Password created by your restaurant owner (under Employees / Staff). Your restaurant tables & menu will open directly.'
                 : authAction === 'signup'
-                  ? 'Create your BazaarFlow POS owner account with email & password, then set up your shop or restaurant in seconds.'
+                  ? selectedPlanInterest
+                    ? `Selected package: ${PLAN_PRESETS[selectedPlanInterest].label} · Starts with a ${DEFAULT_TRIAL_DAYS}-day free trial.`
+                    : `Create your BazaarFlow POS owner account and get a ${DEFAULT_TRIAL_DAYS}-day free trial automatically.`
                   : 'Sign in with your email & password, create a new account, or continue with Google.'}
             </p>
 
@@ -751,6 +811,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
         </div>
       </main>
+
+      <PublicStorefrontSections
+        onStartTrial={(planTier) => focusPortal('owner', 'signup', planTier)}
+        onSwitchToWaiterLogin={() => focusPortal('waiter', 'signin')}
+      />
     </div>
   );
 };
