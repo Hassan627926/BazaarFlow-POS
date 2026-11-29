@@ -4,6 +4,7 @@ import {
   Banknote,
   Barcode,
   Bell,
+  BookOpen,
   Check,
   CheckCheck,
   ChefHat,
@@ -33,6 +34,7 @@ import {
   type CartItem,
   type Customer,
   type Employee,
+  type ExpensePaymentMethod,
   type KotKitchenStatus,
   type KotTicket,
   type OrderType,
@@ -176,6 +178,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [splitCashInput, setSplitCashInput] = useState<string>('');
   const [splitCardInput, setSplitCardInput] = useState<string>('');
   const [splitBankQrInput, setSplitBankQrInput] = useState<string>('');
+  const [creditPaidInput, setCreditPaidInput] = useState<string>('');
+  const [creditInitialMethod, setCreditInitialMethod] = useState<ExpensePaymentMethod>('cash');
   const [orderType, setOrderType] = useState<OrderType>(isRetail ? 'retail' : 'dine_in');
   const [tableNumber, setTableNumber] = useState<string>('');
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('');
@@ -579,6 +583,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setMatchedCustomer(null);
   };
 
+  const handleSelectUdhaarCustomer = (custId: string) => {
+    setCheckoutError(null);
+    setAddressSavedNotice(false);
+    if (!custId) {
+      setMatchedCustomer(null);
+      return;
+    }
+    const found = customers.find((c) => c.id === custId);
+    if (found) {
+      setMatchedCustomer(found);
+      setCustomerName(found.name);
+      setCustomerPhone(found.phone);
+      if (found.address) {
+        setCustomerAddress(found.address);
+      }
+      setEditingAddress(false);
+    }
+  };
+
   const handleSaveUpdatedCustomerAddress = async () => {
     if (!matchedCustomer) return;
     const cleanAddr = customerAddress.trim().slice(0, BLUEPRINT_LIMITS.CUSTOMER_ADDRESS_MAX);
@@ -853,6 +876,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setSplitCashInput('');
     setSplitCardInput('');
     setSplitBankQrInput('');
+    setCreditPaidInput('');
+    setCreditInitialMethod('cash');
     setDraftTokenNumber(null);
     setDraftKotSent(false);
     setEditingTableOrder(false);
@@ -1112,6 +1137,33 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }),
     [grandTotal, splitCashInput, splitCardInput, splitBankQrInput]
   );
+
+  const creditMetrics = useMemo(() => {
+    const raw = Number(creditPaidInput);
+    const hasInput = creditPaidInput.trim().length > 0;
+    const isInvalid = hasInput && (!Number.isFinite(raw) || raw < 0);
+    const safePaid =
+      !hasInput || !Number.isFinite(raw) || raw <= 0
+        ? 0
+        : Number(raw.toFixed(2));
+    const coversFullBill = grandTotal > 0 && safePaid >= grandTotal;
+    const paidNow = coversFullBill ? grandTotal : safePaid;
+    const creditAdded = Math.max(0, Number((grandTotal - paidNow).toFixed(2)));
+    const existingBalance = Number((matchedCustomer?.creditBalance ?? 0).toFixed(2));
+    const projectedBalance = Number((existingBalance + creditAdded).toFixed(2));
+    const creditLimit = Number((matchedCustomer?.creditLimit ?? 0).toFixed(2));
+    const exceedsLimit = creditLimit > 0 && projectedBalance > creditLimit;
+    return {
+      isInvalid,
+      coversFullBill,
+      paidNow,
+      creditAdded,
+      existingBalance,
+      projectedBalance,
+      creditLimit,
+      exceedsLimit,
+    };
+  }, [creditPaidInput, grandTotal, matchedCustomer]);
 
   const quickCashSuggestions = useMemo(() => {
     if (grandTotal <= 0) return [];
@@ -2019,6 +2071,29 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
     }
 
+    if (paymentMethod === 'credit') {
+      if (grandTotal <= 0) {
+        setCheckoutError('Udhaar / Credit cannot be used on a zero-total bill.');
+        return;
+      }
+      if (!cleanName) {
+        setCheckoutError('Customer Name is required for Udhaar / Credit bills.');
+        return;
+      }
+      if (!cleanPhone || cleanPhoneDigits.length < 4) {
+        setCheckoutError('Valid Phone Number (at least 4 digits) is required for Udhaar bills.');
+        return;
+      }
+      if (creditMetrics.isInvalid) {
+        setCheckoutError('Enter a valid upfront paid amount (0 or more).');
+        return;
+      }
+      if (creditMetrics.coversFullBill) {
+        setCheckoutError('Paid Now covers the full bill — select Cash, Card, or Bank/QR instead.');
+        return;
+      }
+    }
+
     setProcessing(true);
     setCheckoutError(null);
 
@@ -2038,9 +2113,34 @@ export const BillingView: React.FC<BillingViewProps> = ({
       (effectiveOrderType === 'takeaway' || effectiveOrderType === 'delivery') &&
       sendKotOnTakeawayDelivery &&
       !draftKotSent;
+    const creditPaidNow = paymentMethod === 'credit' ? creditMetrics.paidNow : 0;
+    const creditAdded = paymentMethod === 'credit' ? creditMetrics.creditAdded : 0;
     const finalAmountTendered =
-      paymentMethod === 'split' ? splitMetrics.tenderedTotal : Number(parsedTendered.toFixed(2));
-    const finalChangeDue = paymentMethod === 'split' ? splitMetrics.changeDue : changeDue;
+      paymentMethod === 'split'
+        ? splitMetrics.tenderedTotal
+        : paymentMethod === 'credit'
+        ? creditPaidNow
+        : Number(parsedTendered.toFixed(2));
+    const finalChangeDue =
+      paymentMethod === 'split'
+        ? splitMetrics.changeDue
+        : paymentMethod === 'credit'
+        ? 0
+        : changeDue;
+
+    const existingCust =
+      cleanPhoneDigits.length >= 4
+        ? (matchedCustomer && matchedCustomer.phoneDigits === cleanPhoneDigits
+            ? matchedCustomer
+            : undefined) ?? customers.find((c) => c.phoneDigits === cleanPhoneDigits)
+        : undefined;
+    const shouldSaveCustomer =
+      (paymentMethod === 'credit' || !isRetail) && cleanPhoneDigits.length >= 4 && Boolean(cleanName);
+    const resolvedCustomerId = shouldSaveCustomer
+      ? existingCust
+        ? existingCust.id
+        : `cust_${cleanPhoneDigits}`
+      : undefined;
 
     try {
       const batch = writeBatch(db);
@@ -2070,6 +2170,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
         ...(assignedToken ? { tokenNumber: assignedToken } : {}),
         paymentMethod,
         ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
+        ...(paymentMethod === 'credit'
+          ? {
+              creditPaidAmount: creditPaidNow,
+              creditBalanceAdded: creditAdded,
+              ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
+            }
+          : {}),
         amountTendered: finalAmountTendered,
         changeDue: finalChangeDue,
         orderType: effectiveOrderType,
@@ -2077,6 +2184,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           !isRetail && effectiveOrderType === 'dine_in'
             ? tableNumber.trim().slice(0, BLUEPRINT_LIMITS.TABLE_MAX)
             : '',
+        ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
         customerName: cleanName,
         customerPhone: cleanPhone,
         customerAddress: effectiveOrderType === 'delivery' ? cleanAddress : '',
@@ -2158,17 +2266,29 @@ export const BillingView: React.FC<BillingViewProps> = ({
         batch.delete(doc(db, 'stores', store.id, 'tables', activeTableSession.id));
       }
 
-      // Save or update Customer history whenever phone & name are provided (especially Delivery & Takeaway)
-      if (!isRetail && cleanPhoneDigits.length >= 4 && cleanName) {
-        const existingCust = customers.find((c) => c.phoneDigits === cleanPhoneDigits);
-        const custId = existingCust ? existingCust.id : `cust_${cleanPhoneDigits}`;
-        const custRef = doc(db, 'stores', store.id, 'customers', custId);
+      // Save or update Customer profile (for Delivery/Takeaway history or any Udhaar/Credit sale)
+      if (shouldSaveCustomer && resolvedCustomerId) {
+        const custRef = doc(db, 'stores', store.id, 'customers', resolvedCustomerId);
+        const prevBalance = Number((existingCust?.creditBalance ?? 0).toFixed(2));
+        const prevIssued = Number((existingCust?.totalCreditIssued ?? 0).toFixed(2));
+        const prevPaid = Number((existingCust?.totalCreditPaid ?? 0).toFixed(2));
+        const nextBalance = Number((prevBalance + creditAdded).toFixed(2));
+        const nextIssued = Number((prevIssued + creditAdded).toFixed(2));
+        const nextPaid = Number((prevPaid + creditPaidNow).toFixed(2));
+
         if (existingCust) {
           batch.update(custRef, {
             name: cleanName,
             phone: cleanPhone,
             address: cleanAddress || existingCust.address || '',
-            orderCount: existingCust.orderCount + 1,
+            orderCount: (existingCust.orderCount ?? 0) + 1,
+            ...(paymentMethod === 'credit'
+              ? {
+                  creditBalance: nextBalance,
+                  totalCreditIssued: nextIssued,
+                  totalCreditPaid: nextPaid,
+                }
+              : {}),
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -2180,8 +2300,39 @@ export const BillingView: React.FC<BillingViewProps> = ({
             phoneDigits: cleanPhoneDigits,
             address: cleanAddress,
             orderCount: 1,
+            creditBalance: creditAdded,
+            totalCreditIssued: creditAdded,
+            totalCreditPaid: creditPaidNow,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (paymentMethod === 'credit' && creditAdded > 0) {
+          const ledgerId = generateSafeId('cl');
+          const ledgerNote = (
+            creditPaidNow > 0
+              ? `Bill ${invoiceNumber} (${formatMoney(creditPaidNow, store.currency)} paid now)`
+              : `Credit bill ${invoiceNumber}`
+          ).slice(0, BLUEPRINT_LIMITS.LEDGER_NOTE_MAX);
+
+          batch.set(doc(db, 'stores', store.id, 'customerLedger', ledgerId), {
+            ownerId,
+            storeId: store.id,
+            customerId: resolvedCustomerId,
+            customerName: cleanName,
+            customerPhone: cleanPhone,
+            dateKey,
+            type: 'credit_sale',
+            amount: creditAdded,
+            balanceAfter: nextBalance,
+            ...(creditPaidNow > 0 ? { paymentMethod: creditInitialMethod } : {}),
+            saleId,
+            invoiceNumber,
+            note: ledgerNote,
+            ...(finalEmpId ? { employeeId: finalEmpId } : {}),
+            ...(finalEmpName ? { employeeName: finalEmpName } : {}),
+            createdAt: serverTimestamp(),
           });
         }
       }
@@ -2238,10 +2389,18 @@ export const BillingView: React.FC<BillingViewProps> = ({
         ...(assignedToken ? { tokenNumber: assignedToken } : {}),
         paymentMethod,
         ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
+        ...(paymentMethod === 'credit'
+          ? {
+              creditPaidAmount: creditPaidNow,
+              creditBalanceAdded: creditAdded,
+              ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
+            }
+          : {}),
         amountTendered: finalAmountTendered,
         changeDue: finalChangeDue,
         orderType: effectiveOrderType,
         tableNumber: !isRetail && effectiveOrderType === 'dine_in' ? tableNumber.trim() : '',
+        ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
         customerName: cleanName,
         customerPhone: cleanPhone,
         customerAddress: effectiveOrderType === 'delivery' ? cleanAddress : '',
@@ -3200,13 +3359,14 @@ export const BillingView: React.FC<BillingViewProps> = ({
             </div>
 
             {/* Payment Method Selector */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
               {(
                 [
                   { id: 'cash', label: 'Cash', icon: Banknote },
                   { id: 'card', label: 'Card', icon: CreditCard },
                   { id: 'bank_qr', label: 'Bank/QR', icon: QrCode },
                   { id: 'split', label: 'Split', icon: Wallet },
+                  { id: 'credit', label: 'Udhaar', icon: BookOpen },
                 ] as const
               ).map(({ id, label, icon: Icon }) => (
                 <button
@@ -3216,7 +3376,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     setPaymentMethod(id);
                     setCheckoutError(null);
                   }}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex items-center justify-center gap-1 rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     paymentMethod === id
                       ? 'brand-border brand-soft-bg brand-text'
                       : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
@@ -3425,6 +3585,156 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       </span>
                     </div>
                   )
+                )}
+              </div>
+            )}
+
+            {/* Udhaar / Customer Credit Khata Panel */}
+            {paymentMethod === 'credit' && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    Udhaar / Customer Khata
+                  </span>
+                  {matchedCustomer && (
+                    <span className="font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-400 tabular-nums">
+                      Prev: {formatMoney(creditMetrics.existingBalance, store.currency)}
+                    </span>
+                  )}
+                </div>
+
+                {customers.length > 0 && (
+                  <select
+                    value={matchedCustomer?.id ?? ''}
+                    onChange={(e) => handleSelectUdhaarCustomer(e.target.value)}
+                    aria-label="Select saved customer for Udhaar"
+                    className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">-- Pick Saved Customer or Enter Below --</option>
+                    {customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.phone})
+                        {(c.creditBalance ?? 0) > 0
+                          ? ` · Udhaar ${formatMoney(c.creditBalance ?? 0, store.currency)}`
+                          : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {(isRetail || orderType === 'dine_in') && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <div className="relative">
+                      <Phone className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="tel"
+                        maxLength={BLUEPRINT_LIMITS.PHONE_MAX}
+                        value={customerPhone}
+                        onChange={(e) => handlePhoneChange(e.target.value)}
+                        placeholder="Phone # *"
+                        className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-7 pr-2 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="relative">
+                      <User className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        maxLength={BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX}
+                        value={customerName}
+                        onChange={(e) => setCustomerName(e.target.value)}
+                        placeholder="Customer Name *"
+                        className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-7 pr-2 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!isRetail && (orderType === 'takeaway' || orderType === 'delivery') && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Customer Name &amp; Phone # above are required for Udhaar tracking.
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  <label
+                    htmlFor="udhaar-paid-now-input"
+                    className="font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Paid Now (Optional)
+                  </label>
+                  <input
+                    id="udhaar-paid-now-input"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={creditPaidInput}
+                    onChange={(e) => {
+                      setCreditPaidInput(e.target.value);
+                      setCheckoutError(null);
+                    }}
+                    placeholder="0.00"
+                    className="w-28 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-right font-mono font-semibold tabular-nums text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                {creditMetrics.paidNow > 0 && !creditMetrics.coversFullBill && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Advance Mode
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          { id: 'cash', label: 'Cash' },
+                          { id: 'card', label: 'Card' },
+                          { id: 'bank_qr', label: 'Bank/QR' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setCreditInitialMethod(m.id)}
+                          className={`rounded px-2 py-0.5 text-[11px] font-medium border cursor-pointer ${
+                            creditInitialMethod === m.id
+                              ? 'brand-border brand-soft-bg brand-text'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {creditMetrics.coversFullBill && (
+                  <div className="text-[11px] font-semibold text-red-600 dark:text-red-400">
+                    Paid Now covers full bill — use Cash, Card, or Bank/QR instead.
+                  </div>
+                )}
+
+                {grandTotal > 0 && !creditMetrics.coversFullBill && (
+                  <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                    <div className="flex items-center justify-between font-semibold text-amber-700 dark:text-amber-400">
+                      <span>Added to Udhaar</span>
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(creditMetrics.creditAdded, store.currency)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                      <span>New Total Udhaar</span>
+                      <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {formatMoney(creditMetrics.projectedBalance, store.currency)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {creditMetrics.exceedsLimit && (
+                  <div className="rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                    Warning: Exceeds customer credit limit of{' '}
+                    {formatMoney(creditMetrics.creditLimit, store.currency)}.
+                  </div>
                 )}
               </div>
             )}

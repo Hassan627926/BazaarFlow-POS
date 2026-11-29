@@ -221,9 +221,11 @@ service cloud.firestore {
           'ownerId', 'storeId', 'invoiceNumber', 'dateKey', 'items',
           'itemCount', 'subtotal', 'discount', 'serviceChargeRate', 'serviceChargeAmount',
           'deliveryFee', 'taxRate', 'taxAmount', 'total', 'totalCost', 'profit',
-          'tokenNumber', 'paymentMethod', 'paymentSplit', 'amountTendered', 'changeDue', 'orderType',
-          'tableNumber', 'customerName', 'customerPhone', 'customerAddress',
-          'employeeId', 'employeeName', 'settledBy', 'status', 'createdAt', 'updatedAt'
+          'tokenNumber', 'paymentMethod', 'paymentSplit', 'creditPaidAmount',
+          'creditBalanceAdded', 'creditInitialMethod', 'amountTendered', 'changeDue',
+          'orderType', 'tableNumber', 'customerId', 'customerName', 'customerPhone',
+          'customerAddress', 'employeeId', 'employeeName', 'settledBy', 'status',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
         isValidId(data.storeId) &&
@@ -243,7 +245,7 @@ service cloud.firestore {
         data.totalCost is number && data.totalCost >= 0 && data.totalCost <= 100000000 &&
         data.profit is number && data.profit >= -100000000 && data.profit <= 100000000 &&
         (!('tokenNumber' in data) || (data.tokenNumber is number && data.tokenNumber >= 1 && data.tokenNumber <= 99999)) &&
-        data.paymentMethod in ['cash', 'card', 'bank_qr', 'split'] &&
+        data.paymentMethod in ['cash', 'card', 'bank_qr', 'split', 'credit'] &&
         (!('paymentSplit' in data) || (
           data.paymentSplit is map &&
           data.paymentSplit.keys().hasOnly(['cash', 'card', 'bank_qr']) &&
@@ -251,10 +253,14 @@ service cloud.firestore {
           (!('card' in data.paymentSplit) || (data.paymentSplit.card is number && data.paymentSplit.card >= 0 && data.paymentSplit.card <= 100000000)) &&
           (!('bank_qr' in data.paymentSplit) || (data.paymentSplit.bank_qr is number && data.paymentSplit.bank_qr <= 100000000 && data.paymentSplit.bank_qr >= 0))
         )) &&
+        (!('creditPaidAmount' in data) || (data.creditPaidAmount is number && data.creditPaidAmount >= 0 && data.creditPaidAmount <= 100000000)) &&
+        (!('creditBalanceAdded' in data) || (data.creditBalanceAdded is number && data.creditBalanceAdded >= 0 && data.creditBalanceAdded <= 100000000)) &&
+        (!('creditInitialMethod' in data) || data.creditInitialMethod in ['cash', 'card', 'bank_qr']) &&
         data.amountTendered is number && data.amountTendered >= 0 && data.amountTendered <= 100000000 &&
         data.changeDue is number && data.changeDue >= 0 && data.changeDue <= 100000000 &&
         data.orderType in ['retail', 'dine_in', 'takeaway', 'delivery'] &&
         data.tableNumber is string && data.tableNumber.size() <= 20 &&
+        (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 128)) &&
         data.customerName is string && data.customerName.size() <= 80 &&
         (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
         (!('customerAddress' in data) || (data.customerAddress is string && data.customerAddress.size() <= 220)) &&
@@ -322,7 +328,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'ownerId', 'storeId', 'name', 'phone', 'phoneDigits',
-          'address', 'orderCount', 'createdAt', 'updatedAt'
+          'address', 'orderCount', 'creditBalance', 'totalCreditIssued',
+          'totalCreditPaid', 'creditLimit', 'notes', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
         data.ownerId == request.auth.uid &&
@@ -332,9 +339,44 @@ service cloud.firestore {
         data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 32 &&
         data.phoneDigits is string && data.phoneDigits.size() >= 4 && data.phoneDigits.size() <= 24 && data.phoneDigits.matches('^[0-9]+$') &&
         data.address is string && data.address.size() <= 220 &&
-        data.orderCount is number && data.orderCount >= 1 && data.orderCount <= 1000000 &&
+        data.orderCount is number && data.orderCount >= 0 && data.orderCount <= 1000000 &&
+        (!('creditBalance' in data) || (data.creditBalance is number && data.creditBalance >= 0 && data.creditBalance <= 100000000)) &&
+        (!('totalCreditIssued' in data) || (data.totalCreditIssued is number && data.totalCreditIssued >= 0 && data.totalCreditIssued <= 100000000)) &&
+        (!('totalCreditPaid' in data) || (data.totalCreditPaid is number && data.totalCreditPaid >= 0 && data.totalCreditPaid <= 100000000)) &&
+        (!('creditLimit' in data) || (data.creditLimit is number && data.creditLimit >= 0 && data.creditLimit <= 100000000)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 160)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidCustomerLedgerEntry(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'customerId', 'customerName', 'customerPhone',
+          'dateKey', 'type', 'amount', 'balanceAfter', 'note', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'customerId', 'customerName', 'customerPhone',
+          'dateKey', 'type', 'amount', 'balanceAfter', 'paymentMethod',
+          'saleId', 'invoiceNumber', 'note', 'employeeId', 'employeeName', 'createdAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        isValidId(data.customerId) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 80 &&
+        data.customerPhone is string && data.customerPhone.size() >= 1 && data.customerPhone.size() <= 32 &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.type in ['credit_sale', 'payment', 'opening_balance', 'adjustment'] &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 100000000 &&
+        (!('paymentMethod' in data) || data.paymentMethod in ['cash', 'card', 'bank_qr']) &&
+        (!('saleId' in data) || (data.saleId is string && data.saleId.size() <= 128)) &&
+        (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 40)) &&
+        data.note is string && data.note.size() <= 160 &&
+        (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128)) &&
+        (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
+        data.createdAt is timestamp;
     }
 
     function isValidEmployee(data, storeId) {
@@ -498,7 +540,7 @@ service cloud.firestore {
         data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50 &&
         data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
         data.total is number && data.total >= 0 && data.total <= 100000000 &&
-        data.paymentMethod in ['cash', 'card', 'bank_qr', 'split'] &&
+        data.paymentMethod in ['cash', 'card', 'bank_qr', 'split', 'credit'] &&
         (!('paymentSplit' in data) || (
           data.paymentSplit is map &&
           data.paymentSplit.keys().hasOnly(['cash', 'card', 'bank_qr']) &&
@@ -558,7 +600,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'ownerId', 'storeId', 'dateKey', 'status', 'openedBy', 'closedBy',
-          'openingCash', 'cashSalesTotal', 'cashExpensesTotal',
+          'openingCash', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
           'cashInAdjustments', 'cashOutAdjustments',
           'expectedClosingCash', 'actualClosingCash', 'difference',
           'notes', 'openedAt', 'closedAt', 'createdAt', 'updatedAt'
@@ -573,6 +615,7 @@ service cloud.firestore {
         (!('closedBy' in data) || (data.closedBy is string && data.closedBy.size() <= 80)) &&
         data.openingCash is number && data.openingCash >= 0 && data.openingCash <= 100000000 &&
         data.cashSalesTotal is number && data.cashSalesTotal >= 0 && data.cashSalesTotal <= 100000000 &&
+        (!('cashRecoveriesTotal' in data) || (data.cashRecoveriesTotal is number && data.cashRecoveriesTotal >= 0 && data.cashRecoveriesTotal <= 100000000)) &&
         data.cashExpensesTotal is number && data.cashExpensesTotal >= 0 && data.cashExpensesTotal <= 100000000 &&
         data.cashInAdjustments is number && data.cashInAdjustments >= 0 && data.cashInAdjustments <= 100000000 &&
         data.cashOutAdjustments is number && data.cashOutAdjustments >= 0 && data.cashOutAdjustments <= 100000000 &&
@@ -1012,7 +1055,8 @@ service cloud.firestore {
           isValidCustomer(incoming(), storeId) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId);
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
 
         allow update: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1024,10 +1068,12 @@ service cloud.firestore {
           incoming().phoneDigits == existing().phoneDigits &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isStoreOwner(storeId) && (
-            // Action: Update Customer Name / Phone Formatting / Delivery Address / Order Count
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) && (
+            // Action: Update Customer Profile / Order Count / Udhaar Credit Balances
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'phone', 'address', 'orderCount', 'updatedAt'
+              'name', 'phone', 'address', 'orderCount', 'creditBalance',
+              'totalCreditIssued', 'totalCreditPaid', 'creditLimit', 'notes', 'updatedAt'
             ])
           );
 
@@ -1035,7 +1081,31 @@ service cloud.firestore {
           isValidId(storeId) &&
           isValidId(customerId) &&
           existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+      }
+
+      // ── /stores/{storeId}/customerLedger/{entryId} ─────────────────────────
+      // Append-only Udhaar (credit) & Wasooli (recovery) audit ledger
+      match /customerLedger/{entryId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(entryId) &&
+          existing().ownerId == request.auth.uid &&
           isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(entryId) &&
+          isValidCustomerLedgerEntry(incoming(), storeId) &&
+          incoming().createdAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+
+        allow update, delete: if false;
       }
 
       // ── /stores/{storeId}/employees/{employeeId} ──────────────────────────
@@ -1294,7 +1364,7 @@ service cloud.firestore {
           isStoreOwner(storeId) &&
           storeHasActiveSubscription(storeId) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'closedBy', 'cashSalesTotal', 'cashExpensesTotal',
+            'status', 'closedBy', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
             'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
             'actualClosingCash', 'difference', 'notes', 'closedAt', 'updatedAt'
           ]);

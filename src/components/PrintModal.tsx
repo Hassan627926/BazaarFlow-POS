@@ -1,11 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, ExternalLink, FileText, MessageCircle, Printer, X } from 'lucide-react';
-import type { CashShift, Expense, PrintJob, Sale, StoreConfig } from '../types';
+import type {
+  CashShift,
+  Customer,
+  CustomerLedgerEntry,
+  Expense,
+  PrintJob,
+  Sale,
+  StoreConfig,
+} from '../types';
 import {
   formatDailyToken,
   formatDateTime,
   formatMoney,
   formatSalePaymentLabel,
+  getSaleCreditAmount,
   getSaleTenderBreakdown,
   isProductStockTracked,
 } from '../utils/posHelpers';
@@ -108,6 +117,19 @@ function buildWhatsAppReceiptText(sale: Sale, store: StoreConfig, isProforma = f
     } else if (sale.paymentMethod === 'cash') {
       lines.push(`Cash Received: ${formatMoney(sale.amountTendered, store.currency)}`);
       lines.push(`*Change / Return: ${formatMoney(sale.changeDue ?? 0, store.currency)}*`);
+    } else if (sale.paymentMethod === 'credit') {
+      const paidNow = Number(sale.creditPaidAmount ?? 0);
+      const creditAdded = getSaleCreditAmount(sale);
+      lines.push('*Payment: UDHAAR / CREDIT*');
+      if (paidNow > 0) {
+        lines.push(
+          `Paid Now (${(sale.creditInitialMethod ?? 'cash').replace('_', '/').toUpperCase()}): ${formatMoney(
+            paidNow,
+            store.currency
+          )}`
+        );
+      }
+      lines.push(`*Added to Udhaar: ${formatMoney(creditAdded, store.currency)}*`);
     } else {
       lines.push(
         `Payment (${sale.paymentMethod.replace('_', '/').toUpperCase()}): ${formatMoney(
@@ -119,6 +141,39 @@ function buildWhatsAppReceiptText(sale: Sale, store: StoreConfig, isProforma = f
   } else {
     lines.push('_Payment Pending_');
   }
+  lines.push('────────────────────');
+  lines.push(store.receiptFooter || 'Thank you for your business!');
+  return lines.join('\n');
+}
+
+function buildWhatsAppUdhaarText(
+  customer: Customer,
+  entry: CustomerLedgerEntry,
+  store: StoreConfig
+): string {
+  const isPayment = entry.type === 'payment';
+  const lines: string[] = [];
+  lines.push(`*${store.name}*`);
+  if (store.phone) lines.push(`Tel: ${store.phone}`);
+  lines.push('────────────────────');
+  lines.push(isPayment ? '*UDHAAR WASOOLI RECEIPT*' : '*UDHAAR KHATA SLIP*');
+  lines.push(`*Customer:* ${customer.name}`);
+  if (customer.phone) lines.push(`*Phone:* ${customer.phone}`);
+  lines.push(`*Date:* ${formatDateTime(entry.createdAt ?? new Date())}`);
+  if (entry.invoiceNumber) lines.push(`*Invoice:* ${entry.invoiceNumber}`);
+  lines.push('────────────────────');
+  if (isPayment) {
+    lines.push(`*Amount Received:* ${formatMoney(entry.amount, store.currency)}`);
+    if (entry.paymentMethod) {
+      lines.push(`*Mode:* ${entry.paymentMethod.replace('_', '/').toUpperCase()}`);
+    }
+  } else if (entry.type === 'adjustment') {
+    lines.push(`*Adjustment / Void Reversal:* -${formatMoney(entry.amount, store.currency)}`);
+  } else {
+    lines.push(`*Udhaar Added:* ${formatMoney(entry.amount, store.currency)}`);
+  }
+  lines.push(`*Remaining Udhaar Balance:* ${formatMoney(entry.balanceAfter, store.currency)}`);
+  if (entry.note) lines.push(`*Note:* ${entry.note}`);
   lines.push('────────────────────');
   lines.push(store.receiptFooter || 'Thank you for your business!');
   return lines.join('\n');
@@ -153,6 +208,10 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     }
     if (job && job.type === 'receipt') {
       setWhatsappPhone(job.sale.customerPhone || '');
+      setPdfNotice(null);
+      setPdfError(null);
+    } else if (job && job.type === 'udhaar_slip') {
+      setWhatsappPhone(job.customer.phone || '');
       setPdfNotice(null);
       setPdfError(null);
     }
@@ -333,11 +392,17 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const isProformaReceipt = job.type === 'receipt' && !!job.isProforma;
 
   const receiptWhatsAppText =
-    job.type === 'receipt' ? buildWhatsAppReceiptText(job.sale, store, isProformaReceipt) : '';
-  const formattedWaDigits =
-    job.type === 'receipt' ? formatWhatsAppNumber(whatsappPhone, store.currency) : '';
-  const whatsappTextUrl =
     job.type === 'receipt'
+      ? buildWhatsAppReceiptText(job.sale, store, isProformaReceipt)
+      : job.type === 'udhaar_slip'
+      ? buildWhatsAppUdhaarText(job.customer, job.entry, store)
+      : '';
+  const formattedWaDigits =
+    job.type === 'receipt' || job.type === 'udhaar_slip'
+      ? formatWhatsAppNumber(whatsappPhone, store.currency)
+      : '';
+  const whatsappTextUrl =
+    job.type === 'receipt' || job.type === 'udhaar_slip'
       ? `https://wa.me/${formattedWaDigits}?text=${encodeURIComponent(receiptWhatsAppText)}`
       : '';
   const whatsappPdfCaption =
@@ -638,6 +703,29 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                 </span>
               </div>
             </>
+          ) : sale.paymentMethod === 'credit' ? (
+            <div className="pt-1.5 space-y-1 border-t border-dashed border-slate-200">
+              <div className="flex justify-between font-semibold">
+                <span>Payment Method</span>
+                <span>UDHAAR / CREDIT</span>
+              </div>
+              {(sale.creditPaidAmount ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>
+                    Paid Now ({(sale.creditInitialMethod ?? 'cash').replace('_', '/').toUpperCase()})
+                  </span>
+                  <span className="tabular-nums font-medium">
+                    {formatMoney(sale.creditPaidAmount ?? 0, store.currency)}
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between font-bold">
+                <span>Added to Udhaar</span>
+                <span className="tabular-nums">
+                  {formatMoney(getSaleCreditAmount(sale), store.currency)}
+                </span>
+              </div>
+            </div>
           ) : (
             <div className="flex justify-between pt-1">
               <span>Payment ({sale.paymentMethod.replace('_', '/').toUpperCase()})</span>
@@ -830,6 +918,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             <span>+ Cash Sales</span>
             <span className="tabular-nums">{formatMoney(shift.cashSalesTotal, store.currency)}</span>
           </div>
+          {(shift.cashRecoveriesTotal ?? 0) > 0 && (
+            <div className="flex justify-between">
+              <span>+ Cash Wasooli</span>
+              <span className="tabular-nums">
+                {formatMoney(shift.cashRecoveriesTotal ?? 0, store.currency)}
+              </span>
+            </div>
+          )}
           {(shift.cashInAdjustments ?? 0) > 0 && (
             <div className="flex justify-between">
               <span>+ Cash Added</span>
@@ -928,6 +1024,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       },
       { cashSales: 0, cardSales: 0, qrSales: 0 }
     );
+    const creditIssued = completed.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
     const lowStockCount = products.filter(
       (p) => isProductStockTracked(p) && p.stock <= p.minStock
     ).length;
@@ -1008,6 +1105,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               <span>Bank Transfer / QR</span>
               <span className="font-mono tabular-nums">{formatMoney(qrSales, store.currency)}</span>
             </div>
+            {creditIssued > 0 && (
+              <div className="flex justify-between text-amber-700">
+                <span>Udhaar / Credit Issued</span>
+                <span className="font-mono tabular-nums">
+                  {formatMoney(creditIssued, store.currency)}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between border-t border-slate-200 pt-1.5 text-red-700">
               <span>Cash Paid Expenses</span>
               <span className="font-mono tabular-nums">-{formatMoney(cashExpenses, store.currency)}</span>
@@ -1094,6 +1199,111 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     );
   };
 
+  const renderUdhaarSlip = (customer: Customer, entry: CustomerLedgerEntry) => {
+    const isNarrow = paperWidth === '58mm';
+    const isPayment = entry.type === 'payment';
+    const slipTitle = isPayment
+      ? 'UDHAAR WASOOLI RECEIPT'
+      : entry.type === 'opening_balance'
+      ? 'OPENING KHATA SLIP'
+      : entry.type === 'adjustment'
+      ? 'UDHAAR ADJUSTMENT SLIP'
+      : 'UDHAAR KHATA SLIP';
+
+    return (
+      <div
+        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+          isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
+        }`}
+      >
+        <div className="text-center border-b border-dashed border-slate-300 pb-3">
+          {store.logoDataUrl && (
+            <img
+              src={store.logoDataUrl}
+              alt={`${store.name} logo`}
+              referrerPolicy="no-referrer"
+              className="mx-auto mb-2 max-h-14 max-w-[140px] object-contain"
+            />
+          )}
+          <div className="text-base font-bold font-display tracking-tight">{store.name}</div>
+          {store.address && <div className="text-[11px] text-slate-600 mt-0.5">{store.address}</div>}
+          {store.phone && <div className="text-[11px] text-slate-600">Tel: {store.phone}</div>}
+          <div className="mt-2 py-1 border-y border-slate-900 text-[11px] font-bold tracking-wider uppercase">
+            {slipTitle}
+          </div>
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[11px]">
+          <div className="flex justify-between gap-2">
+            <span>Customer</span>
+            <span className="text-right font-semibold">{customer.name}</span>
+          </div>
+          {customer.phone && (
+            <div className="flex justify-between gap-2">
+              <span>Phone</span>
+              <span className="text-right">{customer.phone}</span>
+            </div>
+          )}
+          <div className="flex justify-between gap-2">
+            <span>Date</span>
+            <span className="text-right">{formatDateTime(entry.createdAt ?? new Date())}</span>
+          </div>
+          {entry.invoiceNumber && (
+            <div className="flex justify-between gap-2">
+              <span>Invoice</span>
+              <span className="text-right font-semibold">{entry.invoiceNumber}</span>
+            </div>
+          )}
+          {entry.employeeName && (
+            <div className="flex justify-between gap-2">
+              <span>Staff</span>
+              <span className="text-right">{entry.employeeName}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1.5 text-[11px]">
+          <div className="flex justify-between font-semibold text-xs">
+            <span>
+              {isPayment
+                ? 'Amount Received (Wasooli)'
+                : entry.type === 'adjustment'
+                ? 'Adjustment / Reversal'
+                : 'Udhaar Added'}
+            </span>
+            <span className="tabular-nums">
+              {entry.type === 'adjustment' ? '-' : ''}
+              {formatMoney(entry.amount, store.currency)}
+            </span>
+          </div>
+          {isPayment && entry.paymentMethod && (
+            <div className="flex justify-between">
+              <span>Payment Mode</span>
+              <span className="uppercase font-medium">
+                {entry.paymentMethod.replace('_', '/')}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between border-t border-slate-300 pt-1.5 font-bold text-sm">
+            <span>Remaining Balance</span>
+            <span className="tabular-nums">{formatMoney(entry.balanceAfter, store.currency)}</span>
+          </div>
+        </div>
+
+        {entry.note && (
+          <div className="py-2 text-[11px] text-slate-700 border-b border-dashed border-slate-300">
+            <span className="font-semibold">Note: </span>
+            {entry.note}
+          </div>
+        )}
+
+        <div className="mt-4 text-center text-[11px] text-slate-600">
+          {store.receiptFooter || 'Thank you for your business!'}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs print:backdrop-blur-none p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
@@ -1110,8 +1320,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               {job.type === 'barcodes' && 'Print Retail Barcode Labels'}
               {job.type === 'daily_report' && `Daily Summary Z-Report · ${job.dateKey}`}
               {job.type === 'shift_report' && 'Cash Drawer Shift Report'}
+              {job.type === 'udhaar_slip' && 'Customer Udhaar / Wasooli Slip'}
             </h3>
-            {(job.type === 'receipt' || job.type === 'shift_report') && (
+            {(job.type === 'receipt' ||
+              job.type === 'shift_report' ||
+              job.type === 'udhaar_slip') && (
               <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
                 {(['80mm', '58mm'] as const).map((w) => (
                   <button
@@ -1156,6 +1369,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   ? 'Print Labels'
                   : job.type === 'shift_report'
                   ? 'Print Shift Slip'
+                  : job.type === 'udhaar_slip'
+                  ? 'Print Slip'
                   : 'Print Report'}
               </span>
             </button>
@@ -1188,8 +1403,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
         )}
 
-        {/* WhatsApp PDF Bill Share Bar (Receipt Print Screen Only) */}
-        {job.type === 'receipt' && (
+        {/* WhatsApp Share Bar (Receipt or Udhaar Slip) */}
+        {(job.type === 'receipt' || job.type === 'udhaar_slip') && (
           <div className="border-b border-slate-200 dark:border-slate-800 bg-emerald-50/70 dark:bg-emerald-950/25 px-5 py-3 space-y-2.5 no-print">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2 flex-1 min-w-[200px]">
@@ -1205,38 +1420,46 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={pdfBusy}
-                  onClick={() => void handleSharePdfWhatsApp()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>{pdfBusy ? 'Creating PDF...' : 'Share PDF on WhatsApp'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={pdfBusy}
-                  onClick={() => void handleDownloadPdf()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-                  title="Download thermal PDF bill"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download PDF</span>
-                </button>
+                {job.type === 'receipt' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={pdfBusy}
+                      onClick={() => void handleSharePdfWhatsApp()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-60 transition-colors cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>{pdfBusy ? 'Creating PDF...' : 'Share PDF on WhatsApp'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pdfBusy}
+                      onClick={() => void handleDownloadPdf()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                      title="Download thermal PDF bill"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download PDF</span>
+                    </button>
+                  </>
+                )}
                 <a
                   href={whatsappTextUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:underline whitespace-nowrap"
-                  title="Send plain text bill on WhatsApp"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                    job.type === 'udhaar_slip'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      : 'text-emerald-800 dark:text-emerald-300 hover:underline font-medium px-2.5'
+                  }`}
+                  title="Send plain text slip on WhatsApp"
                 >
-                  <span>Text Bill</span>
+                  <span>{job.type === 'udhaar_slip' ? 'Send Slip on WhatsApp' : 'Text Bill'}</span>
                 </a>
               </div>
             </div>
 
-            {pdfNotice && pdfNotice.mode === 'downloaded' && (
+            {job.type === 'receipt' && pdfNotice && pdfNotice.mode === 'downloaded' && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
                 <div className="text-slate-700 dark:text-slate-200 min-w-0">
                   PDF saved (<span className="font-mono font-semibold">{pdfNotice.filename}</span>) — open
@@ -1254,13 +1477,13 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               </div>
             )}
 
-            {pdfNotice && pdfNotice.mode === 'shared' && (
+            {job.type === 'receipt' && pdfNotice && pdfNotice.mode === 'shared' && (
               <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
                 PDF bill ({pdfNotice.filename}) shared successfully.
               </div>
             )}
 
-            {pdfError && (
+            {job.type === 'receipt' && pdfError && (
               <div className="text-xs font-medium text-red-600 dark:text-red-400">{pdfError}</div>
             )}
           </div>
@@ -1273,6 +1496,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           {job.type === 'daily_report' &&
             renderDailyReport(job.dateKey, job.sales, job.products, job.expenses)}
           {job.type === 'shift_report' && renderShiftReport(job.shift)}
+          {job.type === 'udhaar_slip' && renderUdhaarSlip(job.customer, job.entry)}
         </div>
       </div>
     </div>

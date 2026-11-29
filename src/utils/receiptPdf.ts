@@ -4,6 +4,7 @@ import {
   formatDailyToken,
   formatDateTime,
   formatMoney,
+  getSaleCreditAmount,
   getSaleTenderBreakdown,
 } from './posHelpers';
 
@@ -328,6 +329,19 @@ function renderReceiptIntoDoc(
       if (split.bank_qr > 0) {
         drawKeyValue('Bank / QR', formatMoney(split.bank_qr, store.currency), false, baseFont);
       }
+    } else if (sale.paymentMethod === 'credit') {
+      const paidNow = Number(sale.creditPaidAmount ?? 0);
+      const addedUdhaar = getSaleCreditAmount(sale);
+      drawKeyValue('Payment Method', 'UDHAAR / CREDIT', true, baseFont);
+      if (paidNow > 0) {
+        drawKeyValue(
+          `Paid Now (${(sale.creditInitialMethod ?? 'cash').replace('_', '/').toUpperCase()})`,
+          formatMoney(paidNow, store.currency),
+          false,
+          baseFont
+        );
+      }
+      drawKeyValue('Added to Udhaar', formatMoney(addedUdhaar, store.currency), true, baseFont);
     } else if (sale.paymentMethod === 'cash') {
       drawKeyValue(
         'Cash Received',

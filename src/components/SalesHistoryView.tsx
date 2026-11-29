@@ -4,6 +4,7 @@ import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
+  type Customer,
   type Employee,
   type PaymentMethod,
   type PrintJob,
@@ -18,6 +19,7 @@ import {
   formatMoney,
   formatSalePaymentLabel,
   generateSafeId,
+  getSaleCreditAmount,
   getSaleTenderBreakdown,
   getTodayDateKey,
   isProductStockTracked,
@@ -29,6 +31,7 @@ interface SalesHistoryViewProps {
   sales: Sale[];
   products: Product[];
   employees: Employee[];
+  customers?: Customer[];
   ownerId: string;
   onPrintJob: (job: PrintJob) => void;
 }
@@ -38,6 +41,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   sales,
   products,
   employees,
+  customers = [],
   ownerId,
   onPrintJob,
 }) => {
@@ -131,6 +135,64 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
         }
       }
 
+      if (sale.paymentMethod === 'credit') {
+        const creditAdded = getSaleCreditAmount(sale);
+        const cleanDigits = (sale.customerPhone ?? '').replace(/\D/g, '').slice(0, 24);
+        const matchedCustomer =
+          (sale.customerId ? customers.find((c) => c.id === sale.customerId) : undefined) ??
+          (cleanDigits.length >= 4
+            ? customers.find((c) => c.phoneDigits === cleanDigits)
+            : undefined);
+
+        if (matchedCustomer && creditAdded > 0) {
+          const prevBal = Number((matchedCustomer.creditBalance ?? 0).toFixed(2));
+          const reversal = Math.min(prevBal, creditAdded);
+          const nextBal = Math.max(0, Number((prevBal - reversal).toFixed(2)));
+          const nextIssued = Math.max(
+            0,
+            Number(((matchedCustomer.totalCreditIssued ?? 0) - creditAdded).toFixed(2))
+          );
+
+          batch.update(doc(db, 'stores', store.id, 'customers', matchedCustomer.id), {
+            creditBalance: nextBal,
+            totalCreditIssued: nextIssued,
+            updatedAt: serverTimestamp(),
+          });
+
+          if (reversal > 0) {
+            const ledgerId = generateSafeId('cl');
+            batch.set(doc(db, 'stores', store.id, 'customerLedger', ledgerId), {
+              ownerId,
+              storeId: store.id,
+              customerId: matchedCustomer.id,
+              customerName: (matchedCustomer.name || sale.customerName || 'Customer').slice(
+                0,
+                BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX
+              ),
+              customerPhone: (
+                matchedCustomer.phone ||
+                sale.customerPhone ||
+                matchedCustomer.phoneDigits ||
+                '0000'
+              ).slice(0, BLUEPRINT_LIMITS.PHONE_MAX),
+              dateKey: getTodayDateKey(),
+              type: 'adjustment',
+              amount: reversal,
+              balanceAfter: nextBal,
+              saleId: sale.id,
+              invoiceNumber: sale.invoiceNumber,
+              note: `Voided credit bill ${sale.invoiceNumber}`.slice(
+                0,
+                BLUEPRINT_LIMITS.LEDGER_NOTE_MAX
+              ),
+              ...(sale.employeeId ? { employeeId: sale.employeeId } : {}),
+              ...(sale.employeeName ? { employeeName: sale.employeeName } : {}),
+              createdAt: serverTimestamp(),
+            });
+          }
+        }
+      }
+
       await commitFirestoreWrite(() => batch.commit());
       if (selectedSale?.id === sale.id) {
         setSelectedSale({ ...sale, status: 'voided' });
@@ -212,6 +274,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
               <option value="card">Card</option>
               <option value="bank_qr">Bank / QR</option>
               <option value="split">Split (Mix)</option>
+              <option value="credit">Udhaar / Credit</option>
             </select>
 
             {employeeFilterOptions.length > 0 && (
@@ -319,6 +382,18 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                           </span>
                           <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                             {formatSalePaymentLabel(sale, store.currency).replace(/^SPLIT\s*/, '')}
+                          </div>
+                        </div>
+                      ) : sale.paymentMethod === 'credit' ? (
+                        <div>
+                          <span className="inline-block rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                            UDHAAR
+                          </span>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Due {formatMoney(getSaleCreditAmount(sale), store.currency)}
+                            {(sale.creditPaidAmount ?? 0) > 0
+                              ? ` · Paid ${formatMoney(sale.creditPaidAmount ?? 0, store.currency)}`
+                              : ''}
                           </div>
                         </div>
                       ) : (
@@ -562,6 +637,31 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                     <span>Change / Return</span>
                     <span className="font-mono tabular-nums">
                       {formatMoney(selectedSale.changeDue ?? 0, store.currency)}
+                    </span>
+                  </div>
+                </div>
+              ) : selectedSale.paymentMethod === 'credit' ? (
+                <div className="pt-1.5 space-y-1 border-t border-dashed border-slate-200 dark:border-slate-800">
+                  <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                    <span>Payment Method</span>
+                    <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                      UDHAAR / CREDIT
+                    </span>
+                  </div>
+                  {(selectedSale.creditPaidAmount ?? 0) > 0 && (
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>
+                        Paid Now ({(selectedSale.creditInitialMethod ?? 'cash').replace('_', '/').toUpperCase()})
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(selectedSale.creditPaidAmount ?? 0, store.currency)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between font-semibold text-amber-700 dark:text-amber-400">
+                    <span>Added to Udhaar</span>
+                    <span className="font-mono tabular-nums">
+                      {formatMoney(getSaleCreditAmount(selectedSale), store.currency)}
                     </span>
                   </div>
                 </div>

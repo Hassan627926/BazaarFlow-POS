@@ -1,7 +1,7 @@
 import type { Timestamp } from 'firebase/firestore';
 
 export type BusinessType = 'retail' | 'restaurant';
-export type PaymentMethod = 'cash' | 'card' | 'bank_qr' | 'split';
+export type PaymentMethod = 'cash' | 'card' | 'bank_qr' | 'split' | 'credit';
 
 export interface PaymentSplit {
   cash?: number;
@@ -28,6 +28,7 @@ export type AppTab =
   | 'inventory'
   | 'barcodes'
   | 'sales'
+  | 'customers'
   | 'cash_expenses'
   | 'employees'
   | 'analytics'
@@ -74,6 +75,7 @@ export const BLUEPRINT_LIMITS = {
   EXPENSE_NOTE_MAX: 160,
   SHIFT_STAFF_MAX: 80,
   SHIFT_NOTE_MAX: 240,
+  LEDGER_NOTE_MAX: 160,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
   ID_REGEX: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -171,10 +173,14 @@ export interface Sale {
   tokenNumber?: number;
   paymentMethod: PaymentMethod;
   paymentSplit?: PaymentSplit;
+  creditPaidAmount?: number;
+  creditBalanceAdded?: number;
+  creditInitialMethod?: ExpensePaymentMethod;
   amountTendered: number;
   changeDue: number;
   orderType: OrderType;
   tableNumber: string;
+  customerId?: string;
   customerName: string;
   customerPhone?: string;
   customerAddress?: string;
@@ -226,8 +232,39 @@ export interface Customer {
   phoneDigits: string;
   address: string;
   orderCount: number;
+  creditBalance?: number;
+  totalCreditIssued?: number;
+  totalCreditPaid?: number;
+  creditLimit?: number;
+  notes?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+}
+
+export type CustomerLedgerType =
+  | 'credit_sale'
+  | 'payment'
+  | 'opening_balance'
+  | 'adjustment';
+
+export interface CustomerLedgerEntry {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  dateKey: string;
+  type: CustomerLedgerType;
+  amount: number;
+  balanceAfter: number;
+  paymentMethod?: ExpensePaymentMethod;
+  saleId?: string;
+  invoiceNumber?: string;
+  note: string;
+  employeeId?: string;
+  employeeName?: string;
+  createdAt?: Timestamp | null;
 }
 
 export interface Employee {
@@ -371,6 +408,7 @@ export interface CashShift {
   closedBy?: string;
   openingCash: number;
   cashSalesTotal: number;
+  cashRecoveriesTotal?: number;
   cashExpensesTotal: number;
   cashInAdjustments: number;
   cashOutAdjustments: number;
@@ -428,4 +466,9 @@ export type PrintJob =
   | {
       type: 'shift_report';
       shift: CashShift;
+    }
+  | {
+      type: 'udhaar_slip';
+      customer: Customer;
+      entry: CustomerLedgerEntry;
     };

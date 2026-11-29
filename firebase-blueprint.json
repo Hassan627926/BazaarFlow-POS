@@ -192,15 +192,19 @@
         "totalCost": { "type": "number" },
         "profit": { "type": "number" },
         "tokenNumber": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr", "split"] },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr", "split", "credit"] },
         "paymentSplit": {
           "type": "object",
           "description": "Optional per-tender applied amounts when paymentMethod is split (cash, card, bank_qr)."
         },
+        "creditPaidAmount": { "type": "number" },
+        "creditBalanceAdded": { "type": "number" },
+        "creditInitialMethod": { "type": "string", "enum": ["cash", "card", "bank_qr"] },
         "amountTendered": { "type": "number" },
         "changeDue": { "type": "number" },
         "orderType": { "type": "string", "enum": ["retail", "dine_in", "takeaway", "delivery"] },
         "tableNumber": { "type": "string", "maxLength": 20 },
+        "customerId": { "type": "string", "maxLength": 128 },
         "customerName": { "type": "string", "maxLength": 80 },
         "customerPhone": { "type": "string", "maxLength": 32 },
         "customerAddress": { "type": "string", "maxLength": 220 },
@@ -300,7 +304,7 @@
     },
     "Customer": {
       "title": "Customer",
-      "description": "Saved delivery and takeaway customer contact history keyed by normalized phone number.",
+      "description": "Saved delivery, takeaway, and Udhaar/credit customer accounts keyed by normalized phone number.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -310,6 +314,11 @@
         "phoneDigits": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[0-9]+$" },
         "address": { "type": "string", "maxLength": 220 },
         "orderCount": { "type": "number" },
+        "creditBalance": { "type": "number" },
+        "totalCreditIssued": { "type": "number" },
+        "totalCreditPaid": { "type": "number" },
+        "creditLimit": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 160 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -495,7 +504,7 @@
         "taxRate": { "type": "number" },
         "taxAmount": { "type": "number" },
         "total": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr", "split"] },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr", "split", "credit"] },
         "paymentSplit": { "type": "object" },
         "amountTendered": { "type": "number" },
         "changeDue": { "type": "number" },
@@ -584,6 +593,7 @@
         "closedBy": { "type": "string", "maxLength": 80 },
         "openingCash": { "type": "number" },
         "cashSalesTotal": { "type": "number" },
+        "cashRecoveriesTotal": { "type": "number" },
         "cashExpensesTotal": { "type": "number" },
         "cashInAdjustments": { "type": "number" },
         "cashOutAdjustments": { "type": "number" },
@@ -615,6 +625,42 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CustomerLedgerEntry": {
+      "title": "CustomerLedgerEntry",
+      "description": "Immutable customer Udhaar (credit) charge, recovery payment (Wasooli), opening balance, and void reversal ledger entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "customerPhone": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "type": { "type": "string", "enum": ["credit_sale", "payment", "opening_balance", "adjustment"] },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr"] },
+        "saleId": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 160 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "customerId",
+        "customerName",
+        "customerPhone",
+        "dateKey",
+        "type",
+        "amount",
+        "balanceAfter",
+        "note",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -640,7 +686,11 @@
     },
     "/stores/{storeId}/customers/{customerId}": {
       "schema": { "$ref": "#/entities/Customer" },
-      "description": "Private store-owned customer directory for delivery and takeaway auto-fill history."
+      "description": "Private store-owned customer directory for delivery, takeaway, and Udhaar credit balances."
+    },
+    "/stores/{storeId}/customerLedger/{entryId}": {
+      "schema": { "$ref": "#/entities/CustomerLedgerEntry" },
+      "description": "Append-only customer Udhaar charge & recovery (Wasooli) audit ledger."
     },
     "/stores/{storeId}/employees/{employeeId}": {
       "schema": { "$ref": "#/entities/Employee" },

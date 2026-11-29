@@ -6,6 +6,7 @@ import {
   BarChart3,
   Barcode,
   Bell,
+  BookUser,
   ChevronDown,
   Clock,
   KeyRound,
@@ -54,6 +55,7 @@ import {
   type CashShift,
   type CounterPrintJob,
   type Customer,
+  type CustomerLedgerEntry,
   type Employee,
   type Expense,
   type KotKitchenStatus,
@@ -123,6 +125,9 @@ const BarcodeStudioView = lazy(() =>
 const SalesHistoryView = lazy(() =>
   import('./components/SalesHistoryView').then((m) => ({ default: m.SalesHistoryView }))
 );
+const CustomerUdhaarView = lazy(() =>
+  import('./components/CustomerUdhaarView').then((m) => ({ default: m.CustomerUdhaarView }))
+);
 const CashAndExpensesView = lazy(() =>
   import('./components/CashAndExpensesView').then((m) => ({ default: m.CashAndExpensesView }))
 );
@@ -183,6 +188,7 @@ function POSWorkspace() {
   const [stockLogs, setStockLogs] = useState<StockLog[]>([]);
   const [tableSessions, setTableSessions] = useState<TableSession[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [customerLedger, setCustomerLedger] = useState<CustomerLedgerEntry[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
@@ -1253,35 +1259,131 @@ function POSWorkspace() {
     };
   }, [user, activeStoreId, isStandaloneWaiterMode, activeStoreBusinessType]);
 
-  // Subscribe to customers ONLY when POS Billing tab is active
+  // Subscribe to customers across owner workspace (needed for POS Billing Udhaar, Sales void reversal, & Customer Khata)
+  const customersNeededImmediately =
+    activeTab === 'billing' || activeTab === 'customers' || activeTab === 'sales';
+
   useEffect(() => {
-    if (!user || !activeStoreId || isStandaloneWaiterMode || activeTab !== 'billing') {
+    if (!user || !activeStoreId || isStandaloneWaiterMode) {
       setCustomers([]);
       return;
     }
 
-    const customersPath = `stores/${activeStoreId}/customers`;
-    const unsubCustomers = onSnapshot(
-      query(collection(db, customersPath), where('ownerId', '==', user.uid)),
-      (snap) => {
-        reportCollectionPendingWrites(
-          'customers',
-          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
-        );
-        const list: Customer[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Customer, 'id'>),
-        }));
-        setCustomers(list);
-      },
-      (err) => reportSnapshotError(err, OperationType.LIST, customersPath)
-    );
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedCustomers = readWarmCache<Customer[]>(`${cachePrefix}_customers`);
+    if (cachedCustomers) setCustomers(cachedCustomers);
+
+    let unsubCustomers: (() => void) | null = null;
+    let delayTimer: number | null = null;
+    let disposed = false;
+
+    const attachCustomersListener = () => {
+      if (disposed) return;
+      const customersPath = `stores/${activeStoreId}/customers`;
+      unsubCustomers = onSnapshot(
+        query(collection(db, customersPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedCustomers &&
+            cachedCustomers.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'customers',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: Customer[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Customer, 'id'>),
+          }));
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          setCustomers(list);
+          window.setTimeout(() => writeWarmCache(`${cachePrefix}_customers`, list.slice(0, 150)), 0);
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, customersPath)
+      );
+    };
+
+    if (customersNeededImmediately) {
+      attachCustomersListener();
+    } else {
+      delayTimer = window.setTimeout(attachCustomersListener, 850);
+    }
 
     return () => {
+      disposed = true;
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
       reportCollectionPendingWrites('customers', 0);
-      unsubCustomers();
+      unsubCustomers?.();
     };
-  }, [user, activeStoreId, isStandaloneWaiterMode, activeTab]);
+  }, [user, activeStoreId, isStandaloneWaiterMode, customersNeededImmediately]);
+
+  // Subscribe to customerLedger entries for Customer Khata, Cash Drawer Wasooli sync, & Analytics
+  const ledgerNeededImmediately =
+    activeTab === 'customers' || activeTab === 'cash_expenses' || activeTab === 'analytics';
+
+  useEffect(() => {
+    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+      setCustomerLedger([]);
+      return;
+    }
+
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedLedger = readWarmCache<CustomerLedgerEntry[]>(`${cachePrefix}_customerLedger`);
+    if (cachedLedger) setCustomerLedger(cachedLedger);
+
+    let unsubLedger: (() => void) | null = null;
+    let delayTimer: number | null = null;
+    let disposed = false;
+
+    const attachLedgerListener = () => {
+      if (disposed) return;
+      const ledgerPath = `stores/${activeStoreId}/customerLedger`;
+      unsubLedger = onSnapshot(
+        query(collection(db, ledgerPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (snap.metadata.fromCache && snap.empty && cachedLedger && cachedLedger.length > 0) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'customerLedger',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: CustomerLedgerEntry[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CustomerLedgerEntry, 'id'>),
+          }));
+          list.sort((a, b) => {
+            const tA = a.createdAt?.toMillis?.() ?? 0;
+            const tB = b.createdAt?.toMillis?.() ?? 0;
+            return tB - tA;
+          });
+          setCustomerLedger(list);
+          window.setTimeout(
+            () => writeWarmCache(`${cachePrefix}_customerLedger`, list.slice(0, 120)),
+            0
+          );
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, ledgerPath)
+      );
+    };
+
+    if (ledgerNeededImmediately) {
+      attachLedgerListener();
+    } else {
+      delayTimer = window.setTimeout(attachLedgerListener, 1250);
+    }
+
+    return () => {
+      disposed = true;
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
+      reportCollectionPendingWrites('customerLedger', 0);
+      unsubLedger?.();
+    };
+  }, [user, activeStoreId, isStandaloneWaiterMode, ledgerNeededImmediately]);
 
   // Defer stockLogs subscription until user opens Inventory & Stock tab
   useEffect(() => {
@@ -2162,6 +2264,7 @@ function POSWorkspace() {
     { id: 'inventory', label: 'Inventory & Stock', icon: Package },
     ...(isRetail ? [{ id: 'barcodes' as const, label: 'Barcode Labels', icon: Barcode }] : []),
     { id: 'sales', label: 'Sales & Bills', icon: Receipt },
+    { id: 'customers', label: 'Customer Udhaar', icon: BookUser },
     { id: 'cash_expenses', label: 'Cash & Expenses', icon: Wallet },
     { id: 'employees', label: 'Employees / Staff', icon: Users },
     { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
@@ -2175,6 +2278,7 @@ function POSWorkspace() {
     activeTab === 'kot_queue' ||
     activeTab === 'inventory' ||
     activeTab === 'barcodes' ||
+    activeTab === 'customers' ||
     activeTab === 'cash_expenses' ||
     activeTab === 'employees';
 
@@ -2822,6 +2926,17 @@ function POSWorkspace() {
                       sales={sales}
                       products={products}
                       employees={employees}
+                      customers={customers}
+                      ownerId={user.uid}
+                      onPrintJob={setPrintJob}
+                    />
+                  )}
+                  {activeTab === 'customers' && (
+                    <CustomerUdhaarView
+                      store={activeStore}
+                      customers={customers}
+                      customerLedger={customerLedger}
+                      employees={employees}
                       ownerId={user.uid}
                       onPrintJob={setPrintJob}
                     />
@@ -2832,6 +2947,7 @@ function POSWorkspace() {
                       sales={sales}
                       expenses={expenses}
                       cashShifts={cashShifts}
+                      customerLedger={customerLedger}
                       employees={employees}
                       ownerId={user.uid}
                       onPrintJob={setPrintJob}
@@ -2854,6 +2970,7 @@ function POSWorkspace() {
                       products={products}
                       employees={employees}
                       expenses={expenses}
+                      customerLedger={customerLedger}
                       onPrintJob={setPrintJob}
                     />
                   )}

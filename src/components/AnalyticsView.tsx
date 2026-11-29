@@ -11,12 +11,21 @@ import {
   YAxis,
 } from 'recharts';
 import { Calendar, Download, FileSpreadsheet, Printer } from 'lucide-react';
-import type { Employee, Expense, PrintJob, Product, Sale, StoreConfig } from '../types';
+import type {
+  CustomerLedgerEntry,
+  Employee,
+  Expense,
+  PrintJob,
+  Product,
+  Sale,
+  StoreConfig,
+} from '../types';
 import {
   exportDailySummaryCSV,
   exportInventoryCSV,
   exportSalesLedgerCSV,
   formatMoney,
+  getSaleCreditAmount,
   getSaleTenderBreakdown,
   getTodayDateKey,
   isProductStockTracked,
@@ -28,6 +37,7 @@ interface AnalyticsViewProps {
   products: Product[];
   employees: Employee[];
   expenses?: Expense[];
+  customerLedger?: CustomerLedgerEntry[];
   onPrintJob: (job: PrintJob) => void;
 }
 
@@ -37,6 +47,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   products,
   employees,
   expenses = [],
+  customerLedger = [],
   onPrintJob,
 }) => {
   const [reportDate, setReportDate] = useState(getTodayDateKey());
@@ -64,6 +75,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     const avgTicket = orders > 0 ? revenue / orders : 0;
     const margin = revenue > 0 ? (profit / revenue) * 100 : 0;
 
+    const udhaarIssued = dayCompleted.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
+    const udhaarRecovery = customerLedger
+      .filter((entry) => entry.dateKey === reportDate && entry.type === 'payment')
+      .reduce((acc, entry) => acc + entry.amount, 0);
+
     const { cash, card, bankQr } = dayCompleted.reduce(
       (acc, s) => {
         const b = getSaleTenderBreakdown(s);
@@ -75,6 +91,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       },
       { cash: 0, card: 0, bankQr: 0 }
     );
+
+    const paymentChart = [
+      { method: 'Cash', amount: Number(cash.toFixed(2)) },
+      { method: 'Card', amount: Number(card.toFixed(2)) },
+      { method: 'Bank/QR', amount: Number(bankQr.toFixed(2)) },
+      ...(udhaarIssued > 0
+        ? [{ method: 'Udhaar', amount: Number(udhaarIssued.toFixed(2)) }]
+        : []),
+    ];
 
     return {
       revenue,
@@ -88,13 +113,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       voidedCount: dayVoided.length,
       avgTicket,
       margin,
-      paymentChart: [
-        { method: 'Cash', amount: Number(cash.toFixed(2)) },
-        { method: 'Card', amount: Number(card.toFixed(2)) },
-        { method: 'Bank/QR', amount: Number(bankQr.toFixed(2)) },
-      ],
+      udhaarIssued: Number(udhaarIssued.toFixed(2)),
+      udhaarRecovery: Number(udhaarRecovery.toFixed(2)),
+      paymentChart,
     };
-  }, [completedSales, sales, expenses, reportDate]);
+  }, [completedSales, sales, expenses, customerLedger, reportDate]);
 
   const trendData = useMemo(() => {
     const days: { dateKey: string; label: string; revenue: number; profit: number }[] = [];
@@ -384,9 +407,19 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             Payment Split ({reportDate})
           </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
             Cash drawer vs digital tenders
           </p>
+          {(dayStats.udhaarIssued > 0 || dayStats.udhaarRecovery > 0) && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-[11px] font-mono tabular-nums">
+              <span className="text-amber-700 dark:text-amber-400">
+                Udhaar: {formatMoney(dayStats.udhaarIssued, store.currency)}
+              </span>
+              <span className="text-emerald-700 dark:text-emerald-400">
+                Wasooli: {formatMoney(dayStats.udhaarRecovery, store.currency)}
+              </span>
+            </div>
+          )}
           <div className="h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={dayStats.paymentChart} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>

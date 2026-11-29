@@ -1,4 +1,4 @@
-import type { Expense, PaymentSplit, Product, Sale, StoreConfig } from '../types';
+import type { Customer, Expense, PaymentSplit, Product, Sale, StoreConfig } from '../types';
 
 export interface ThemePreset {
   id: string;
@@ -74,8 +74,23 @@ export function formatDailyToken(tokenNumber?: number): string {
   return `#${String(Math.floor(tokenNumber)).padStart(2, '0')}`;
 }
 
+export function getSaleCreditAmount(
+  sale: Pick<Sale, 'paymentMethod' | 'total' | 'creditPaidAmount' | 'creditBalanceAdded'>
+): number {
+  if (sale.paymentMethod !== 'credit') return 0;
+  if (typeof sale.creditBalanceAdded === 'number' && Number.isFinite(sale.creditBalanceAdded)) {
+    return Math.max(0, Number(sale.creditBalanceAdded.toFixed(2)));
+  }
+  const safeTotal = Number.isFinite(sale.total) && sale.total > 0 ? Number(sale.total.toFixed(2)) : 0;
+  const paid = Math.max(0, Number(sale.creditPaidAmount ?? 0));
+  return Math.max(0, Number((safeTotal - paid).toFixed(2)));
+}
+
 export function getSaleTenderBreakdown(
-  sale: Pick<Sale, 'paymentMethod' | 'paymentSplit' | 'total'>
+  sale: Pick<
+    Sale,
+    'paymentMethod' | 'paymentSplit' | 'total' | 'creditPaidAmount' | 'creditInitialMethod'
+  >
 ): { cash: number; card: number; bank_qr: number } {
   if (sale.paymentMethod === 'split' && sale.paymentSplit) {
     const cash = Number(sale.paymentSplit.cash ?? 0);
@@ -88,6 +103,17 @@ export function getSaleTenderBreakdown(
     };
   }
   const safeTotal = Number.isFinite(sale.total) && sale.total > 0 ? Number(sale.total.toFixed(2)) : 0;
+  if (sale.paymentMethod === 'credit') {
+    const rawPaid = Number(sale.creditPaidAmount ?? 0);
+    const paidNow =
+      Number.isFinite(rawPaid) && rawPaid > 0 ? Math.min(safeTotal, Number(rawPaid.toFixed(2))) : 0;
+    const initMethod = sale.creditInitialMethod ?? 'cash';
+    return {
+      cash: initMethod === 'cash' ? paidNow : 0,
+      card: initMethod === 'card' ? paidNow : 0,
+      bank_qr: initMethod === 'bank_qr' ? paidNow : 0,
+    };
+  }
   return {
     cash: sale.paymentMethod === 'cash' ? safeTotal : 0,
     card: sale.paymentMethod === 'card' ? safeTotal : 0,
@@ -96,9 +122,18 @@ export function getSaleTenderBreakdown(
 }
 
 export function formatSalePaymentLabel(
-  sale: Pick<Sale, 'paymentMethod' | 'paymentSplit' | 'total'>,
+  sale: Pick<Sale, 'paymentMethod' | 'paymentSplit' | 'total' | 'creditPaidAmount' | 'creditBalanceAdded'>,
   currency?: string
 ): string {
+  if (sale.paymentMethod === 'credit') {
+    const paid = Number(sale.creditPaidAmount ?? 0);
+    const due = getSaleCreditAmount(sale);
+    const fmt = (val: number) => (currency ? formatMoney(val, currency) : val.toFixed(2));
+    if (paid > 0) {
+      return `UDHAAR (${fmt(due)} due · Paid ${fmt(paid)})`;
+    }
+    return `UDHAAR (${fmt(due)} due)`;
+  }
   if (sale.paymentMethod !== 'split') {
     return sale.paymentMethod === 'bank_qr' ? 'BANK/QR' : sale.paymentMethod.toUpperCase();
   }
@@ -289,6 +324,8 @@ export function exportDailySummaryCSV(
     { cashTotal: 0, cardTotal: 0, qrTotal: 0 }
   );
 
+  const creditIssued = completed.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
+
   const rows: (string | number)[][] = [
     ['DAILY OWNER SUMMARY REPORT'],
     ['Brand / Store', store.name],
@@ -311,6 +348,7 @@ export function exportDailySummaryCSV(
     ['Cash Sales', cashTotal.toFixed(2)],
     ['Card Sales', cardTotal.toFixed(2)],
     ['Bank / QR Sales', qrTotal.toFixed(2)],
+    ['Udhaar / Credit Issued', creditIssued.toFixed(2)],
     [],
     ['INVOICE BREAKDOWN'],
     [
@@ -522,6 +560,35 @@ export function exportExpensesCSV(store: StoreConfig, expenses: Expense[]): void
   ];
   const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   triggerCsvDownload(`${slug}-expenses-${getTodayDateKey()}.csv`, rows);
+}
+
+export function exportUdhaarCSV(store: StoreConfig, customers: Customer[]): void {
+  const rows: (string | number)[][] = [
+    [
+      'Customer Name',
+      'Phone',
+      'Address',
+      'Orders Count',
+      'Total Udhaar Issued',
+      'Total Paid (Wasooli)',
+      'Remaining Udhaar Balance',
+      'Credit Limit',
+      'Notes',
+    ],
+    ...customers.map((c) => [
+      c.name,
+      c.phone,
+      c.address || '-',
+      c.orderCount ?? 0,
+      (c.totalCreditIssued ?? 0).toFixed(2),
+      (c.totalCreditPaid ?? 0).toFixed(2),
+      (c.creditBalance ?? 0).toFixed(2),
+      (c.creditLimit ?? 0) > 0 ? (c.creditLimit ?? 0).toFixed(2) : 'No Limit',
+      c.notes || '-',
+    ]),
+  ];
+  const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  triggerCsvDownload(`${slug}-customer-udhaar-${getTodayDateKey()}.csv`, rows);
 }
 
 export function refreshApp(): void {

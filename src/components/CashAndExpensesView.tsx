@@ -19,6 +19,7 @@ import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '.
 import {
   BLUEPRINT_LIMITS,
   type CashShift,
+  type CustomerLedgerEntry,
   type Employee,
   type Expense,
   type ExpensePaymentMethod,
@@ -41,6 +42,7 @@ interface CashAndExpensesViewProps {
   sales: Sale[];
   expenses: Expense[];
   cashShifts: CashShift[];
+  customerLedger?: CustomerLedgerEntry[];
   employees: Employee[];
   ownerId: string;
   onPrintJob: (job: PrintJob) => void;
@@ -51,6 +53,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
   sales,
   expenses,
   cashShifts,
+  customerLedger = [],
   employees,
   ownerId,
   onPrintJob,
@@ -85,9 +88,11 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
     if (!openShift) {
       return {
         cashSalesTotal: 0,
+        cashRecoveriesTotal: 0,
         cashExpensesTotal: 0,
         expectedClosingCash: 0,
         cashOrdersCount: 0,
+        cashRecoveriesCount: 0,
         cashExpensesCount: 0,
       };
     }
@@ -117,6 +122,24 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       }
     }
 
+    let cashRecoveriesTotal = 0;
+    let cashRecoveriesCount = 0;
+    for (const entry of customerLedger) {
+      if (entry.type !== 'payment' || entry.paymentMethod !== 'cash') continue;
+      if (entry.dateKey < openShift.dateKey) continue;
+      const entryMs = entry.createdAt?.toMillis?.() ?? null;
+      const belongsToShift =
+        shiftStartMs > 0
+          ? entryMs !== null
+            ? entryMs >= shiftStartMs - 2000
+            : true
+          : entryMs === null || (entryMs > lastClosedShiftMs && entryMs >= Date.now() - 10000);
+
+      if (!belongsToShift) continue;
+      cashRecoveriesTotal += entry.amount;
+      cashRecoveriesCount += 1;
+    }
+
     let cashExpensesTotal = 0;
     let cashExpensesCount = 0;
     for (const exp of expenses) {
@@ -139,6 +162,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       (
         openShift.openingCash +
         cashSalesTotal +
+        cashRecoveriesTotal +
         (openShift.cashInAdjustments ?? 0) -
         cashExpensesTotal -
         (openShift.cashOutAdjustments ?? 0)
@@ -147,12 +171,14 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
 
     return {
       cashSalesTotal: Number(cashSalesTotal.toFixed(2)),
+      cashRecoveriesTotal: Number(cashRecoveriesTotal.toFixed(2)),
       cashExpensesTotal: Number(cashExpensesTotal.toFixed(2)),
       expectedClosingCash,
       cashOrdersCount,
+      cashRecoveriesCount,
       cashExpensesCount,
     };
-  }, [openShift, sales, expenses, lastClosedShiftMs]);
+  }, [openShift, sales, customerLedger, expenses, lastClosedShiftMs]);
 
   // ── Today Overview Metrics ─────────────────────────────────────────────────
   const todayOverview = useMemo(() => {
@@ -297,6 +323,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           openedBy: cleanOpenedBy,
           openingCash: safeOpening,
           cashSalesTotal: 0,
+          cashRecoveriesTotal: 0,
           cashExpensesTotal: 0,
           cashInAdjustments: 0,
           cashOutAdjustments: 0,
@@ -351,6 +378,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       (
         openShift.openingCash +
         liveShiftTotals.cashSalesTotal +
+        liveShiftTotals.cashRecoveriesTotal +
         nextIn -
         liveShiftTotals.cashExpensesTotal -
         nextOut
@@ -363,6 +391,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       await commitFirestoreWrite(() =>
         updateDoc(doc(db, 'stores', store.id, 'cashShifts', openShift.id), {
           cashSalesTotal: liveShiftTotals.cashSalesTotal,
+          cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
           cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
           cashInAdjustments: nextIn,
           cashOutAdjustments: nextOut,
@@ -412,6 +441,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           status: 'closed',
           closedBy: cleanClosedBy,
           cashSalesTotal: liveShiftTotals.cashSalesTotal,
+          cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
           cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
           cashInAdjustments: openShift.cashInAdjustments ?? 0,
           cashOutAdjustments: openShift.cashOutAdjustments ?? 0,
@@ -432,6 +462,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
             status: 'closed',
             closedBy: cleanClosedBy,
             cashSalesTotal: liveShiftTotals.cashSalesTotal,
+            cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
             cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
             expectedClosingCash: expected,
             actualClosingCash: safeCounted,
@@ -712,6 +743,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                     shift: {
                       ...openShift,
                       cashSalesTotal: liveShiftTotals.cashSalesTotal,
+                      cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
                       cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
                       expectedClosingCash: liveShiftTotals.expectedClosingCash,
                     },
@@ -817,7 +849,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           ) : (
             <div className="space-y-4">
               {/* Live Drawer Formula Breakdown */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">Opening Cash</div>
                   <div className="mt-1 text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
@@ -828,6 +860,12 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">+ Cash Sales</div>
                   <div className="mt-1 text-sm font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                     {formatMoney(liveShiftTotals.cashSalesTotal, store.currency)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">+ Cash Wasooli</div>
+                  <div className="mt-1 text-sm font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {formatMoney(liveShiftTotals.cashRecoveriesTotal, store.currency)}
                   </div>
                 </div>
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
@@ -848,7 +886,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                     {formatMoney(openShift.cashOutAdjustments ?? 0, store.currency)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3">
+                <div className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 col-span-2 sm:col-span-2 lg:col-span-1">
                   <div className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
                     Expected Drawer
                   </div>
