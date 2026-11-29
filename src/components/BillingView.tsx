@@ -57,6 +57,7 @@ import {
   isProductStockTracked,
   KITCHEN_QUICK_NOTES,
 } from '../utils/posHelpers';
+import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface BillingViewProps {
   store: StoreConfig;
@@ -219,6 +220,35 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
   const addressInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useBackHandler(transferModalOpen, () => setTransferModalOpen(false), 84);
+  useBackHandler(
+    noteTarget !== null,
+    () => {
+      setNoteTarget(null);
+      setNoteDraft('');
+    },
+    83
+  );
+  useBackHandler(
+    pickerProduct !== null,
+    () => {
+      setPickerProduct(null);
+      setPickerVariantId('');
+      setPickerNote('');
+      setPickerQty(1);
+    },
+    82
+  );
+  useBackHandler(mobileCartOpen, () => setMobileCartOpen(false), 78);
+  useBackHandler(
+    editingTableOrder,
+    () => {
+      setEditingTableOrder(false);
+      setEditTableItems([]);
+    },
+    75
+  );
 
   // Sync manual/default bill tax input whenever active store or its default tax rate changes
   useEffect(() => {

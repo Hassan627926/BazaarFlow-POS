@@ -22,6 +22,7 @@ import {
   getTodayDateKey,
   isProductStockTracked,
 } from '../utils/posHelpers';
+import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface SalesHistoryViewProps {
   store: StoreConfig;
@@ -48,6 +49,8 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [voidingId, setVoidingId] = useState<string | null>(null);
+
+  useBackHandler(selectedSale !== null, () => setSelectedSale(null), 82);
 
   const todayKey = getTodayDateKey();
 

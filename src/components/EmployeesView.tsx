@@ -45,6 +45,7 @@ import {
   type WaiterAccess,
 } from '../types';
 import { formatMoney, generateSafeId } from '../utils/posHelpers';
+import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface EmployeesViewProps {
   store: StoreConfig;
@@ -81,6 +82,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
+
+  useBackHandler(modalOpen, () => setModalOpen(false), 82);
 
   const [name, setName] = useState('');
   const [roleChoice, setRoleChoice] = useState<string>(presetRoles[0]);

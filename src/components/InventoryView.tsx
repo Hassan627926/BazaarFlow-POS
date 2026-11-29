@@ -29,6 +29,7 @@ import {
   isProductStockTracked,
 } from '../utils/posHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
+import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface InventoryViewProps {
   store: StoreConfig;
@@ -76,6 +77,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [adjustQty, setAdjustQty] = useState('10');
   const [adjustNote, setAdjustNote] = useState('');
   const [adjustSaving, setAdjustSaving] = useState(false);
+
+  useBackHandler(adjustingProduct !== null, () => setAdjustingProduct(null), 84);
+  useBackHandler(formOpen, () => setFormOpen(false), 82);
+  useBackHandler(subTab === 'logs', () => setSubTab('items'), 72);
 
   const metrics = useMemo(() => {
     const totalSkus = products.length;

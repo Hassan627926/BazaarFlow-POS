@@ -78,9 +78,16 @@ import {
   triggerReadyVibration,
 } from './utils/soundAlert';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExitConfirmModal } from './components/ExitConfirmModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import type { NewStorePayload } from './components/StoreOnboardingModal';
+import {
+  cancelAppExit,
+  performAppExit,
+  useBackHandler,
+  useRootBackController,
+} from './hooks/useBackNavigation';
 import { clearUserWarmCache, readWarmCache, writeWarmCache } from './utils/localCache';
 
 const AuthScreen = lazy(() =>
@@ -202,10 +209,52 @@ function POSWorkspace() {
   const seenWaiterBillIdsRef = useRef<Set<string>>(new Set());
   const [recentWaiterBills, setRecentWaiterBills] = useState<Sale[]>([]);
   const activeTabRef = useRef<AppTab>(activeTab);
+  const tabHistoryRef = useRef<AppTab[]>([]);
+  const prevTabRef = useRef<AppTab>(activeTab);
+  const poppingTabHistoryRef = useRef(false);
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
+  const [exitBlockedNotice, setExitBlockedNotice] = useState(false);
 
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    prevTabRef.current = activeTab;
+    if (poppingTabHistoryRef.current) {
+      poppingTabHistoryRef.current = false;
+      return;
+    }
+    if (activeTab === 'billing') {
+      tabHistoryRef.current = [];
+      return;
+    }
+    if (prev !== activeTab) {
+      const stack = tabHistoryRef.current;
+      if (stack[stack.length - 1] !== prev) {
+        stack.push(prev);
+        if (stack.length > 20) stack.shift();
+      }
+    }
+  }, [activeTab]);
+
+  useRootBackController(() => {
+    setExitBlockedNotice(false);
+    setExitConfirmOpen(true);
+  });
+
+  const handleStayInApp = useCallback(() => {
+    setExitConfirmOpen(false);
+    setExitBlockedNotice(false);
+    cancelAppExit();
+  }, []);
+
+  const handleConfirmAppExit = useCallback(() => {
+    performAppExit(() => {
+      setExitBlockedNotice(true);
+    });
+  }, []);
 
   useEffect(() => {
     initKitchenAudioUnlock();
@@ -1645,6 +1694,41 @@ function POSWorkspace() {
     }
   };
 
+  const exitConfirmModalNode = (
+    <ExitConfirmModal
+      isOpen={exitConfirmOpen}
+      stillOpenNotice={exitBlockedNotice}
+      onStay={handleStayInApp}
+      onConfirmExit={handleConfirmAppExit}
+    />
+  );
+
+  useBackHandler(printJob !== null, () => setPrintJob(null), 100);
+  useBackHandler(passwordModalOpen, handleClosePasswordModal, 98);
+  useBackHandler(createStoreOpen && stores.length > 0, () => setCreateStoreOpen(false), 96);
+  useBackHandler(mobileNavOpen, () => setMobileNavOpen(false), 92);
+  useBackHandler(storeMenuOpen, () => setStoreMenuOpen(false), 90);
+  useBackHandler(
+    Boolean(user && !isStandaloneWaiterMode && !onboardingRequired && activeTab !== 'billing'),
+    () => {
+      const isCurrRetail = activeStore?.businessType === 'retail';
+      while (tabHistoryRef.current.length > 0) {
+        const candidate = tabHistoryRef.current.pop()!;
+        const validForStore = isCurrRetail
+          ? candidate !== 'waiter' && candidate !== 'kot_queue'
+          : candidate !== 'barcodes';
+        if (validForStore && candidate !== activeTab) {
+          poppingTabHistoryRef.current = true;
+          setActiveTab(candidate);
+          return;
+        }
+      }
+      poppingTabHistoryRef.current = true;
+      setActiveTab('billing');
+    },
+    30
+  );
+
   if (boundaryError) {
     throw boundaryError;
   }
@@ -1670,6 +1754,7 @@ function POSWorkspace() {
           />
         </Suspense>
         <OfflineIndicator />
+        {exitConfirmModalNode}
       </>
     );
   }
@@ -1721,6 +1806,7 @@ function POSWorkspace() {
             </div>
           </div>
           <OfflineIndicator />
+          {exitConfirmModalNode}
         </div>
       );
     }
@@ -1794,6 +1880,7 @@ function POSWorkspace() {
           </Suspense>
         )}
         <OfflineIndicator />
+        {exitConfirmModalNode}
       </>
     );
   }
@@ -1842,6 +1929,7 @@ function POSWorkspace() {
           </div>
         </div>
         <OfflineIndicator />
+        {exitConfirmModalNode}
       </div>
     );
   }
@@ -2532,6 +2620,7 @@ function POSWorkspace() {
       )}
 
       <OfflineIndicator />
+      {exitConfirmModalNode}
     </div>
   );
 }

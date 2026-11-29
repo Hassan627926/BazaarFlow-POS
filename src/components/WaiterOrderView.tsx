@@ -60,6 +60,7 @@ import {
   refreshApp,
 } from '../utils/posHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
+import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface WaiterOrderViewProps {
   store: StoreConfig;
@@ -724,6 +725,36 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
     setGuestName('');
     setErrorMsg(null);
   };
+
+  useBackHandler(billModalOpen, () => setBillModalOpen(false), 85);
+  useBackHandler(transferModalOpen, () => setTransferModalOpen(false), 84);
+  useBackHandler(
+    noteTarget !== null,
+    () => {
+      setNoteTarget(null);
+      setNoteDraft('');
+    },
+    83
+  );
+  useBackHandler(
+    pickerProduct !== null,
+    () => {
+      setPickerProduct(null);
+      setPickerVariantId('');
+      setPickerNote('');
+      setPickerQty(1);
+    },
+    82
+  );
+  useBackHandler(
+    editingOrder,
+    () => {
+      setEditingOrder(false);
+      setEditItems([]);
+    },
+    75
+  );
+  useBackHandler(selectedTable !== '', closeTable, 70);
 
   const addConfiguredDish = (
     product: Product,
