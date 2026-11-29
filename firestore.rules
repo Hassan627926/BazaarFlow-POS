@@ -601,7 +601,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'ownerId', 'storeId', 'dateKey', 'status', 'openedBy', 'closedBy',
           'openingCash', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
-          'cashInAdjustments', 'cashOutAdjustments',
+          'cashSupplierPaidTotal', 'cashInAdjustments', 'cashOutAdjustments',
           'expectedClosingCash', 'actualClosingCash', 'difference',
           'notes', 'openedAt', 'closedAt', 'createdAt', 'updatedAt'
         ]) &&
@@ -617,6 +617,7 @@ service cloud.firestore {
         data.cashSalesTotal is number && data.cashSalesTotal >= 0 && data.cashSalesTotal <= 100000000 &&
         (!('cashRecoveriesTotal' in data) || (data.cashRecoveriesTotal is number && data.cashRecoveriesTotal >= 0 && data.cashRecoveriesTotal <= 100000000)) &&
         data.cashExpensesTotal is number && data.cashExpensesTotal >= 0 && data.cashExpensesTotal <= 100000000 &&
+        (!('cashSupplierPaidTotal' in data) || (data.cashSupplierPaidTotal is number && data.cashSupplierPaidTotal >= 0 && data.cashSupplierPaidTotal <= 100000000)) &&
         data.cashInAdjustments is number && data.cashInAdjustments >= 0 && data.cashInAdjustments <= 100000000 &&
         data.cashOutAdjustments is number && data.cashOutAdjustments >= 0 && data.cashOutAdjustments <= 100000000 &&
         data.expectedClosingCash is number && data.expectedClosingCash >= -100000000 && data.expectedClosingCash <= 100000000 &&
@@ -627,6 +628,104 @@ service cloud.firestore {
         (!('closedAt' in data) || data.closedAt is timestamp) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidSupplier(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'name', 'contactPerson', 'phone', 'address',
+          'payableBalance', 'totalPurchased', 'totalPaid', 'billCount',
+          'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'name', 'contactPerson', 'phone', 'address',
+          'notes', 'payableBalance', 'totalPurchased', 'totalPaid', 'billCount',
+          'active', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.contactPerson is string && data.contactPerson.size() <= 80 &&
+        data.phone is string && data.phone.size() <= 32 &&
+        data.address is string && data.address.size() <= 220 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 160)) &&
+        data.payableBalance is number && data.payableBalance >= 0 && data.payableBalance <= 100000000 &&
+        data.totalPurchased is number && data.totalPurchased >= 0 && data.totalPurchased <= 100000000 &&
+        data.totalPaid is number && data.totalPaid >= 0 && data.totalPaid <= 100000000 &&
+        data.billCount is number && data.billCount >= 0 && data.billCount <= 1000000 &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPurchaseBill(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'billNumber', 'dateKey', 'supplierId',
+          'supplierName', 'items', 'itemCount', 'subtotal', 'discount',
+          'otherCharges', 'total', 'paidAmount', 'balanceDue', 'paymentMethod',
+          'stockSynced', 'note', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'billNumber', 'dateKey', 'supplierId',
+          'supplierName', 'supplierPhone', 'items', 'itemCount', 'subtotal',
+          'discount', 'otherCharges', 'total', 'paidAmount', 'balanceDue',
+          'paymentMethod', 'initialPaymentMethod', 'stockSynced', 'note',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.billNumber is string && data.billNumber.size() >= 1 && data.billNumber.size() <= 40 &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isValidId(data.supplierId) &&
+        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 80 &&
+        (!('supplierPhone' in data) || (data.supplierPhone is string && data.supplierPhone.size() <= 32)) &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0] is map &&
+        data.itemCount is number && data.itemCount >= 1 && data.itemCount <= 10000 &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.discount is number && data.discount >= 0 && data.discount <= 100000000 &&
+        data.otherCharges is number && data.otherCharges >= 0 && data.otherCharges <= 100000000 &&
+        data.total is number && data.total >= 0 && data.total <= 100000000 &&
+        data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 100000000 &&
+        data.balanceDue is number && data.balanceDue >= 0 && data.balanceDue <= 100000000 &&
+        data.paymentMethod in ['cash', 'card', 'bank_qr', 'credit'] &&
+        (!('initialPaymentMethod' in data) || data.initialPaymentMethod in ['cash', 'card', 'bank_qr']) &&
+        data.stockSynced is bool &&
+        data.note is string && data.note.size() <= 160 &&
+        data.status in ['recorded', 'voided'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSupplierPayment(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'supplierId', 'supplierName', 'dateKey',
+          'type', 'amount', 'balanceAfter', 'note', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'supplierId', 'supplierName', 'dateKey',
+          'type', 'amount', 'balanceAfter', 'paymentMethod', 'billId',
+          'billNumber', 'note', 'employeeId', 'employeeName', 'createdAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        isValidId(data.supplierId) &&
+        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 80 &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.type in ['purchase_bill', 'payment', 'opening_balance', 'adjustment'] &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 100000000 &&
+        (!('paymentMethod' in data) || data.paymentMethod in ['cash', 'card', 'bank_qr']) &&
+        (!('billId' in data) || (data.billId is string && data.billId.size() <= 128)) &&
+        (!('billNumber' in data) || (data.billNumber is string && data.billNumber.size() <= 40)) &&
+        data.note is string && data.note.size() <= 160 &&
+        (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128)) &&
+        (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
+        data.createdAt is timestamp;
     }
 
     // ── /waiterAccess/{accessId} ────────────────────────────────────────────
@@ -871,7 +970,8 @@ service cloud.firestore {
                     'stock', 'minStock', 'unit', 'trackStock', 'variants', 'active', 'updatedAt'
                   ])
                 ) ||
-                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'costPrice', 'updatedAt'])
               )
             ) ||
             // Tier 2 (Active Waiter): Stock adjustment ONLY when placing/editing table orders
@@ -1365,7 +1465,7 @@ service cloud.firestore {
           storeHasActiveSubscription(storeId) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'closedBy', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
-            'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
+            'cashSupplierPaidTotal', 'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
             'actualClosingCash', 'difference', 'notes', 'closedAt', 'updatedAt'
           ]);
 
@@ -1375,6 +1475,114 @@ service cloud.firestore {
           existing().ownerId == request.auth.uid &&
           isStoreOwner(storeId) &&
           storeHasActiveSubscription(storeId);
+      }
+
+      // ── /stores/{storeId}/suppliers/{supplierId} ──────────────────────────
+      match /suppliers/{supplierId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(supplierId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(supplierId) &&
+          isValidSupplier(incoming(), storeId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(supplierId) &&
+          isValidSupplier(incoming(), storeId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'contactPerson', 'phone', 'address', 'notes',
+            'payableBalance', 'totalPurchased', 'totalPaid', 'billCount',
+            'active', 'updatedAt'
+          ]);
+
+        allow delete: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(supplierId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+      }
+
+      // ── /stores/{storeId}/purchaseBills/{billId} ──────────────────────────
+      match /purchaseBills/{billId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(billId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(billId) &&
+          isValidPurchaseBill(incoming(), storeId) &&
+          incoming().status == 'recorded' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
+          existsAfter(/databases/$(database)/documents/stores/$(storeId)/suppliers/$(incoming().supplierId));
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(billId) &&
+          isValidPurchaseBill(incoming(), storeId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId) &&
+          // Terminal State Locking: only 'recorded' -> 'voided' transition allowed
+          existing().status == 'recorded' &&
+          incoming().status == 'voided' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // ── /stores/{storeId}/supplierPayments/{paymentId} ────────────────────
+      match /supplierPayments/{paymentId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(paymentId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(paymentId) &&
+          isValidSupplierPayment(incoming(), storeId) &&
+          incoming().createdAt == request.time &&
+          isStoreOwner(storeId) &&
+          storeHasActiveSubscription(storeId);
+
+        allow update, delete: if false;
       }
     }
   }

@@ -6,8 +6,11 @@ import type {
   CustomerLedgerEntry,
   Expense,
   PrintJob,
+  PurchaseBill,
   Sale,
   StoreConfig,
+  Supplier,
+  SupplierPayment,
 } from '../types';
 import {
   formatDailyToken,
@@ -179,6 +182,69 @@ function buildWhatsAppUdhaarText(
   return lines.join('\n');
 }
 
+function buildWhatsAppPurchaseBillText(bill: PurchaseBill, store: StoreConfig): string {
+  const lines: string[] = [];
+  lines.push(`*${store.name}*`);
+  if (store.phone) lines.push(`Tel: ${store.phone}`);
+  lines.push('────────────────────');
+  lines.push('*SUPPLIER PURCHASE BILL*');
+  lines.push(`*Bill #:* ${bill.billNumber}`);
+  lines.push(`*Date:* ${bill.dateKey}`);
+  lines.push(`*Supplier:* ${bill.supplierName}`);
+  if (bill.status === 'voided') lines.push('*STATUS: VOIDED BILL*');
+  lines.push('────────────────────');
+  bill.items.forEach((it, idx) => {
+    lines.push(`${idx + 1}. ${it.name}`);
+    lines.push(
+      `   ${it.quantity} ${it.unit} × ${formatMoney(it.unitCost, store.currency)} = ${formatMoney(
+        it.lineTotal,
+        store.currency
+      )}`
+    );
+  });
+  lines.push('────────────────────');
+  lines.push(`Subtotal: ${formatMoney(bill.subtotal, store.currency)}`);
+  if (bill.discount > 0) lines.push(`Discount: -${formatMoney(bill.discount, store.currency)}`);
+  if (bill.otherCharges > 0)
+    lines.push(`Freight / Charges: +${formatMoney(bill.otherCharges, store.currency)}`);
+  lines.push(`*Total Bill: ${formatMoney(bill.total, store.currency)}*`);
+  lines.push(`Paid Now: ${formatMoney(bill.paidAmount, store.currency)}`);
+  lines.push(`*Balance Due: ${formatMoney(bill.balanceDue, store.currency)}*`);
+  if (bill.note) lines.push(`*Note:* ${bill.note}`);
+  return lines.join('\n');
+}
+
+function buildWhatsAppSupplierSlipText(
+  supplier: Supplier,
+  entry: SupplierPayment,
+  store: StoreConfig
+): string {
+  const isPay = entry.type === 'payment';
+  const lines: string[] = [];
+  lines.push(`*${store.name}*`);
+  if (store.phone) lines.push(`Tel: ${store.phone}`);
+  lines.push('────────────────────');
+  lines.push(isPay ? '*SUPPLIER PAYMENT VOUCHER*' : '*SUPPLIER KHATA SLIP*');
+  lines.push(`*Supplier:* ${supplier.name}`);
+  if (supplier.phone) lines.push(`*Phone:* ${supplier.phone}`);
+  lines.push(`*Date:* ${entry.dateKey}`);
+  if (entry.billNumber) lines.push(`*Bill #:* ${entry.billNumber}`);
+  lines.push('────────────────────');
+  if (isPay) {
+    lines.push(`*Amount Paid:* ${formatMoney(entry.amount, store.currency)}`);
+    if (entry.paymentMethod) {
+      lines.push(`*Mode:* ${entry.paymentMethod.replace('_', '/').toUpperCase()}`);
+    }
+  } else if (entry.type === 'adjustment') {
+    lines.push(`*Void Adjustment:* -${formatMoney(entry.amount, store.currency)}`);
+  } else {
+    lines.push(`*Payable Added:* ${formatMoney(entry.amount, store.currency)}`);
+  }
+  lines.push(`*Remaining Payable:* ${formatMoney(entry.balanceAfter, store.currency)}`);
+  if (entry.note) lines.push(`*Note:* ${entry.note}`);
+  return lines.join('\n');
+}
+
 export const PrintModal: React.FC<PrintModalProps> = ({
   job,
   store,
@@ -212,6 +278,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       setPdfError(null);
     } else if (job && job.type === 'udhaar_slip') {
       setWhatsappPhone(job.customer.phone || '');
+      setPdfNotice(null);
+      setPdfError(null);
+    } else if (job && job.type === 'purchase_bill') {
+      setWhatsappPhone(job.bill.supplierPhone || '');
+      setPdfNotice(null);
+      setPdfError(null);
+    } else if (job && job.type === 'supplier_slip') {
+      setWhatsappPhone(job.supplier.phone || '');
       setPdfNotice(null);
       setPdfError(null);
     }
@@ -396,15 +470,22 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       ? buildWhatsAppReceiptText(job.sale, store, isProformaReceipt)
       : job.type === 'udhaar_slip'
       ? buildWhatsAppUdhaarText(job.customer, job.entry, store)
+      : job.type === 'purchase_bill'
+      ? buildWhatsAppPurchaseBillText(job.bill, store)
+      : job.type === 'supplier_slip'
+      ? buildWhatsAppSupplierSlipText(job.supplier, job.entry, store)
       : '';
-  const formattedWaDigits =
-    job.type === 'receipt' || job.type === 'udhaar_slip'
-      ? formatWhatsAppNumber(whatsappPhone, store.currency)
-      : '';
-  const whatsappTextUrl =
-    job.type === 'receipt' || job.type === 'udhaar_slip'
-      ? `https://wa.me/${formattedWaDigits}?text=${encodeURIComponent(receiptWhatsAppText)}`
-      : '';
+  const isWhatsAppSupportedJob =
+    job.type === 'receipt' ||
+    job.type === 'udhaar_slip' ||
+    job.type === 'purchase_bill' ||
+    job.type === 'supplier_slip';
+  const formattedWaDigits = isWhatsAppSupportedJob
+    ? formatWhatsAppNumber(whatsappPhone, store.currency)
+    : '';
+  const whatsappTextUrl = isWhatsAppSupportedJob
+    ? `https://wa.me/${formattedWaDigits}?text=${encodeURIComponent(receiptWhatsAppText)}`
+    : '';
   const whatsappPdfCaption =
     job.type === 'receipt'
       ? `${isProformaReceipt ? 'Customer Bill (Unpaid)' : 'Bill'} ${job.sale.invoiceNumber} from ${
@@ -940,6 +1021,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               -{formatMoney(shift.cashExpensesTotal, store.currency)}
             </span>
           </div>
+          {(shift.cashSupplierPaidTotal ?? 0) > 0 && (
+            <div className="flex justify-between">
+              <span>- Cash Suppliers</span>
+              <span className="tabular-nums">
+                -{formatMoney(shift.cashSupplierPaidTotal ?? 0, store.currency)}
+              </span>
+            </div>
+          )}
           {(shift.cashOutAdjustments ?? 0) > 0 && (
             <div className="flex justify-between">
               <span>- Cash Drops</span>
@@ -1304,6 +1393,239 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     );
   };
 
+  const renderPurchaseBill = (bill: PurchaseBill) => {
+    const isNarrow = paperWidth === '58mm';
+    return (
+      <div
+        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+          isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
+        }`}
+      >
+        <div className="text-center border-b border-dashed border-slate-300 pb-3">
+          {store.logoDataUrl && (
+            <img
+              src={store.logoDataUrl}
+              alt={`${store.name} logo`}
+              referrerPolicy="no-referrer"
+              className="mx-auto mb-2 max-h-14 max-w-[140px] object-contain"
+            />
+          )}
+          <div className="text-base font-bold font-display tracking-tight">{store.name}</div>
+          {store.address && <div className="text-[11px] text-slate-600 mt-0.5">{store.address}</div>}
+          {store.phone && <div className="text-[11px] text-slate-600">Tel: {store.phone}</div>}
+          <div className="mt-2 py-1 border-y border-slate-900 text-[11px] font-bold tracking-wider uppercase">
+            SUPPLIER PURCHASE BILL
+          </div>
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[11px]">
+          <div className="flex justify-between">
+            <span>Bill #</span>
+            <span className="font-semibold">{bill.billNumber}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>Date</span>
+            <span>{bill.dateKey}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span>Supplier</span>
+            <span className="text-right font-semibold">{bill.supplierName}</span>
+          </div>
+          {bill.supplierPhone && (
+            <div className="flex justify-between gap-2">
+              <span>Phone</span>
+              <span className="text-right">{bill.supplierPhone}</span>
+            </div>
+          )}
+          {bill.status === 'voided' && (
+            <div className="text-center font-bold text-red-700 pt-1">*** VOIDED PURCHASE BILL ***</div>
+          )}
+        </div>
+
+        <table className="w-full my-2.5 text-[11px]">
+          <thead>
+            <tr className="border-b border-slate-300 text-left">
+              <th className="pb-1 font-semibold">Item</th>
+              <th className="pb-1 text-right font-semibold">Qty</th>
+              <th className="pb-1 text-right font-semibold">Total</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-dotted divide-slate-200">
+            {bill.items.map((it, idx) => (
+              <tr key={`${it.name}-${idx}`}>
+                <td className="py-1.5 pr-2">
+                  <div className="font-medium text-slate-900">{it.name}</div>
+                  <div className="text-[10px] text-slate-500">
+                    @ {formatMoney(it.unitCost, store.currency)} / {it.unit}
+                  </div>
+                </td>
+                <td className="py-1.5 text-right align-top tabular-nums">{it.quantity}</td>
+                <td className="py-1.5 text-right align-top tabular-nums font-medium">
+                  {formatMoney(it.lineTotal, store.currency)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        <div className="border-t border-dashed border-slate-300 pt-2.5 space-y-1 text-[11px]">
+          <div className="flex justify-between">
+            <span>Subtotal ({bill.itemCount} qty)</span>
+            <span className="tabular-nums">{formatMoney(bill.subtotal, store.currency)}</span>
+          </div>
+          {bill.discount > 0 && (
+            <div className="flex justify-between">
+              <span>Discount</span>
+              <span className="tabular-nums">-{formatMoney(bill.discount, store.currency)}</span>
+            </div>
+          )}
+          {bill.otherCharges > 0 && (
+            <div className="flex justify-between">
+              <span>Freight / Charges</span>
+              <span className="tabular-nums">+{formatMoney(bill.otherCharges, store.currency)}</span>
+            </div>
+          )}
+          <div className="flex justify-between border-t border-slate-300 pt-1.5 text-sm font-bold">
+            <span>NET BILL TOTAL</span>
+            <span className="tabular-nums">{formatMoney(bill.total, store.currency)}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>
+              Paid ({(bill.paymentMethod === 'credit' ? bill.initialPaymentMethod ?? 'credit' : bill.paymentMethod).replace('_', '/').toUpperCase()})
+            </span>
+            <span className="tabular-nums font-medium">{formatMoney(bill.paidAmount, store.currency)}</span>
+          </div>
+          <div className="flex justify-between font-bold">
+            <span>Balance Due</span>
+            <span className="tabular-nums">{formatMoney(bill.balanceDue, store.currency)}</span>
+          </div>
+        </div>
+
+        {bill.note && (
+          <div className="mt-2 py-2 text-[11px] text-slate-700 border-t border-dashed border-slate-300">
+            <span className="font-semibold">Note: </span>
+            {bill.note}
+          </div>
+        )}
+
+        <div className="mt-3 text-center text-[10px] text-slate-500">
+          Printed {formatDateTime(new Date())}
+        </div>
+      </div>
+    );
+  };
+
+  const renderSupplierSlip = (supplier: Supplier, entry: SupplierPayment) => {
+    const isNarrow = paperWidth === '58mm';
+    const isPay = entry.type === 'payment';
+    const slipTitle = isPay
+      ? 'SUPPLIER PAYMENT SLIP'
+      : entry.type === 'opening_balance'
+      ? 'OPENING PAYABLE SLIP'
+      : entry.type === 'adjustment'
+      ? 'SUPPLIER ADJUSTMENT SLIP'
+      : 'SUPPLIER BILL SLIP';
+
+    return (
+      <div
+        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+          isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
+        }`}
+      >
+        <div className="text-center border-b border-dashed border-slate-300 pb-3">
+          {store.logoDataUrl && (
+            <img
+              src={store.logoDataUrl}
+              alt={`${store.name} logo`}
+              referrerPolicy="no-referrer"
+              className="mx-auto mb-2 max-h-14 max-w-[140px] object-contain"
+            />
+          )}
+          <div className="text-base font-bold font-display tracking-tight">{store.name}</div>
+          {store.address && <div className="text-[11px] text-slate-600 mt-0.5">{store.address}</div>}
+          {store.phone && <div className="text-[11px] text-slate-600">Tel: {store.phone}</div>}
+          <div className="mt-2 py-1 border-y border-slate-900 text-[11px] font-bold tracking-wider uppercase">
+            {slipTitle}
+          </div>
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[11px]">
+          <div className="flex justify-between gap-2">
+            <span>Supplier</span>
+            <span className="text-right font-semibold">{supplier.name}</span>
+          </div>
+          {supplier.contactPerson && (
+            <div className="flex justify-between gap-2">
+              <span>Contact</span>
+              <span className="text-right">{supplier.contactPerson}</span>
+            </div>
+          )}
+          {supplier.phone && (
+            <div className="flex justify-between gap-2">
+              <span>Phone</span>
+              <span className="text-right">{supplier.phone}</span>
+            </div>
+          )}
+          <div className="flex justify-between gap-2">
+            <span>Date</span>
+            <span className="text-right">{entry.dateKey}</span>
+          </div>
+          {entry.billNumber && (
+            <div className="flex justify-between gap-2">
+              <span>Bill #</span>
+              <span className="text-right font-semibold">{entry.billNumber}</span>
+            </div>
+          )}
+          {entry.employeeName && (
+            <div className="flex justify-between gap-2">
+              <span>Staff</span>
+              <span className="text-right">{entry.employeeName}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1.5 text-[11px]">
+          <div className="flex justify-between font-semibold text-xs">
+            <span>
+              {isPay
+                ? 'Amount Paid'
+                : entry.type === 'adjustment'
+                ? 'Adjustment / Reversal'
+                : 'Payable Added'}
+            </span>
+            <span className="tabular-nums">
+              {entry.type === 'adjustment' ? '-' : ''}
+              {formatMoney(entry.amount, store.currency)}
+            </span>
+          </div>
+          {isPay && entry.paymentMethod && (
+            <div className="flex justify-between">
+              <span>Payment Mode</span>
+              <span className="uppercase font-medium">
+                {entry.paymentMethod.replace('_', '/')}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between border-t border-slate-300 pt-1.5 font-bold text-sm">
+            <span>Remaining Payable</span>
+            <span className="tabular-nums">{formatMoney(entry.balanceAfter, store.currency)}</span>
+          </div>
+        </div>
+
+        {entry.note && (
+          <div className="py-2 text-[11px] text-slate-700 border-b border-dashed border-slate-300">
+            <span className="font-semibold">Note: </span>
+            {entry.note}
+          </div>
+        )}
+
+        <div className="mt-3 text-center text-[10px] text-slate-500">
+          Printed {formatDateTime(new Date())}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs print:backdrop-blur-none p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
@@ -1321,10 +1643,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               {job.type === 'daily_report' && `Daily Summary Z-Report · ${job.dateKey}`}
               {job.type === 'shift_report' && 'Cash Drawer Shift Report'}
               {job.type === 'udhaar_slip' && 'Customer Udhaar / Wasooli Slip'}
+              {job.type === 'purchase_bill' && `Purchase Bill · ${job.bill.billNumber}`}
+              {job.type === 'supplier_slip' && 'Supplier Payment / Khata Slip'}
             </h3>
             {(job.type === 'receipt' ||
               job.type === 'shift_report' ||
-              job.type === 'udhaar_slip') && (
+              job.type === 'udhaar_slip' ||
+              job.type === 'purchase_bill' ||
+              job.type === 'supplier_slip') && (
               <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
                 {(['80mm', '58mm'] as const).map((w) => (
                   <button
@@ -1369,8 +1695,10 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   ? 'Print Labels'
                   : job.type === 'shift_report'
                   ? 'Print Shift Slip'
-                  : job.type === 'udhaar_slip'
+                  : job.type === 'udhaar_slip' || job.type === 'supplier_slip'
                   ? 'Print Slip'
+                  : job.type === 'purchase_bill'
+                  ? 'Print Purchase Bill'
                   : 'Print Report'}
               </span>
             </button>
@@ -1403,8 +1731,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
         )}
 
-        {/* WhatsApp Share Bar (Receipt or Udhaar Slip) */}
-        {(job.type === 'receipt' || job.type === 'udhaar_slip') && (
+        {/* WhatsApp Share Bar (Receipt, Udhaar Slip, Purchase Bill, or Supplier Slip) */}
+        {isWhatsAppSupportedJob && (
           <div className="border-b border-slate-200 dark:border-slate-800 bg-emerald-50/70 dark:bg-emerald-950/25 px-5 py-3 space-y-2.5 no-print">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2 flex-1 min-w-[200px]">
@@ -1413,8 +1741,12 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   type="tel"
                   value={whatsappPhone}
                   onChange={(e) => setWhatsappPhone(e.target.value)}
-                  placeholder="Customer WhatsApp # (e.g. 03001234567 — optional)"
-                  aria-label="Customer WhatsApp Number"
+                  placeholder={
+                    job.type === 'purchase_bill' || job.type === 'supplier_slip'
+                      ? 'Supplier WhatsApp # (e.g. 03001234567 — optional)'
+                      : 'Customer WhatsApp # (e.g. 03001234567 — optional)'
+                  }
+                  aria-label="WhatsApp Number"
                   className="w-full rounded-lg border border-emerald-200 dark:border-emerald-800/80 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-400"
                 />
               </div>
@@ -1448,13 +1780,13 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   target="_blank"
                   rel="noopener noreferrer"
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                    job.type === 'udhaar_slip'
+                    job.type !== 'receipt'
                       ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                       : 'text-emerald-800 dark:text-emerald-300 hover:underline font-medium px-2.5'
                   }`}
                   title="Send plain text slip on WhatsApp"
                 >
-                  <span>{job.type === 'udhaar_slip' ? 'Send Slip on WhatsApp' : 'Text Bill'}</span>
+                  <span>{job.type !== 'receipt' ? 'Send Slip on WhatsApp' : 'Text Bill'}</span>
                 </a>
               </div>
             </div>
@@ -1497,6 +1829,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             renderDailyReport(job.dateKey, job.sales, job.products, job.expenses)}
           {job.type === 'shift_report' && renderShiftReport(job.shift)}
           {job.type === 'udhaar_slip' && renderUdhaarSlip(job.customer, job.entry)}
+          {job.type === 'purchase_bill' && renderPurchaseBill(job.bill)}
+          {job.type === 'supplier_slip' && renderSupplierSlip(job.supplier, job.entry)}
         </div>
       </div>
     </div>

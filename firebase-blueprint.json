@@ -595,6 +595,7 @@
         "cashSalesTotal": { "type": "number" },
         "cashRecoveriesTotal": { "type": "number" },
         "cashExpensesTotal": { "type": "number" },
+        "cashSupplierPaidTotal": { "type": "number" },
         "cashInAdjustments": { "type": "number" },
         "cashOutAdjustments": { "type": "number" },
         "expectedClosingCash": { "type": "number" },
@@ -661,6 +662,127 @@
         "note",
         "createdAt"
       ]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Vendor or wholesale supplier account with running payable balance, total purchases, and payment history.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "contactPerson": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 220 },
+        "notes": { "type": "string", "maxLength": 160 },
+        "payableBalance": { "type": "number" },
+        "totalPurchased": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "billCount": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "name",
+        "contactPerson",
+        "phone",
+        "address",
+        "payableBalance",
+        "totalPurchased",
+        "totalPaid",
+        "billCount",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PurchaseBill": {
+      "title": "PurchaseBill",
+      "description": "Supplier stock purchase bill or raw material invoice supporting catalog restock, cost updates, and payable tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "billNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supplierPhone": { "type": "string", "maxLength": 32 },
+        "items": { "type": "array" },
+        "itemCount": { "type": "number" },
+        "subtotal": { "type": "number" },
+        "discount": { "type": "number" },
+        "otherCharges": { "type": "number" },
+        "total": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "balanceDue": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr", "credit"] },
+        "initialPaymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr"] },
+        "stockSynced": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["recorded", "voided"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "billNumber",
+        "dateKey",
+        "supplierId",
+        "supplierName",
+        "items",
+        "itemCount",
+        "subtotal",
+        "discount",
+        "otherCharges",
+        "total",
+        "paidAmount",
+        "balanceDue",
+        "paymentMethod",
+        "stockSynced",
+        "note",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupplierPayment": {
+      "title": "SupplierPayment",
+      "description": "Append-only supplier Khata ledger recording purchase bills, supplier payments, opening balances, and void adjustments.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "type": { "type": "string", "enum": ["purchase_bill", "payment", "opening_balance", "adjustment"] },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr"] },
+        "billId": { "type": "string", "maxLength": 128 },
+        "billNumber": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 160 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "supplierId",
+        "supplierName",
+        "dateKey",
+        "type",
+        "amount",
+        "balanceAfter",
+        "note",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -719,6 +841,18 @@
     "/stores/{storeId}/cashShifts/{shiftId}": {
       "schema": { "$ref": "#/entities/CashShift" },
       "description": "Private store-owned cash drawer opening/closing shift logs."
+    },
+    "/stores/{storeId}/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/Supplier" },
+      "description": "Private store-owned supplier and wholesale vendor directory with payable balances."
+    },
+    "/stores/{storeId}/purchaseBills/{billId}": {
+      "schema": { "$ref": "#/entities/PurchaseBill" },
+      "description": "Purchase bills and stock intake invoices scoped to a store."
+    },
+    "/stores/{storeId}/supplierPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/SupplierPayment" },
+      "description": "Append-only supplier Khata ledger entries for bills, payouts, and void reversals."
     }
   }
 }

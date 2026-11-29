@@ -1,4 +1,13 @@
-import type { Customer, Expense, PaymentSplit, Product, Sale, StoreConfig } from '../types';
+import type {
+  Customer,
+  Expense,
+  PaymentSplit,
+  Product,
+  PurchaseBill,
+  Sale,
+  StoreConfig,
+  Supplier,
+} from '../types';
 
 export interface ThemePreset {
   id: string;
@@ -589,6 +598,94 @@ export function exportUdhaarCSV(store: StoreConfig, customers: Customer[]): void
   ];
   const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   triggerCsvDownload(`${slug}-customer-udhaar-${getTodayDateKey()}.csv`, rows);
+}
+
+export function generatePurchaseBillNumber(storeName: string): string {
+  const prefix =
+    storeName
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 3) || 'POS';
+  const now = new Date();
+  const ymd = `${String(now.getFullYear()).slice(-2)}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+  const seq = String(Math.floor(1000 + Math.random() * 9000));
+  return `PUR-${prefix}-${ymd}-${seq}`;
+}
+
+export function exportSuppliersCSV(store: StoreConfig, suppliers: Supplier[]): void {
+  const rows: (string | number)[][] = [
+    [
+      'Supplier Name',
+      'Contact Person',
+      'Phone',
+      'Address',
+      'Bills Count',
+      'Total Purchased',
+      'Total Paid',
+      'Remaining Payable',
+      'Status',
+      'Notes',
+    ],
+    ...suppliers.map((s) => [
+      s.name,
+      s.contactPerson || '-',
+      s.phone || '-',
+      s.address || '-',
+      s.billCount ?? 0,
+      (s.totalPurchased ?? 0).toFixed(2),
+      (s.totalPaid ?? 0).toFixed(2),
+      (s.payableBalance ?? 0).toFixed(2),
+      s.active ? 'Active' : 'Inactive',
+      s.notes || '-',
+    ]),
+  ];
+  const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  triggerCsvDownload(`${slug}-suppliers-${getTodayDateKey()}.csv`, rows);
+}
+
+export function exportPurchaseBillsCSV(store: StoreConfig, bills: PurchaseBill[]): void {
+  const rows: (string | number)[][] = [
+    [
+      'Date',
+      'Bill #',
+      'Supplier',
+      'Status',
+      'Items Count',
+      'Subtotal',
+      'Discount',
+      'Other Charges',
+      'Total Bill',
+      'Paid Amount',
+      'Balance Due',
+      'Payment Method',
+      'Note',
+    ],
+    ...bills.map((b) => [
+      b.dateKey,
+      b.billNumber,
+      b.supplierName,
+      b.status,
+      b.itemCount,
+      b.subtotal.toFixed(2),
+      b.discount.toFixed(2),
+      b.otherCharges.toFixed(2),
+      b.total.toFixed(2),
+      b.paidAmount.toFixed(2),
+      b.balanceDue.toFixed(2),
+      b.paymentMethod === 'credit'
+        ? b.paidAmount > 0
+          ? `PARTIAL (${(b.initialPaymentMethod ?? 'cash').toUpperCase()} + CREDIT)`
+          : 'CREDIT / PAYABLE'
+        : b.paymentMethod === 'bank_qr'
+        ? 'Bank/QR'
+        : b.paymentMethod.toUpperCase(),
+      b.note || '-',
+    ]),
+  ];
+  const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  triggerCsvDownload(`${slug}-purchase-bills-${getTodayDateKey()}.csv`, rows);
 }
 
 export function refreshApp(): void {

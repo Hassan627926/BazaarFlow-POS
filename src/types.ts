@@ -29,6 +29,7 @@ export type AppTab =
   | 'barcodes'
   | 'sales'
   | 'customers'
+  | 'suppliers'
   | 'cash_expenses'
   | 'employees'
   | 'analytics'
@@ -57,6 +58,8 @@ export const BLUEPRINT_LIMITS = {
   INVOICE_MAX: 40,
   TABLE_MAX: 20,
   CUSTOMER_NAME_MAX: 80,
+  SUPPLIER_NAME_MAX: 80,
+  BILL_NUMBER_MAX: 40,
   EMPLOYEE_NAME_MAX: 80,
   EMPLOYEE_ROLE_MAX: 40,
   EMPLOYEE_CNIC_MAX: 32,
@@ -410,6 +413,7 @@ export interface CashShift {
   cashSalesTotal: number;
   cashRecoveriesTotal?: number;
   cashExpensesTotal: number;
+  cashSupplierPaidTotal?: number;
   cashInAdjustments: number;
   cashOutAdjustments: number;
   expectedClosingCash: number;
@@ -420,6 +424,88 @@ export interface CashShift {
   closedAt?: Timestamp | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+}
+
+export interface Supplier {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  name: string;
+  contactPerson: string;
+  phone: string;
+  address: string;
+  notes?: string;
+  payableBalance: number;
+  totalPurchased: number;
+  totalPaid: number;
+  billCount: number;
+  active: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface PurchaseBillItem {
+  productId?: string;
+  name: string;
+  sku?: string;
+  unit: string;
+  quantity: number;
+  unitCost: number;
+  lineTotal: number;
+  stockUpdated?: boolean;
+}
+
+export type PurchaseBillStatus = 'recorded' | 'voided';
+
+export interface PurchaseBill {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  billNumber: string;
+  dateKey: string;
+  supplierId: string;
+  supplierName: string;
+  supplierPhone?: string;
+  items: PurchaseBillItem[];
+  itemCount: number;
+  subtotal: number;
+  discount: number;
+  otherCharges: number;
+  total: number;
+  paidAmount: number;
+  balanceDue: number;
+  paymentMethod: ExpensePaymentMethod | 'credit';
+  initialPaymentMethod?: ExpensePaymentMethod;
+  stockSynced: boolean;
+  note: string;
+  status: PurchaseBillStatus;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export type SupplierPaymentType =
+  | 'purchase_bill'
+  | 'payment'
+  | 'opening_balance'
+  | 'adjustment';
+
+export interface SupplierPayment {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  supplierId: string;
+  supplierName: string;
+  dateKey: string;
+  type: SupplierPaymentType;
+  amount: number;
+  balanceAfter: number;
+  paymentMethod?: ExpensePaymentMethod;
+  billId?: string;
+  billNumber?: string;
+  note: string;
+  employeeId?: string;
+  employeeName?: string;
+  createdAt?: Timestamp | null;
 }
 
 export interface CartItem {
@@ -471,4 +557,13 @@ export type PrintJob =
       type: 'udhaar_slip';
       customer: Customer;
       entry: CustomerLedgerEntry;
+    }
+  | {
+      type: 'purchase_bill';
+      bill: PurchaseBill;
+    }
+  | {
+      type: 'supplier_slip';
+      supplier: Supplier;
+      entry: SupplierPayment;
     };

@@ -23,6 +23,7 @@ import {
   Smartphone,
   Store,
   Sun,
+  Truck,
   Users,
   UtensilsCrossed,
   Wallet,
@@ -62,9 +63,12 @@ import {
   type KotTicket,
   type PrintJob,
   type Product,
+  type PurchaseBill,
   type Sale,
   type StockLog,
   type StoreConfig,
+  type Supplier,
+  type SupplierPayment,
   type TableSession,
   type WaiterAccess,
 } from './types';
@@ -128,6 +132,11 @@ const SalesHistoryView = lazy(() =>
 const CustomerUdhaarView = lazy(() =>
   import('./components/CustomerUdhaarView').then((m) => ({ default: m.CustomerUdhaarView }))
 );
+const SuppliersAndPurchasesView = lazy(() =>
+  import('./components/SuppliersAndPurchasesView').then((m) => ({
+    default: m.SuppliersAndPurchasesView,
+  }))
+);
 const CashAndExpensesView = lazy(() =>
   import('./components/CashAndExpensesView').then((m) => ({ default: m.CashAndExpensesView }))
 );
@@ -189,6 +198,9 @@ function POSWorkspace() {
   const [tableSessions, setTableSessions] = useState<TableSession[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerLedger, setCustomerLedger] = useState<CustomerLedgerEntry[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [purchaseBills, setPurchaseBills] = useState<PurchaseBill[]>([]);
+  const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
@@ -459,6 +471,10 @@ function POSWorkspace() {
         setStockLogs([]);
         setTableSessions([]);
         setCustomers([]);
+        setCustomerLedger([]);
+        setSuppliers([]);
+        setPurchaseBills([]);
+        setSupplierPayments([]);
         setEmployees([]);
         setExpenses([]);
         setCashShifts([]);
@@ -1526,6 +1542,156 @@ function POSWorkspace() {
     };
   }, [user, activeStoreId, isStandaloneWaiterMode, cashExpensesNeededImmediately]);
 
+  // Subscribe to suppliers, purchaseBills, and supplierPayments for Suppliers & Cash Drawer sync
+  const suppliersNeededImmediately =
+    activeTab === 'suppliers' || activeTab === 'cash_expenses';
+
+  useEffect(() => {
+    if (!user || !activeStoreId || isStandaloneWaiterMode) {
+      setSuppliers([]);
+      setPurchaseBills([]);
+      setSupplierPayments([]);
+      return;
+    }
+
+    const cachePrefix = `${user.uid}_${activeStoreId}`;
+    const cachedSuppliers = readWarmCache<Supplier[]>(`${cachePrefix}_suppliers`);
+    const cachedPurchaseBills = readWarmCache<PurchaseBill[]>(`${cachePrefix}_purchaseBills`);
+    const cachedSupplierPayments = readWarmCache<SupplierPayment[]>(
+      `${cachePrefix}_supplierPayments`
+    );
+    if (cachedSuppliers) setSuppliers(cachedSuppliers);
+    if (cachedPurchaseBills) setPurchaseBills(cachedPurchaseBills);
+    if (cachedSupplierPayments) setSupplierPayments(cachedSupplierPayments);
+
+    let unsubSuppliers: (() => void) | null = null;
+    let unsubBills: (() => void) | null = null;
+    let unsubPayments: (() => void) | null = null;
+    let delayTimer: number | null = null;
+    let disposed = false;
+
+    const attachSupplierListeners = () => {
+      if (disposed) return;
+      const suppliersPath = `stores/${activeStoreId}/suppliers`;
+      const billsPath = `stores/${activeStoreId}/purchaseBills`;
+      const paymentsPath = `stores/${activeStoreId}/supplierPayments`;
+
+      unsubSuppliers = onSnapshot(
+        query(collection(db, suppliersPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedSuppliers &&
+            cachedSuppliers.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'suppliers',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: Supplier[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Supplier, 'id'>),
+          }));
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          setSuppliers(list);
+          window.setTimeout(
+            () => writeWarmCache(`${cachePrefix}_suppliers`, list.slice(0, 150)),
+            0
+          );
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, suppliersPath)
+      );
+
+      unsubBills = onSnapshot(
+        query(collection(db, billsPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedPurchaseBills &&
+            cachedPurchaseBills.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'purchaseBills',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: PurchaseBill[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<PurchaseBill, 'id'>),
+          }));
+          list.sort((a, b) => {
+            if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+            const tA = a.createdAt?.toMillis?.() ?? 0;
+            const tB = b.createdAt?.toMillis?.() ?? 0;
+            return tB - tA;
+          });
+          setPurchaseBills(list);
+          window.setTimeout(
+            () => writeWarmCache(`${cachePrefix}_purchaseBills`, list.slice(0, 100)),
+            0
+          );
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, billsPath)
+      );
+
+      unsubPayments = onSnapshot(
+        query(collection(db, paymentsPath), where('ownerId', '==', user.uid)),
+        (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedSupplierPayments &&
+            cachedSupplierPayments.length > 0
+          ) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'supplierPayments',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list: SupplierPayment[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<SupplierPayment, 'id'>),
+          }));
+          list.sort((a, b) => {
+            if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+            const tA = a.createdAt?.toMillis?.() ?? 0;
+            const tB = b.createdAt?.toMillis?.() ?? 0;
+            return tB - tA;
+          });
+          setSupplierPayments(list);
+          window.setTimeout(
+            () => writeWarmCache(`${cachePrefix}_supplierPayments`, list.slice(0, 120)),
+            0
+          );
+        },
+        (err) => reportSnapshotError(err, OperationType.LIST, paymentsPath)
+      );
+    };
+
+    if (suppliersNeededImmediately) {
+      attachSupplierListeners();
+    } else {
+      delayTimer = window.setTimeout(attachSupplierListeners, 1350);
+    }
+
+    return () => {
+      disposed = true;
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
+      reportCollectionPendingWrites('suppliers', 0);
+      reportCollectionPendingWrites('purchaseBills', 0);
+      reportCollectionPendingWrites('supplierPayments', 0);
+      unsubSuppliers?.();
+      unsubBills?.();
+      unsubPayments?.();
+    };
+  }, [user, activeStoreId, isStandaloneWaiterMode, suppliersNeededImmediately]);
+
   const pendingKotTickets = useMemo(() => {
     return kotTickets
       .filter((t) => t.status === 'pending')
@@ -2265,6 +2431,7 @@ function POSWorkspace() {
     ...(isRetail ? [{ id: 'barcodes' as const, label: 'Barcode Labels', icon: Barcode }] : []),
     { id: 'sales', label: 'Sales & Bills', icon: Receipt },
     { id: 'customers', label: 'Customer Udhaar', icon: BookUser },
+    { id: 'suppliers', label: 'Suppliers & Purchases', icon: Truck },
     { id: 'cash_expenses', label: 'Cash & Expenses', icon: Wallet },
     { id: 'employees', label: 'Employees / Staff', icon: Users },
     { id: 'analytics', label: 'Owner Analytics', icon: BarChart3 },
@@ -2279,6 +2446,7 @@ function POSWorkspace() {
     activeTab === 'inventory' ||
     activeTab === 'barcodes' ||
     activeTab === 'customers' ||
+    activeTab === 'suppliers' ||
     activeTab === 'cash_expenses' ||
     activeTab === 'employees';
 
@@ -2941,6 +3109,18 @@ function POSWorkspace() {
                       onPrintJob={setPrintJob}
                     />
                   )}
+                  {activeTab === 'suppliers' && (
+                    <SuppliersAndPurchasesView
+                      store={activeStore}
+                      suppliers={suppliers}
+                      purchaseBills={purchaseBills}
+                      supplierPayments={supplierPayments}
+                      products={products}
+                      employees={employees}
+                      ownerId={user.uid}
+                      onPrintJob={setPrintJob}
+                    />
+                  )}
                   {activeTab === 'cash_expenses' && (
                     <CashAndExpensesView
                       store={activeStore}
@@ -2948,6 +3128,8 @@ function POSWorkspace() {
                       expenses={expenses}
                       cashShifts={cashShifts}
                       customerLedger={customerLedger}
+                      supplierPayments={supplierPayments}
+                      purchaseBills={purchaseBills}
                       employees={employees}
                       ownerId={user.uid}
                       onPrintJob={setPrintJob}
