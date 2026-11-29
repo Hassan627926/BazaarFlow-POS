@@ -49,8 +49,8 @@ export const OfflineIndicator: React.FC = () => {
       >
         <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" />
         <span>
-          Internet back — Syncing {pendingCount} offline{' '}
-          {pendingCount === 1 ? 'change' : 'changes'}...
+          Syncing {pendingCount}{' '}
+          {pendingCount === 1 ? 'change' : 'changes'} to cloud...
         </span>
       </div>
     );

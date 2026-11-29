@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
+  AlertTriangle,
   Banknote,
   BarChart3,
   Barcode,
@@ -40,6 +41,7 @@ import {
   commitFirestoreWrite,
   db,
   handleFirestoreError,
+  markFirestoreOnline,
   OperationType,
   reportCollectionPendingWrites,
 } from './firebase';
@@ -159,6 +161,7 @@ function POSWorkspace() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [kotTickets, setKotTickets] = useState<KotTicket[]>([]);
   const [counterPrintJobs, setCounterPrintJobs] = useState<CounterPrintJob[]>([]);
+  const [printQueueError, setPrintQueueError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('station') === 'kot') {
@@ -372,6 +375,7 @@ function POSWorkspace() {
         setEmployees([]);
         setKotTickets([]);
         setCounterPrintJobs([]);
+        setPrintQueueError(null);
         setRecentWaiterBills([]);
         kotHydratedRef.current = false;
         seenPendingKotIdsRef.current.clear();
@@ -420,6 +424,9 @@ function POSWorkspace() {
       (snap) => {
         if (snap.metadata.fromCache && snap.empty && cachedStores && cachedStores.length > 0) {
           return;
+        }
+        if (!snap.metadata.fromCache) {
+          markFirestoreOnline();
         }
         reportCollectionPendingWrites(
           'stores',
@@ -647,6 +654,9 @@ function POSWorkspace() {
     const unsubStore = onSnapshot(
       doc(db, 'stores', storeId),
       (snap) => {
+        if (!snap.metadata.fromCache) {
+          markFirestoreOnline();
+        }
         if (snap.exists()) {
           const cfg: StoreConfig = {
             id: snap.id,
@@ -672,6 +682,9 @@ function POSWorkspace() {
       (snap) => {
         if (snap.metadata.fromCache && snap.empty && cachedWProducts && cachedWProducts.length > 0) {
           return;
+        }
+        if (!snap.metadata.fromCache) {
+          markFirestoreOnline();
         }
         reportCollectionPendingWrites(
           'waiter_products',
@@ -970,6 +983,7 @@ function POSWorkspace() {
       setTableSessions([]);
       setKotTickets([]);
       setCounterPrintJobs([]);
+      setPrintQueueError(null);
       kotHydratedRef.current = false;
       seenPendingKotIdsRef.current.clear();
       ownerReadyHydratedRef.current = false;
@@ -1078,6 +1092,7 @@ function POSWorkspace() {
     const unsubPrintQueue = onSnapshot(
       query(collection(db, printQueuePath), where('ownerId', '==', user.uid)),
       (snap) => {
+        setPrintQueueError(null);
         reportCollectionPendingWrites(
           'printQueue',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
@@ -1105,9 +1120,14 @@ function POSWorkspace() {
           }
         }
       },
-      () => {
-        // Non-blocking if printQueue rules are not published in Firebase Console yet
+      (err) => {
         setCounterPrintJobs([]);
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        setPrintQueueError(
+          msg.toLowerCase().includes('permission')
+            ? 'Counter Print Queue permission denied — publish the updated firestore.rules in Firebase Console → Firestore Database → Rules so waiter counter print requests reach this POS.'
+            : msg || 'Unable to listen for waiter counter print requests.'
+        );
       }
     );
 
@@ -1555,8 +1575,9 @@ function POSWorkspace() {
         payload.employeeName = String(s.employeeName).slice(0, BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX);
       }
 
-      await commitFirestoreWrite(() =>
-        setDoc(doc(db, 'stores', waiterStore.id, 'printQueue', printId), payload)
+      await commitFirestoreWrite(
+        () => setDoc(doc(db, 'stores', waiterStore.id, 'printQueue', printId), payload),
+        { requireServerAck: true, graceMs: 10000 }
       );
     },
     [user, waiterStore, activeWaiterGrant]
@@ -2247,6 +2268,22 @@ function POSWorkspace() {
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+              {!isRetail && printQueueError && (
+                <div className="mb-4 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-4 py-3 flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs text-red-800 dark:text-red-200 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                    <span>{printQueueError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPrintQueueError(null)}
+                    className="rounded-lg p-1 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 cursor-pointer shrink-0"
+                    aria-label="Dismiss counter print warning"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               )}
               {!isRetail && pendingCounterPrintJobs.length > 0 && (

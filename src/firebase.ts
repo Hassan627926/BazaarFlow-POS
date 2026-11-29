@@ -10,6 +10,7 @@ import {
 } from 'firebase/auth';
 import {
   doc,
+  enableNetwork,
   type Firestore,
   getDocFromServer,
   getFirestore,
@@ -93,6 +94,12 @@ export function clearOfflineSyncError() {
   notifyOfflineSyncListeners();
 }
 
+export function markFirestoreOnline() {
+  if (!degradedOffline) return;
+  degradedOffline = false;
+  notifyOfflineSyncListeners();
+}
+
 export function reportCollectionPendingWrites(collectionKey: string, count: number) {
   const normalized = Math.max(0, count);
   if (normalized === 0) {
@@ -129,13 +136,19 @@ if (typeof window !== 'undefined') {
 
   window.addEventListener('online', () => {
     degradedOffline = false;
+    lastSyncError = null;
     notifyOfflineSyncListeners();
+    void enableNetwork(db).catch(() => {
+      // Ignore network re-enable errors
+    });
   });
 }
 
 /**
  * Runs a Firestore write/batch commit in an offline-first way:
- * - Online: waits up to `graceMs` (default 1800ms) so fast server rejections still surface immediately.
+ * - Online: waits up to `graceMs` (default 3500ms) so normal server writes complete directly and fast
+ *   rejections still surface immediately.
+ * - `requireServerAck`: awaits real Firestore server confirmation (for remote Counter printing).
  * - Offline (or stalled WAN during load shedding): returns `{ queuedOffline: true }` once queued in
  *   IndexedDB so billing, thermal receipts, KOTs, and stock deductions never freeze.
  */
@@ -143,15 +156,48 @@ export async function commitFirestoreWrite(
   commitFn: () => Promise<void>,
   options?: {
     graceMs?: number;
+    requireServerAck?: boolean;
     onLateError?: (err: unknown) => void;
   }
 ): Promise<OfflineCommitResult> {
   const isBrowserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+
+  if (options?.requireServerAck) {
+    if (isBrowserOffline) {
+      throw new Error('No internet connection. Connect to Wi-Fi or mobile data to send to Counter Printer.');
+    }
+    const ackTimeoutMs = options.graceMs ?? 10000;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        commitFn().then(() => {
+          degradedOffline = false;
+          lastSyncError = null;
+          notifyOfflineSyncListeners();
+        }),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(() => {
+            reject(
+              new Error(
+                'Counter printer sync timed out. Please check your internet connection and Firebase rules.'
+              )
+            );
+          }, ackTimeoutMs);
+        }),
+      ]);
+      return { queuedOffline: false };
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
+  }
+
   const timeoutMs = isBrowserOffline
     ? 80
     : degradedOffline
-    ? Math.min(options?.graceMs ?? 300, 300)
-    : options?.graceMs ?? 750;
+    ? Math.min(options?.graceMs ?? 1200, 1200)
+    : options?.graceMs ?? 3500;
 
   let settled = false;
   let queuedAsOffline = false;

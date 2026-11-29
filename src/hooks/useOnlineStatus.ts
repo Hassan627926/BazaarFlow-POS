@@ -39,7 +39,7 @@ export function useOfflineSyncStatus() {
     });
   }, []);
 
-  const isEffectiveOnline = browserOnline && !syncState.isDegradedOffline;
+  const isEffectiveOnline = browserOnline;
 
   useEffect(() => {
     const prevPending = prevPendingRef.current;
