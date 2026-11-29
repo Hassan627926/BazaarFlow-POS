@@ -1,18 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import {
-  Ban,
-  CalendarPlus,
-  Check,
-  Copy,
-  Edit3,
-  Play,
-  Search,
-  ShieldCheck,
-  Sparkles,
-  Store,
-  UtensilsCrossed,
-  X,
-} from 'lucide-react';
+import { AlertTriangle, Ban, CalendarPlus, Check, Copy, Edit3, Play, Search, ShieldCheck, Sparkles, Store, UtensilsCrossed, X } from 'lucide-react';
 import {
   collection,
   doc,
@@ -22,7 +9,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type PlanTier,
@@ -72,6 +59,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
   const [bulkMigrating, setBulkMigrating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Plan Editor Modal state
   const [editingStore, setEditingStore] = useState<StoreConfig | null>(null);
@@ -177,8 +165,27 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
   }, [evaluatedStores, filter, search]);
 
   const showToast = (msg: string) => {
+    setActionError(null);
     setActionFeedback(msg);
     window.setTimeout(() => setActionFeedback((cur) => (cur === msg ? null : cur)), 3200);
+  };
+
+  const reportActionError = (err: unknown, contextLabel: string) => {
+    const rawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown Firestore error');
+    console.error(`SuperAdmin ${contextLabel} error:`, err);
+    const isPermError =
+      rawMsg.toLowerCase().includes('permission') ||
+      rawMsg.toLowerCase().includes('insufficient');
+    if (isPermError) {
+      const unverifiedPasswordSession = auth.currentUser?.emailVerified === false;
+      setActionError(
+        unverifiedPasswordSession
+          ? `Permission denied while ${contextLabel}: Your current Email/Password session has emailVerified=false. Either publish the updated firestore.rules in Firebase Console OR sign out and sign in with Google ("Continue with Google").`
+          : `Permission denied while ${contextLabel}. Make sure the latest firestore.rules are published in Firebase Console.`
+      );
+      return;
+    }
+    setActionError(`Failed while ${contextLabel}: ${rawMsg}`);
   };
 
   const handleCopyId = async (storeId: string) => {
@@ -193,6 +200,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
 
   const handleExtend30Days = async (store: StoreConfig) => {
     setBusyStoreId(store.id);
+    setActionError(null);
     const sub = evaluateStoreSubscription(store);
     const nowMs = Date.now();
     const baseMs = sub.expiresAtMs && sub.expiresAtMs > nowMs ? sub.expiresAtMs : nowMs;
@@ -224,7 +232,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
       });
       showToast(`${store.name} renewed +30 days (${preset.shortLabel}).`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}`);
+      reportActionError(err, `renewing ${store.name}`);
     } finally {
       setBusyStoreId(null);
     }
@@ -232,6 +240,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
 
   const handleStartTrial = async (store: StoreConfig) => {
     setBusyStoreId(store.id);
+    setActionError(null);
     const trialPreset = PLAN_PRESETS.trial;
     const nextExpiry = Timestamp.fromMillis(Date.now() + DEFAULT_TRIAL_DAYS * 86_400_000);
     try {
@@ -249,7 +258,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
       });
       showToast(`14-Day Trial started for ${store.name}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}`);
+      reportActionError(err, `starting trial for ${store.name}`);
     } finally {
       setBusyStoreId(null);
     }
@@ -262,6 +271,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
     if (legacyStores.length === 0) return;
 
     setBulkMigrating(true);
+    setActionError(null);
     const trialPreset = PLAN_PRESETS.trial;
     const nextExpiry = Timestamp.fromMillis(Date.now() + DEFAULT_TRIAL_DAYS * 86_400_000);
 
@@ -284,7 +294,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
       await batch.commit();
       showToast(`14-Day Free Trial assigned to ${legacyStores.length} legacy store(s).`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'stores');
+      reportActionError(err, 'migrating legacy stores to 14d trial');
     } finally {
       setBulkMigrating(false);
     }
@@ -292,6 +302,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
 
   const handleToggleSuspend = async (store: StoreConfig) => {
     setBusyStoreId(store.id);
+    setActionError(null);
     const sub = evaluateStoreSubscription(store);
     const nextSuspended = !sub.isSuspended;
     const nowMs = Date.now();
@@ -331,7 +342,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
         nextSuspended ? `${store.name} suspended.` : `${store.name} reactivated.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}`);
+      reportActionError(err, `${nextSuspended ? 'suspending' : 'reactivating'} ${store.name}`);
     } finally {
       setBusyStoreId(null);
     }
@@ -455,6 +466,25 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
           )}
         </div>
       </div>
+
+      {actionError && (
+        <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 p-3.5 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-red-800 dark:text-red-200 leading-relaxed">
+              {actionError}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="rounded-md p-1 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 cursor-pointer shrink-0"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">

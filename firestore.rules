@@ -28,7 +28,8 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isVerifiedEmailUser() && authEmailLower() == 'hassanashfaq6666@gmail.com';
+      return (isSignedIn() && request.auth.uid == 'LEyiOxfGFjRoafayBebmBAJsGqv1') ||
+        (isVerifiedEmailUser() && authEmailLower() == 'hassanashfaq6666@gmail.com');
     }
 
     function isValidId(id) {
