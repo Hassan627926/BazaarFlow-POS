@@ -45,6 +45,8 @@ import {
 } from './firebase';
 import {
   type AppTab,
+  BLUEPRINT_LIMITS,
+  type CounterPrintJob,
   type Customer,
   type Employee,
   type KotKitchenStatus,
@@ -62,6 +64,7 @@ import {
   formatSalePaymentLabel,
   generateSafeId,
   getTodayDateKey,
+  refreshApp,
   RESTAURANT_STARTER_PRODUCTS,
   RETAIL_STARTER_PRODUCTS,
 } from './utils/posHelpers';
@@ -155,6 +158,7 @@ function POSWorkspace() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [kotTickets, setKotTickets] = useState<KotTicket[]>([]);
+  const [counterPrintJobs, setCounterPrintJobs] = useState<CounterPrintJob[]>([]);
 
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('station') === 'kot') {
@@ -177,12 +181,20 @@ function POSWorkspace() {
     if (new URLSearchParams(window.location.search).get('station') === 'kot') return true;
     return window.sessionStorage.getItem('bazaarflow_kot_autoprint') === '1';
   });
+  const [counterAutoPrint, setCounterAutoPrint] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    const saved = window.localStorage.getItem('bazaarflow_counter_autoprint');
+    return saved === null ? true : saved === '1';
+  });
   const kotSoundEnabledRef = useRef(kotSoundEnabled);
   const kotHydratedRef = useRef(false);
   const seenPendingKotIdsRef = useRef<Set<string>>(new Set());
   const ownerReadyHydratedRef = useRef(false);
   const seenOwnerReadyKotIdsRef = useRef<Set<string>>(new Set());
   const autoDispatchedKotIdsRef = useRef<Set<string>>(new Set());
+  const counterPrintHydratedRef = useRef(false);
+  const seenPendingCounterPrintIdsRef = useRef<Set<string>>(new Set());
+  const autoDispatchedCounterPrintIdsRef = useRef<Set<string>>(new Set());
   const salesHydratedRef = useRef(false);
   const seenWaiterBillIdsRef = useRef<Set<string>>(new Set());
   const [recentWaiterBills, setRecentWaiterBills] = useState<Sale[]>([]);
@@ -221,6 +233,15 @@ function POSWorkspace() {
       autoDispatchedKotIdsRef.current.clear();
     }
   }, [kotAutoPrint]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('bazaarflow_counter_autoprint', counterAutoPrint ? '1' : '0');
+    }
+    if (!counterAutoPrint) {
+      autoDispatchedCounterPrintIdsRef.current.clear();
+    }
+  }, [counterAutoPrint]);
 
   // Waiter Mobile App access state
   const [preferWaiterMode, setPreferWaiterMode] = useState<boolean>(() => {
@@ -350,12 +371,16 @@ function POSWorkspace() {
         setCustomers([]);
         setEmployees([]);
         setKotTickets([]);
+        setCounterPrintJobs([]);
         setRecentWaiterBills([]);
         kotHydratedRef.current = false;
         seenPendingKotIdsRef.current.clear();
         ownerReadyHydratedRef.current = false;
         seenOwnerReadyKotIdsRef.current.clear();
         autoDispatchedKotIdsRef.current.clear();
+        counterPrintHydratedRef.current = false;
+        seenPendingCounterPrintIdsRef.current.clear();
+        autoDispatchedCounterPrintIdsRef.current.clear();
         salesHydratedRef.current = false;
         seenWaiterBillIdsRef.current.clear();
         setWaiterGrants([]);
@@ -934,7 +959,7 @@ function POSWorkspace() {
     };
   }, [user, activeStoreId, isStandaloneWaiterMode, salesNeededImmediately]);
 
-  // Subscribe to tables & kotQueue ONLY when active store is a restaurant
+  // Subscribe to tables, kotQueue & counter printQueue ONLY when active store is a restaurant
   useEffect(() => {
     if (
       !user ||
@@ -944,11 +969,15 @@ function POSWorkspace() {
     ) {
       setTableSessions([]);
       setKotTickets([]);
+      setCounterPrintJobs([]);
       kotHydratedRef.current = false;
       seenPendingKotIdsRef.current.clear();
       ownerReadyHydratedRef.current = false;
       seenOwnerReadyKotIdsRef.current.clear();
       autoDispatchedKotIdsRef.current.clear();
+      counterPrintHydratedRef.current = false;
+      seenPendingCounterPrintIdsRef.current.clear();
+      autoDispatchedCounterPrintIdsRef.current.clear();
       return;
     }
 
@@ -1041,11 +1070,54 @@ function POSWorkspace() {
       (err) => reportSnapshotError(err, OperationType.LIST, kotQueuePath)
     );
 
+    const printQueuePath = `stores/${activeStoreId}/printQueue`;
+    counterPrintHydratedRef.current = false;
+    seenPendingCounterPrintIdsRef.current.clear();
+    autoDispatchedCounterPrintIdsRef.current.clear();
+
+    const unsubPrintQueue = onSnapshot(
+      query(collection(db, printQueuePath), where('ownerId', '==', user.uid)),
+      (snap) => {
+        reportCollectionPendingWrites(
+          'printQueue',
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+        );
+        const list: CounterPrintJob[] = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CounterPrintJob, 'id'>),
+        }));
+        setCounterPrintJobs(list);
+
+        const pendingReqs = list.filter((p) => p.status === 'pending');
+        if (!counterPrintHydratedRef.current) {
+          pendingReqs.forEach((p) => seenPendingCounterPrintIdsRef.current.add(p.id));
+          counterPrintHydratedRef.current = true;
+        } else {
+          let hasNewRequest = false;
+          for (const p of pendingReqs) {
+            if (!seenPendingCounterPrintIdsRef.current.has(p.id)) {
+              seenPendingCounterPrintIdsRef.current.add(p.id);
+              hasNewRequest = true;
+            }
+          }
+          if (hasNewRequest && kotSoundEnabledRef.current) {
+            void playBillClearedChime();
+          }
+        }
+      },
+      () => {
+        // Non-blocking if printQueue rules are not published in Firebase Console yet
+        setCounterPrintJobs([]);
+      }
+    );
+
     return () => {
       reportCollectionPendingWrites('tables', 0);
       reportCollectionPendingWrites('kotQueue', 0);
+      reportCollectionPendingWrites('printQueue', 0);
       unsubTables();
       unsubKotQueue();
+      unsubPrintQueue();
     };
   }, [user, activeStoreId, isStandaloneWaiterMode, activeStoreBusinessType]);
 
@@ -1261,6 +1333,235 @@ function POSWorkspace() {
     setPrintJob(buildPrintJobFromKot(nextTicket, true));
   }, [kotAutoPrint, activeStore, isStandaloneWaiterMode, printJob, pendingKotTickets, buildPrintJobFromKot]);
 
+  const pendingCounterPrintJobs = useMemo(() => {
+    return counterPrintJobs
+      .filter((p) => p.status === 'pending')
+      .sort((a, b) => (a.createdAt?.toMillis?.() ?? 0) - (b.createdAt?.toMillis?.() ?? 0));
+  }, [counterPrintJobs]);
+
+  const buildPrintJobFromCounterQueue = useCallback(
+    (req: CounterPrintJob, autoPrint = false): PrintJob => {
+      const sale: Sale = {
+        id: req.id,
+        ownerId: req.ownerId,
+        storeId: req.storeId,
+        invoiceNumber: req.invoiceNumber,
+        dateKey: req.dateKey,
+        items: req.items,
+        itemCount: req.itemCount,
+        subtotal: req.subtotal,
+        discount: req.discount,
+        ...(typeof req.serviceChargeRate === 'number'
+          ? { serviceChargeRate: req.serviceChargeRate }
+          : {}),
+        ...(typeof req.serviceChargeAmount === 'number'
+          ? { serviceChargeAmount: req.serviceChargeAmount }
+          : {}),
+        ...(typeof req.deliveryFee === 'number' ? { deliveryFee: req.deliveryFee } : {}),
+        taxRate: req.taxRate,
+        taxAmount: req.taxAmount,
+        total: req.total,
+        totalCost: req.items.reduce((sum, i) => sum + i.costPrice * i.quantity, 0),
+        profit:
+          req.subtotal +
+          (req.serviceChargeAmount ?? 0) -
+          req.discount -
+          req.items.reduce((sum, i) => sum + i.costPrice * i.quantity, 0),
+        ...(typeof req.tokenNumber === 'number' ? { tokenNumber: req.tokenNumber } : {}),
+        paymentMethod: req.paymentMethod,
+        ...(req.paymentSplit ? { paymentSplit: req.paymentSplit } : {}),
+        amountTendered: req.amountTendered,
+        changeDue: req.changeDue,
+        orderType: req.orderType,
+        tableNumber: req.tableNumber,
+        customerName: req.customerName,
+        ...(req.customerPhone ? { customerPhone: req.customerPhone } : {}),
+        ...(req.customerAddress ? { customerAddress: req.customerAddress } : {}),
+        ...(req.employeeId ? { employeeId: req.employeeId } : {}),
+        ...(req.employeeName ? { employeeName: req.employeeName } : {}),
+        status: 'completed',
+        createdAt: req.createdAt ?? null,
+        updatedAt: req.updatedAt ?? null,
+      };
+      if (req.jobType === 'kot') {
+        return {
+          type: 'kot',
+          sale,
+          isAddOn: req.isAddOn,
+          isRevised: req.isRevised,
+          changeNotes: req.changeNotes,
+          kotId: req.kotId,
+          printQueueId: req.id,
+          autoPrint,
+          initialPaperWidth: req.paperWidth,
+        };
+      }
+      return {
+        type: 'receipt',
+        sale,
+        isProforma: req.isProforma,
+        printQueueId: req.id,
+        autoPrint,
+        initialPaperWidth: req.paperWidth,
+      };
+    },
+    []
+  );
+
+  const handleMarkCounterPrintDone = useCallback(
+    async (printQueueId: string) => {
+      if (!activeStoreId || !printQueueId) return;
+      try {
+        await commitFirestoreWrite(() =>
+          updateDoc(doc(db, 'stores', activeStoreId, 'printQueue', printQueueId), {
+            status: 'printed',
+            updatedAt: serverTimestamp(),
+          })
+        );
+      } catch {
+        // Non-blocking
+      }
+    },
+    [activeStoreId]
+  );
+
+  // Auto-open & trigger print on Main Admin Counter POS whenever Waiter sends a remote print job
+  useEffect(() => {
+    if (
+      !counterAutoPrint ||
+      !activeStore ||
+      activeStore.businessType !== 'restaurant' ||
+      isStandaloneWaiterMode ||
+      printJob
+    ) {
+      return;
+    }
+    const nextJob = pendingCounterPrintJobs.find(
+      (j) => !autoDispatchedCounterPrintIdsRef.current.has(j.id)
+    );
+    if (!nextJob) return;
+    autoDispatchedCounterPrintIdsRef.current.add(nextJob.id);
+    setPrintJob(buildPrintJobFromCounterQueue(nextJob, true));
+  }, [
+    counterAutoPrint,
+    activeStore,
+    isStandaloneWaiterMode,
+    printJob,
+    pendingCounterPrintJobs,
+    buildPrintJobFromCounterQueue,
+  ]);
+
+  const handleSendWaiterPrintToCounter = useCallback(
+    async (job: PrintJob, paperWidth: '80mm' | '58mm') => {
+      if (!user || !waiterStore || (job.type !== 'receipt' && job.type !== 'kot')) {
+        throw new Error('Waiter session is not connected to a restaurant store.');
+      }
+      const printId = generateSafeId('prt');
+      const s = job.sale;
+      const cleanDateKey = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(s.dateKey)
+        ? s.dateKey
+        : getTodayDateKey();
+      const safeItems = s.items.slice(0, BLUEPRINT_LIMITS.SALE_ITEMS_MAX);
+      if (safeItems.length === 0) {
+        throw new Error('Cannot send an empty bill to counter printer.');
+      }
+
+      const payload: Record<string, unknown> = {
+        ownerId: waiterStore.ownerId,
+        storeId: waiterStore.id,
+        jobType: job.type,
+        paperWidth,
+        invoiceNumber: String(s.invoiceNumber || `BILL-${Date.now()}`).slice(
+          0,
+          BLUEPRINT_LIMITS.INVOICE_MAX
+        ),
+        dateKey: cleanDateKey,
+        orderType: s.orderType || 'dine_in',
+        tableNumber: String(s.tableNumber ?? '').slice(0, BLUEPRINT_LIMITS.TABLE_MAX),
+        items: safeItems,
+        itemCount: Math.max(1, Number(s.itemCount) || 1),
+        subtotal: Math.max(0, Number(s.subtotal) || 0),
+        discount: Math.max(0, Number(s.discount) || 0),
+        taxRate: Math.max(0, Math.min(50, Number(s.taxRate) || 0)),
+        taxAmount: Math.max(0, Number(s.taxAmount) || 0),
+        total: Math.max(0, Number(s.total) || 0),
+        paymentMethod: s.paymentMethod || 'cash',
+        amountTendered: Math.max(0, Number(s.amountTendered) || 0),
+        changeDue: Math.max(0, Number(s.changeDue) || 0),
+        customerName: String(s.customerName ?? '').slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX),
+        requestedByUid: user.uid,
+        requestedByName: String(
+          activeWaiterGrant?.employeeName || user.displayName || 'Waiter'
+        ).slice(0, BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX),
+        source: 'waiter_mobile',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      if (job.type === 'receipt' && job.isProforma !== undefined) {
+        payload.isProforma = !!job.isProforma;
+      }
+      if (job.type === 'kot') {
+        if (job.isAddOn !== undefined) payload.isAddOn = !!job.isAddOn;
+        if (job.isRevised !== undefined) payload.isRevised = !!job.isRevised;
+        if (Array.isArray(job.changeNotes) && job.changeNotes.length > 0) {
+          payload.changeNotes = job.changeNotes.slice(0, 50).map((n) => String(n));
+        }
+        if (job.kotId) {
+          payload.kotId = String(job.kotId).slice(0, 128);
+        }
+      }
+      if (typeof s.tokenNumber === 'number' && s.tokenNumber >= 1) {
+        payload.tokenNumber = Math.min(BLUEPRINT_LIMITS.TOKEN_NUMBER_MAX, Math.round(s.tokenNumber));
+      }
+      if (typeof s.serviceChargeRate === 'number') {
+        payload.serviceChargeRate = Math.max(0, Math.min(30, s.serviceChargeRate));
+      }
+      if (typeof s.serviceChargeAmount === 'number') {
+        payload.serviceChargeAmount = Math.max(0, s.serviceChargeAmount);
+      }
+      if (typeof s.deliveryFee === 'number') {
+        payload.deliveryFee = Math.max(0, s.deliveryFee);
+      }
+      if (s.paymentSplit) {
+        const cleanSplit: Record<string, number> = {};
+        if (typeof s.paymentSplit.cash === 'number' && s.paymentSplit.cash >= 0) {
+          cleanSplit.cash = s.paymentSplit.cash;
+        }
+        if (typeof s.paymentSplit.card === 'number' && s.paymentSplit.card >= 0) {
+          cleanSplit.card = s.paymentSplit.card;
+        }
+        if (typeof s.paymentSplit.bank_qr === 'number' && s.paymentSplit.bank_qr >= 0) {
+          cleanSplit.bank_qr = s.paymentSplit.bank_qr;
+        }
+        if (Object.keys(cleanSplit).length > 0) {
+          payload.paymentSplit = cleanSplit;
+        }
+      }
+      if (s.customerPhone) {
+        payload.customerPhone = String(s.customerPhone).slice(0, BLUEPRINT_LIMITS.PHONE_MAX);
+      }
+      if (s.customerAddress) {
+        payload.customerAddress = String(s.customerAddress).slice(
+          0,
+          BLUEPRINT_LIMITS.CUSTOMER_ADDRESS_MAX
+        );
+      }
+      if (s.employeeId) {
+        payload.employeeId = String(s.employeeId).slice(0, 128);
+      }
+      if (s.employeeName) {
+        payload.employeeName = String(s.employeeName).slice(0, BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX);
+      }
+
+      await commitFirestoreWrite(() =>
+        setDoc(doc(db, 'stores', waiterStore.id, 'printQueue', printId), payload)
+      );
+    },
+    [user, waiterStore, activeWaiterGrant]
+  );
+
   const handleCreateStore = async (payload: NewStorePayload) => {
     if (!user) return;
     const storeId = generateSafeId('store');
@@ -1463,7 +1764,12 @@ function POSWorkspace() {
         )}
         {printJob && (
           <Suspense fallback={null}>
-            <PrintModal job={printJob} store={waiterStore} onClose={() => setPrintJob(null)} />
+            <PrintModal
+              job={printJob}
+              store={waiterStore}
+              onClose={() => setPrintJob(null)}
+              onSendToCounterPrint={handleSendWaiterPrintToCounter}
+            />
           </Suspense>
         )}
         <OfflineIndicator />
@@ -1553,27 +1859,32 @@ function POSWorkspace() {
     <div className="flex flex-col h-full min-h-0">
       {/* Brand Workspace Switcher */}
       <div className="p-4 border-b border-slate-200 dark:border-slate-800 relative shrink-0">
-        <button
-          type="button"
-          onClick={() => setStoreMenuOpen((v) => !v)}
-          className="w-full flex items-center justify-between gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs overflow-hidden shrink-0"
-              style={{ backgroundColor: activeStore?.primaryColor ?? '#0F766E' }}
-            >
-              {activeStore?.logoDataUrl ? (
-                <img
-                  src={activeStore.logoDataUrl}
-                  alt={activeStore.name}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-contain bg-white p-0.5"
-                />
-              ) : (
-                (activeStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
-              )}
-            </div>
+        <div className="w-full flex items-center justify-between gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2.5">
+          <button
+            type="button"
+            onClick={() => refreshApp()}
+            title="Refresh App"
+            aria-label="Refresh App"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs overflow-hidden shrink-0 cursor-pointer transition-transform hover:scale-105 active:scale-95 focus:outline-none focus:ring-2 focus:ring-slate-400/50"
+            style={{ backgroundColor: activeStore?.primaryColor ?? '#0F766E' }}
+          >
+            {activeStore?.logoDataUrl ? (
+              <img
+                src={activeStore.logoDataUrl}
+                alt={activeStore.name}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain bg-white p-0.5"
+              />
+            ) : (
+              (activeStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setStoreMenuOpen((v) => !v)}
+            className="flex-1 flex items-center justify-between gap-2 min-w-0 text-left rounded-md py-0.5 px-1 -my-0.5 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
+            aria-label="Switch brand or outlet"
+          >
             <div className="min-w-0">
               <div className="text-sm font-bold font-display text-slate-900 dark:text-slate-100 truncate">
                 {activeStore?.name ?? 'Select Store'}
@@ -1582,9 +1893,9 @@ function POSWorkspace() {
                 {activeStore?.businessType === 'restaurant' ? 'Restaurant Mode' : 'Retail Shop Mode'}
               </div>
             </div>
-          </div>
-          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-        </button>
+            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+          </button>
+        </div>
 
         {storeMenuOpen && (
           <div className="absolute left-4 right-4 top-[74px] z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1.5">
@@ -1765,6 +2076,25 @@ function POSWorkspace() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-1.5 sm:gap-2 text-sm min-w-0">
+              <button
+                type="button"
+                onClick={() => refreshApp()}
+                title="Refresh App"
+                aria-label="Refresh App"
+                className="lg:hidden w-7 h-7 rounded-md flex items-center justify-center text-white font-display font-bold text-[11px] overflow-hidden shrink-0 cursor-pointer active:scale-95 transition-transform"
+                style={{ backgroundColor: activeStore?.primaryColor ?? '#0F766E' }}
+              >
+                {activeStore?.logoDataUrl ? (
+                  <img
+                    src={activeStore.logoDataUrl}
+                    alt={activeStore.name}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-contain bg-white p-0.5"
+                  />
+                ) : (
+                  (activeStore?.name?.slice(0, 2).toUpperCase() ?? 'BF')
+                )}
+              </button>
               <span className="font-semibold font-display text-slate-900 dark:text-slate-100 truncate">
                 {activeStore?.name ?? 'BazaarFlow POS'}
               </span>
@@ -1911,6 +2241,64 @@ function POSWorkspace() {
                             setRecentWaiterBills((prev) => prev.filter((b) => b.id !== bill.id))
                           }
                           className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/60 dark:hover:bg-emerald-950/60 cursor-pointer"
+                        >
+                          <span>Done</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!isRetail && pendingCounterPrintJobs.length > 0 && (
+                <div className="mb-4 space-y-2">
+                  {pendingCounterPrintJobs.slice(0, 3).map((req) => (
+                    <div
+                      key={req.id}
+                      className="rounded-xl border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
+                          <Printer className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-sky-950 dark:text-sky-100">
+                            Counter Print Request from Waiter ({req.requestedByName || 'Waiter'})
+                          </div>
+                          <div className="text-xs text-sky-800 dark:text-sky-300 truncate">
+                            {req.tableNumber ? `Table ${req.tableNumber}` : 'Order'} ·{' '}
+                            {req.jobType === 'kot'
+                              ? 'Kitchen KOT'
+                              : req.isProforma
+                              ? 'Customer Bill (Unpaid)'
+                              : 'Paid Receipt'}{' '}
+                            · {req.invoiceNumber} · {req.paperWidth}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setCounterAutoPrint((v) => !v)}
+                          className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                            counterAutoPrint
+                              ? 'border-sky-400 bg-sky-600 text-white'
+                              : 'border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-sky-900 dark:text-sky-200'
+                          }`}
+                        >
+                          Auto-Print: {counterAutoPrint ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPrintJob(buildPrintJobFromCounterQueue(req, true))}
+                          className="inline-flex items-center gap-1.5 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Print Now</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkCounterPrintDone(req.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-sky-900 dark:text-sky-200 hover:bg-sky-100/60 dark:hover:bg-sky-950/60 cursor-pointer"
                         >
                           <span>Done</span>
                         </button>
@@ -2101,6 +2489,7 @@ function POSWorkspace() {
             store={activeStore}
             onClose={() => setPrintJob(null)}
             onMarkKotPrinted={(kotId) => void handleMarkKotPrinted(kotId)}
+            onMarkCounterPrintDone={(printQueueId) => void handleMarkCounterPrintDone(printQueueId)}
           />
         </Suspense>
       )}

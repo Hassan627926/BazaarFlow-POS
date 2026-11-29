@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { auth, googleProvider } from '../firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { refreshApp } from '../utils/posHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthScreenProps {
@@ -327,9 +328,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
       <header className="w-full border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
         <div className="mx-auto max-w-6xl flex items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 py-3.5 sm:py-4">
-          <div className="text-base sm:text-lg font-bold tracking-tight font-display text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+          <button
+            type="button"
+            onClick={() => refreshApp()}
+            title="Refresh App"
+            aria-label="Refresh App"
+            className="text-base sm:text-lg font-bold tracking-tight font-display text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer hover:opacity-80 active:scale-[0.98] transition-all"
+          >
             BazaarFlow POS
-          </div>
+          </button>
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
             <a href="#retail-restaurant" className="hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0">
               Retail & Dining

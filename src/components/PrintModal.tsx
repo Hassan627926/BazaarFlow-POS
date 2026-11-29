@@ -16,6 +16,8 @@ interface PrintModalProps {
   store: StoreConfig;
   onClose: () => void;
   onMarkKotPrinted?: (kotId: string) => void;
+  onMarkCounterPrintDone?: (printQueueId: string) => void;
+  onSendToCounterPrint?: (job: PrintJob, paperWidth: '80mm' | '58mm') => Promise<void>;
 }
 
 function formatWhatsAppNumber(raw: string, currency: string): string {
@@ -127,6 +129,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   store,
   onClose,
   onMarkKotPrinted,
+  onMarkCounterPrintDone,
+  onSendToCounterPrint,
 }) => {
   const [paperWidth, setPaperWidth] = useState<'80mm' | '58mm'>('80mm');
   const [whatsappPhone, setWhatsappPhone] = useState<string>('');
@@ -134,10 +138,19 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [pdfNotice, setPdfNotice] = useState<{ filename: string; mode: 'shared' | 'downloaded' } | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [printBlockedNotice, setPrintBlockedNotice] = useState<string | null>(null);
+  const [counterPrintSending, setCounterPrintSending] = useState<boolean>(false);
+  const [counterPrintSent, setCounterPrintSent] = useState<boolean>(false);
+  const [counterPrintError, setCounterPrintError] = useState<string | null>(null);
   const autoPrintedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     setPrintBlockedNotice(null);
+    setCounterPrintSending(false);
+    setCounterPrintSent(false);
+    setCounterPrintError(null);
+    if (job && (job.type === 'receipt' || job.type === 'kot') && job.initialPaperWidth) {
+      setPaperWidth(job.initialPaperWidth);
+    }
     if (job && job.type === 'receipt') {
       setWhatsappPhone(job.sale.customerPhone || '');
       setPdfNotice(null);
@@ -145,43 +158,106 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     }
   }, [job]);
 
-  // Automatic print trigger for dedicated Counter/Kitchen KOT Auto-Print station
+  // Automatic print trigger for dedicated Counter/Kitchen Auto-Print & remote Waiter Counter Print requests
   useEffect(() => {
-    if (!job || job.type !== 'kot' || !job.autoPrint) {
+    const canAutoPrint =
+      !onSendToCounterPrint &&
+      job &&
+      (job.type === 'kot' || job.type === 'receipt') &&
+      job.autoPrint;
+
+    if (!canAutoPrint || !job || (job.type !== 'kot' && job.type !== 'receipt')) {
       autoPrintedKeyRef.current = null;
       return;
     }
-    const key = job.kotId || job.sale.id;
+
+    const key =
+      job.printQueueId || (job.type === 'kot' ? job.kotId : undefined) || job.sale.id;
     if (autoPrintedKeyRef.current === key) return;
     autoPrintedKeyRef.current = key;
 
-    const handleAfterPrint = () => {
-      if (job.kotId && onMarkKotPrinted) {
+    let beforePrintFired = false;
+    const markDone = () => {
+      if (job.type === 'kot' && job.kotId && onMarkKotPrinted) {
         onMarkKotPrinted(job.kotId);
       }
+      if (job.printQueueId && onMarkCounterPrintDone) {
+        onMarkCounterPrintDone(job.printQueueId);
+      }
+    };
+
+    const handleBeforePrint = () => {
+      beforePrintFired = true;
+      markDone();
+    };
+
+    const handleAfterPrint = () => {
+      markDone();
       onClose();
     };
 
+    window.addEventListener('beforeprint', handleBeforePrint);
     window.addEventListener('afterprint', handleAfterPrint);
+
+    let fallbackNoticeTimer: number | null = null;
     const timer = window.setTimeout(() => {
-      if (job.kotId && onMarkKotPrinted) {
-        onMarkKotPrinted(job.kotId);
+      try {
+        window.print();
+      } catch {
+        // Handled by beforePrintFired check below
       }
-      window.print();
+      fallbackNoticeTimer = window.setTimeout(() => {
+        if (!beforePrintFired) {
+          setPrintBlockedNotice(
+            'Waiter print request ready — click the Print button above to send it to your counter printer.'
+          );
+        }
+      }, 450);
     }, 240);
 
     return () => {
       window.clearTimeout(timer);
+      if (fallbackNoticeTimer !== null) {
+        window.clearTimeout(fallbackNoticeTimer);
+      }
+      window.removeEventListener('beforeprint', handleBeforePrint);
       window.removeEventListener('afterprint', handleAfterPrint);
     };
-  }, [job, onClose, onMarkKotPrinted]);
+  }, [job, onClose, onMarkKotPrinted, onMarkCounterPrintDone, onSendToCounterPrint]);
 
   if (!job) return null;
 
+  const isRemoteCounterPrint = Boolean(
+    onSendToCounterPrint && (job.type === 'receipt' || job.type === 'kot')
+  );
+
   const handlePrint = async () => {
     setPrintBlockedNotice(null);
+    setCounterPrintError(null);
+
+    if (isRemoteCounterPrint && onSendToCounterPrint) {
+      setCounterPrintSending(true);
+      try {
+        await onSendToCounterPrint(job, paperWidth);
+        setCounterPrintSent(true);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+        setCounterPrintError(
+          rawMsg.toLowerCase().includes('permission')
+            ? 'Firestore permission denied: please publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.'
+            : rawMsg || 'Could not send print request to Main Admin Counter system.'
+        );
+      } finally {
+        setCounterPrintSending(false);
+      }
+      return;
+    }
+
     if (job.type === 'kot' && job.kotId && onMarkKotPrinted) {
       onMarkKotPrinted(job.kotId);
+    }
+    if ((job.type === 'receipt' || job.type === 'kot') && job.printQueueId && onMarkCounterPrintDone) {
+      onMarkCounterPrintDone(job.printQueueId);
     }
 
     let printEventFired = false;
@@ -907,13 +983,21 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={pdfBusy}
+              disabled={pdfBusy || counterPrintSending}
               onClick={() => void handlePrint()}
               className="inline-flex items-center gap-2 rounded-lg brand-bg px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
             >
               <Printer className="w-4 h-4" />
               <span>
-                {job.type === 'kot'
+                {isRemoteCounterPrint
+                  ? counterPrintSending
+                    ? 'Sending to Counter...'
+                    : counterPrintSent
+                    ? 'Sent to Counter ✓'
+                    : job.type === 'kot'
+                    ? 'Print KOT (Counter)'
+                    : 'Print Bill (Counter)'
+                  : job.type === 'kot'
                   ? 'Print KOT'
                   : job.type === 'receipt'
                   ? 'Print Bill'
@@ -932,6 +1016,18 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             </button>
           </div>
         </div>
+
+        {counterPrintSent && (
+          <div className="border-b border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-5 py-2.5 text-xs font-medium text-emerald-900 dark:text-emerald-200 no-print">
+            Sent to Main Admin Counter System! The bill will print automatically on the counter printer.
+          </div>
+        )}
+
+        {counterPrintError && (
+          <div className="border-b border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-5 py-2.5 text-xs font-medium text-red-700 dark:text-red-300 no-print">
+            {counterPrintError}
+          </div>
+        )}
 
         {printBlockedNotice && (
           <div className="border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200 no-print">

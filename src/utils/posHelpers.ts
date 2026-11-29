@@ -482,3 +482,15 @@ export const RESTAURANT_STARTER_PRODUCTS: StarterProductTemplate[] = [
   { name: 'Fresh Mint Margarita', sku: 'DRK-001', barcode: '', category: 'Drinks', costPrice: 80, sellingPrice: 260, stock: 0, minStock: 0, unit: 'glass', trackStock: false },
   { name: 'Karak Doodh Patti Chai', sku: 'DRK-002', barcode: '', category: 'Drinks', costPrice: 45, sellingPrice: 160, stock: 0, minStock: 0, unit: 'cup', trackStock: false },
 ];
+
+export function refreshApp(): void {
+  if (typeof window === 'undefined') return;
+  const hasSw =
+    typeof navigator !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    Boolean(navigator.serviceWorker.controller);
+  if (typeof navigator !== 'undefined' && !navigator.onLine && !hasSw) {
+    return;
+  }
+  window.location.reload();
+}

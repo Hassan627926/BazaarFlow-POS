@@ -57,6 +57,7 @@ import {
   getTodayDateKey,
   isProductStockTracked,
   KITCHEN_QUICK_NOTES,
+  refreshApp,
 } from '../utils/posHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -3530,8 +3531,12 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
       <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs px-3 sm:px-4 py-3 no-print">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs overflow-hidden shrink-0"
+            <button
+              type="button"
+              onClick={() => refreshApp()}
+              title="Refresh App"
+              aria-label="Refresh App"
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs overflow-hidden shrink-0 cursor-pointer transition-transform hover:scale-105 active:scale-95 focus:outline-none focus:ring-2 focus:ring-slate-400/50"
               style={{ backgroundColor: store.primaryColor || '#0F766E' }}
             >
               {store.logoDataUrl ? (
@@ -3544,7 +3549,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
               ) : (
                 <UtensilsCrossed className="w-4 h-4" />
               )}
-            </div>
+            </button>
             <div className="min-w-0">
               <div className="text-sm font-bold font-display text-slate-900 dark:text-slate-100 truncate">
                 {store.name}

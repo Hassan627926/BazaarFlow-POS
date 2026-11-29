@@ -268,6 +268,49 @@ export interface KotTicket {
   updatedAt?: Timestamp | null;
 }
 
+export interface CounterPrintJob {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  jobType: 'receipt' | 'kot';
+  paperWidth: '80mm' | '58mm';
+  isProforma?: boolean;
+  isAddOn?: boolean;
+  isRevised?: boolean;
+  changeNotes?: string[];
+  kotId?: string;
+  invoiceNumber: string;
+  dateKey: string;
+  orderType: OrderType;
+  tableNumber: string;
+  tokenNumber?: number;
+  items: SaleItem[];
+  itemCount: number;
+  subtotal: number;
+  discount: number;
+  serviceChargeRate?: number;
+  serviceChargeAmount?: number;
+  deliveryFee?: number;
+  taxRate: number;
+  taxAmount: number;
+  total: number;
+  paymentMethod: PaymentMethod;
+  paymentSplit?: PaymentSplit;
+  amountTendered: number;
+  changeDue: number;
+  customerName: string;
+  customerPhone?: string;
+  customerAddress?: string;
+  employeeId?: string;
+  employeeName?: string;
+  requestedByUid: string;
+  requestedByName: string;
+  source: 'waiter_mobile' | 'counter';
+  status: 'pending' | 'printed';
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
 export interface CartItem {
   lineKey: string;
   product: Product;
@@ -282,7 +325,14 @@ export interface BarcodeLabelPrintItem {
 }
 
 export type PrintJob =
-  | { type: 'receipt'; sale: Sale; isProforma?: boolean }
+  | {
+      type: 'receipt';
+      sale: Sale;
+      isProforma?: boolean;
+      printQueueId?: string;
+      autoPrint?: boolean;
+      initialPaperWidth?: '80mm' | '58mm';
+    }
   | {
       type: 'kot';
       sale: Sale;
@@ -290,7 +340,9 @@ export type PrintJob =
       isRevised?: boolean;
       changeNotes?: string[];
       kotId?: string;
+      printQueueId?: string;
       autoPrint?: boolean;
+      initialPaperWidth?: '80mm' | '58mm';
     }
   | { type: 'barcodes'; labels: BarcodeLabelPrintItem[] }
   | { type: 'daily_report'; dateKey: string; sales: Sale[]; products: Product[] };

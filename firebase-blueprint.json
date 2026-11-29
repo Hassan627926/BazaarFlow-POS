@@ -426,6 +426,79 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CounterPrintJob": {
+      "title": "CounterPrintJob",
+      "description": "Real-time counter print request queued by a Waiter on mobile so the Main Admin Counter POS prints customer bills or KOTs on the counter printer.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobType": { "type": "string", "enum": ["receipt", "kot"] },
+        "paperWidth": { "type": "string", "enum": ["80mm", "58mm"] },
+        "isProforma": { "type": "boolean" },
+        "isAddOn": { "type": "boolean" },
+        "isRevised": { "type": "boolean" },
+        "changeNotes": { "type": "array" },
+        "kotId": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "orderType": { "type": "string", "enum": ["retail", "dine_in", "takeaway", "delivery"] },
+        "tableNumber": { "type": "string", "maxLength": 20 },
+        "tokenNumber": { "type": "number" },
+        "items": { "type": "array" },
+        "itemCount": { "type": "number" },
+        "subtotal": { "type": "number" },
+        "discount": { "type": "number" },
+        "serviceChargeRate": { "type": "number" },
+        "serviceChargeAmount": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "taxRate": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "total": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "bank_qr", "split"] },
+        "paymentSplit": { "type": "object" },
+        "amountTendered": { "type": "number" },
+        "changeDue": { "type": "number" },
+        "customerName": { "type": "string", "maxLength": 80 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "customerAddress": { "type": "string", "maxLength": 220 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 80 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 80 },
+        "source": { "type": "string", "enum": ["waiter_mobile", "counter"] },
+        "status": { "type": "string", "enum": ["pending", "printed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "jobType",
+        "paperWidth",
+        "invoiceNumber",
+        "dateKey",
+        "orderType",
+        "tableNumber",
+        "items",
+        "itemCount",
+        "subtotal",
+        "discount",
+        "taxRate",
+        "taxAmount",
+        "total",
+        "paymentMethod",
+        "amountTendered",
+        "changeDue",
+        "customerName",
+        "requestedByUid",
+        "requestedByName",
+        "source",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -468,6 +541,10 @@
     "/stores/{storeId}/kotQueue/{kotId}": {
       "schema": { "$ref": "#/entities/KotTicket" },
       "description": "Real-time cloud KOT print queue syncing mobile waiter orders directly to Counter/Kitchen thermal printers."
+    },
+    "/stores/{storeId}/printQueue/{printId}": {
+      "schema": { "$ref": "#/entities/CounterPrintJob" },
+      "description": "Real-time counter print requests sent by Waiter Mobile devices for automatic printing via the Main Admin Counter system."
     }
   }
 }

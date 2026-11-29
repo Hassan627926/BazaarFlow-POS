@@ -412,6 +412,73 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidCounterPrintJob(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'jobType', 'paperWidth', 'invoiceNumber', 'dateKey',
+          'orderType', 'tableNumber', 'items', 'itemCount', 'subtotal', 'discount',
+          'taxRate', 'taxAmount', 'total', 'paymentMethod', 'amountTendered', 'changeDue',
+          'customerName', 'requestedByUid', 'requestedByName', 'source', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'jobType', 'paperWidth', 'isProforma', 'isAddOn',
+          'isRevised', 'changeNotes', 'kotId', 'invoiceNumber', 'dateKey',
+          'orderType', 'tableNumber', 'tokenNumber', 'items', 'itemCount',
+          'subtotal', 'discount', 'serviceChargeRate', 'serviceChargeAmount',
+          'deliveryFee', 'taxRate', 'taxAmount', 'total', 'paymentMethod',
+          'paymentSplit', 'amountTendered', 'changeDue', 'customerName',
+          'customerPhone', 'customerAddress', 'employeeId', 'employeeName',
+          'requestedByUid', 'requestedByName', 'source', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.jobType in ['receipt', 'kot'] &&
+        data.paperWidth in ['80mm', '58mm'] &&
+        (!('isProforma' in data) || data.isProforma is bool) &&
+        (!('isAddOn' in data) || data.isAddOn is bool) &&
+        (!('isRevised' in data) || data.isRevised is bool) &&
+        (!('changeNotes' in data) || (data.changeNotes is list && data.changeNotes.size() <= 50 && (data.changeNotes.size() == 0 || data.changeNotes[0] is string))) &&
+        (!('kotId' in data) || (data.kotId is string && data.kotId.size() <= 128)) &&
+        data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40 &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.orderType in ['retail', 'dine_in', 'takeaway', 'delivery'] &&
+        data.tableNumber is string && data.tableNumber.size() <= 20 &&
+        (!('tokenNumber' in data) || (data.tokenNumber is number && data.tokenNumber >= 1 && data.tokenNumber <= 99999)) &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0] is map &&
+        data.itemCount is number && data.itemCount >= 1 && data.itemCount <= 10000 &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.discount is number && data.discount >= 0 && data.discount <= 100000000 &&
+        (!('serviceChargeRate' in data) || (data.serviceChargeRate is number && data.serviceChargeRate >= 0 && data.serviceChargeRate <= 30)) &&
+        (!('serviceChargeAmount' in data) || (data.serviceChargeAmount is number && data.serviceChargeAmount >= 0 && data.serviceChargeAmount <= 10000000)) &&
+        (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 1000000)) &&
+        data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50 &&
+        data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
+        data.total is number && data.total >= 0 && data.total <= 100000000 &&
+        data.paymentMethod in ['cash', 'card', 'bank_qr', 'split'] &&
+        (!('paymentSplit' in data) || (
+          data.paymentSplit is map &&
+          data.paymentSplit.keys().hasOnly(['cash', 'card', 'bank_qr']) &&
+          (!('cash' in data.paymentSplit) || (data.paymentSplit.cash is number && data.paymentSplit.cash >= 0 && data.paymentSplit.cash <= 100000000)) &&
+          (!('card' in data.paymentSplit) || (data.paymentSplit.card is number && data.paymentSplit.card >= 0 && data.paymentSplit.card <= 100000000)) &&
+          (!('bank_qr' in data.paymentSplit) || (data.paymentSplit.bank_qr is number && data.paymentSplit.bank_qr >= 0 && data.paymentSplit.bank_qr <= 100000000))
+        )) &&
+        data.amountTendered is number && data.amountTendered >= 0 && data.amountTendered <= 100000000 &&
+        data.changeDue is number && data.changeDue >= 0 && data.changeDue <= 100000000 &&
+        data.customerName is string && data.customerName.size() <= 80 &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
+        (!('customerAddress' in data) || (data.customerAddress is string && data.customerAddress.size() <= 220)) &&
+        (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128)) &&
+        (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
+        isValidId(data.requestedByUid) &&
+        data.requestedByName is string && data.requestedByName.size() <= 80 &&
+        data.source in ['waiter_mobile', 'counter'] &&
+        data.status in ['pending', 'printed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ── /waiterAccess/{accessId} ────────────────────────────────────────────
     // Owner manages mobile waiter grants; waiter can only read their own grant
     match /waiterAccess/{accessId} {
@@ -924,6 +991,60 @@ service cloud.firestore {
         allow delete: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(kotId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+      }
+
+      // ── /stores/{storeId}/printQueue/{printId} ──────────────────────────────
+      // Waiter Mobile -> Main Admin Counter Printer remote print queue
+      match /printQueue/{printId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(printId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveWaiter(storeId))
+          );
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(printId) &&
+          isValidCounterPrintJob(incoming(), storeId) &&
+          incoming().status == 'pending' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            (
+              incoming().ownerId == request.auth.uid &&
+              isStoreOwner(storeId)
+            ) ||
+            (
+              isActiveWaiter(storeId) &&
+              isRestaurantStore(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId) &&
+              incoming().source == 'waiter_mobile' &&
+              incoming().requestedByUid == request.auth.uid
+            )
+          );
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(printId) &&
+          isValidCounterPrintJob(incoming(), storeId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId) &&
+          existing().status == 'pending' &&
+          incoming().status == 'printed' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+        allow delete: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(printId) &&
           existing().ownerId == request.auth.uid &&
           isStoreOwner(storeId);
       }
