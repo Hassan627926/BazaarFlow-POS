@@ -47,6 +47,11 @@ import {
   type WaiterAccess,
 } from '../types';
 import {
+  getStoreFbrEnvironment,
+  isStoreFbrReady,
+  reportSaleToFbrAndSyncFirestore,
+} from '../utils/fbrClient';
+import {
   computeSplitPaymentSettlement,
   formatDishNameWithVariant,
   formatMoney,
@@ -636,6 +641,12 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
       employeeName: empName,
       settledBy: settledBySource,
       status: 'completed' as const,
+      ...(isStoreFbrReady(store)
+        ? {
+            fbrStatus: 'pending' as const,
+            fbrEnvironment: getStoreFbrEnvironment(store),
+          }
+        : {}),
     };
 
     try {
@@ -669,12 +680,24 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         }
       }
 
-      const receiptSale: Sale = {
+      let receiptSale: Sale = {
         id: saleId,
         ...saleRecord,
         createdAt: null,
         updatedAt: null,
       };
+      if (isStoreFbrReady(store)) {
+        const fbrSyncPromise = reportSaleToFbrAndSyncFirestore({
+          store,
+          sale: receiptSale,
+        }).then((patch) => {
+          receiptSale = { ...receiptSale, ...patch };
+        });
+        await Promise.race([
+          fbrSyncPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
+      }
       const clearedTableNum = selectedTable;
       setBillModalOpen(false);
       closeTable();

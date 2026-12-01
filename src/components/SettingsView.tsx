@@ -8,6 +8,7 @@ import {
   Monitor,
   Moon,
   Printer,
+  ReceiptText,
   RotateCcw,
   ShieldCheck,
   Smartphone,
@@ -19,7 +20,7 @@ import {
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { BLUEPRINT_LIMITS, type StoreConfig } from '../types';
+import { BLUEPRINT_LIMITS, type FbrEnvironment, type StoreConfig } from '../types';
 import {
   exportStoreBackupJson,
   parseBackupFileText,
@@ -27,6 +28,7 @@ import {
   type ParsedBackupSummary,
   type RestoreBackupResult,
 } from '../utils/backupRestore';
+import { testFbrConnection } from '../utils/fbrClient';
 import { compressLogoImage, CURRENCY_OPTIONS, THEME_PRESETS } from '../utils/posHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -67,6 +69,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [address, setAddress] = useState(store.address);
   const [phone, setPhone] = useState(store.phone);
   const [receiptFooter, setReceiptFooter] = useState(store.receiptFooter);
+  const [fbrEnabled, setFbrEnabled] = useState(Boolean(store.fbrEnabled));
+  const [fbrEnvironment, setFbrEnvironment] = useState<FbrEnvironment>(
+    store.fbrEnvironment === 'production' ? 'production' : 'sandbox'
+  );
+  const [fbrPosId, setFbrPosId] = useState(store.fbrPosId ?? '');
+  const [fbrNtn, setFbrNtn] = useState(store.fbrNtn ?? '');
+  const [fbrStrn, setFbrStrn] = useState(store.fbrStrn ?? '');
+  const [fbrBranchCode, setFbrBranchCode] = useState(store.fbrBranchCode ?? '');
+  const [testingFbr, setTestingFbr] = useState(false);
+  const [fbrTestNotice, setFbrTestNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -94,6 +106,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setAddress(store.address);
     setPhone(store.phone);
     setReceiptFooter(store.receiptFooter);
+    setFbrEnabled(Boolean(store.fbrEnabled));
+    setFbrEnvironment(store.fbrEnvironment === 'production' ? 'production' : 'sandbox');
+    setFbrPosId(store.fbrPosId ?? '');
+    setFbrNtn(store.fbrNtn ?? '');
+    setFbrStrn(store.fbrStrn ?? '');
+    setFbrBranchCode(store.fbrBranchCode ?? '');
   }, [store]);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -158,6 +176,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
+    const cleanFbrPosId = fbrPosId.trim().slice(0, BLUEPRINT_LIMITS.FBR_POS_ID_MAX);
+    if (fbrEnabled && !cleanFbrPosId) {
+      setError('FBR POSID is required when FBR Digital Invoicing is enabled.');
+      return;
+    }
+    if (cleanFbrPosId && !BLUEPRINT_LIMITS.ID_REGEX.test(cleanFbrPosId)) {
+      setError('FBR POSID may only contain letters, numbers, hyphens, or underscores.');
+      return;
+    }
+
     setSaving(true);
     setError(null);
     setSavedNotice(false);
@@ -174,6 +202,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         address: address.trim().slice(0, BLUEPRINT_LIMITS.ADDRESS_MAX),
         phone: phone.trim().slice(0, BLUEPRINT_LIMITS.PHONE_MAX),
         receiptFooter: receiptFooter.trim().slice(0, BLUEPRINT_LIMITS.RECEIPT_FOOTER_MAX),
+        fbrEnabled,
+        fbrEnvironment,
+        fbrPosId: cleanFbrPosId,
+        fbrNtn: fbrNtn.trim().slice(0, BLUEPRINT_LIMITS.FBR_NTN_MAX),
+        fbrStrn: fbrStrn.trim().slice(0, BLUEPRINT_LIMITS.FBR_STRN_MAX),
+        fbrBranchCode: fbrBranchCode.trim().slice(0, BLUEPRINT_LIMITS.FBR_BRANCH_MAX),
         updatedAt: serverTimestamp(),
       };
       if (store.businessType === 'restaurant') {
@@ -187,6 +221,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestFbrConnection = async () => {
+    const cleanPosId = fbrPosId.trim().slice(0, BLUEPRINT_LIMITS.FBR_POS_ID_MAX);
+    if (!cleanPosId) {
+      setFbrTestNotice({
+        ok: false,
+        text: 'Enter your FBR POSID first (e.g. 900101 for Sandbox testing).',
+      });
+      return;
+    }
+    setTestingFbr(true);
+    setFbrTestNotice(null);
+    try {
+      const res = await testFbrConnection({
+        environment: fbrEnvironment,
+        posId: cleanPosId,
+      });
+      setFbrTestNotice({
+        ok: res.ok,
+        text:
+          res.message ||
+          res.error ||
+          (res.ok ? 'FBR IMS connection verified.' : 'FBR check failed.'),
+      });
+    } catch (err) {
+      setFbrTestNotice({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach POS backend API to verify FBR readiness.',
+      });
+    } finally {
+      setTestingFbr(false);
     }
   };
 
@@ -470,6 +540,141 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
 
+        {/* FBR Digital Invoicing (IMS - Pakistan) */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold font-display text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ReceiptText className="w-4 h-4 brand-text" />
+                <span>FBR Digital Invoicing (IMS)</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Automatically fiscalize completed POS bills through the backend server and print official FBR Invoice Numbers &amp; QR Codes on receipts and PDFs.
+              </p>
+            </div>
+
+            <label className="inline-flex items-center gap-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={fbrEnabled}
+                onChange={(e) => {
+                  setFbrEnabled(e.target.checked);
+                  setFbrTestNotice(null);
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {fbrEnabled ? 'FBR Enabled' : 'Enable FBR'}
+              </span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                FBR Environment
+              </label>
+              <select
+                value={fbrEnvironment}
+                onChange={(e) => {
+                  setFbrEnvironment(e.target.value === 'production' ? 'production' : 'sandbox');
+                  setFbrTestNotice(null);
+                }}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100"
+              >
+                <option value="sandbox">Sandbox / Testing (Simulated or PRAL Test)</option>
+                <option value="production">Production (Live FBR IMS)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                FBR POSID {fbrEnabled ? '*' : '(Optional)'}
+              </label>
+              <input
+                type="text"
+                maxLength={BLUEPRINT_LIMITS.FBR_POS_ID_MAX}
+                value={fbrPosId}
+                onChange={(e) => {
+                  setFbrPosId(e.target.value);
+                  setFbrTestNotice(null);
+                }}
+                placeholder="e.g. 900101"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Business NTN / CNIC
+              </label>
+              <input
+                type="text"
+                maxLength={BLUEPRINT_LIMITS.FBR_NTN_MAX}
+                value={fbrNtn}
+                onChange={(e) => setFbrNtn(e.target.value)}
+                placeholder="e.g. 1234567-8"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                STRN (Sales Tax Reg #)
+              </label>
+              <input
+                type="text"
+                maxLength={BLUEPRINT_LIMITS.FBR_STRN_MAX}
+                value={fbrStrn}
+                onChange={(e) => setFbrStrn(e.target.value)}
+                placeholder="Optional STRN"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Branch / Counter Code
+              </label>
+              <input
+                type="text"
+                maxLength={BLUEPRINT_LIMITS.FBR_BRANCH_MAX}
+                value={fbrBranchCode}
+                onChange={(e) => setFbrBranchCode(e.target.value)}
+                placeholder="e.g. MAIN-01"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-end">
+              <button
+                type="button"
+                disabled={testingFbr}
+                onClick={() => void handleTestFbrConnection()}
+                className="w-full sm:w-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 cursor-pointer"
+              >
+                {testingFbr ? 'Checking Backend...' : 'Test FBR Readiness'}
+              </button>
+            </div>
+          </div>
+
+          {fbrTestNotice && (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                fbrTestNotice.ok
+                  ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {fbrTestNotice.text}
+            </div>
+          )}
+
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            Security note: Private FBR IMS Bearer tokens (<code className="font-mono">FBR_IMS_TOKEN</code>) stay strictly inside your backend server <code className="font-mono">.env</code> and are never saved in the browser or Firestore.
+          </p>
+        </section>
+
         {/* Color Theme Customization */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -608,6 +813,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="text-sm font-bold font-display">{name || 'Your Brand Name'}</div>
             {address && <div className="text-[11px] text-slate-600 mt-0.5">{address}</div>}
             {phone && <div className="text-[11px] text-slate-600">Tel: {phone}</div>}
+            {fbrEnabled && (fbrNtn || fbrPosId) && (
+              <div className="text-[10px] text-slate-600 mt-0.5">
+                {[fbrNtn ? `NTN: ${fbrNtn}` : '', fbrPosId ? `POSID: ${fbrPosId}` : '']
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            )}
             <div className="my-3 border-t border-dashed border-slate-300" />
             <div
               className="w-full rounded py-1.5 text-[11px] font-sans font-semibold text-white"
@@ -615,6 +827,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               Primary POS Action Button
             </div>
+            {fbrEnabled && (
+              <div className="mt-2.5 pt-2 border-t border-dashed border-slate-300 text-[10px] text-slate-600">
+                FBR {fbrEnvironment === 'sandbox' ? 'Sandbox' : 'POS'} Fiscal Invoice &amp; QR Enabled
+              </div>
+            )}
             <div className="mt-3 text-[10px] text-slate-500">
               {receiptFooter || 'Thank you for your business!'}
             </div>

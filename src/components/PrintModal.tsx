@@ -12,6 +12,7 @@ import type {
   Supplier,
   SupplierPayment,
 } from '../types';
+import { generateQrDataUrl } from '../utils/fbrClient';
 import {
   formatDailyToken,
   formatDateTime,
@@ -144,6 +145,14 @@ function buildWhatsAppReceiptText(sale: Sale, store: StoreConfig, isProforma = f
   } else {
     lines.push('_Payment Pending_');
   }
+  if (!isProforma && sale.fbrInvoiceNumber) {
+    lines.push('────────────────────');
+    lines.push(
+      `*FBR Invoice #:* ${sale.fbrInvoiceNumber}${
+        sale.fbrEnvironment === 'sandbox' ? ' (SANDBOX)' : ''
+      }`
+    );
+  }
   lines.push('────────────────────');
   lines.push(store.receiptFooter || 'Thank you for your business!');
   return lines.join('\n');
@@ -262,7 +271,31 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [counterPrintSending, setCounterPrintSending] = useState<boolean>(false);
   const [counterPrintSent, setCounterPrintSent] = useState<boolean>(false);
   const [counterPrintError, setCounterPrintError] = useState<string | null>(null);
+  const [fbrQrDataUrl, setFbrQrDataUrl] = useState<string>('');
   const autoPrintedKeyRef = useRef<string | null>(null);
+
+  const receiptQrText =
+    job && job.type === 'receipt' && !job.isProforma
+      ? job.sale.fbrQrData || job.sale.fbrInvoiceNumber || ''
+      : '';
+
+  useEffect(() => {
+    let active = true;
+    if (!receiptQrText) {
+      setFbrQrDataUrl('');
+      return;
+    }
+    void generateQrDataUrl(receiptQrText, 180)
+      .then((url) => {
+        if (active) setFbrQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setFbrQrDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [receiptQrText]);
 
   useEffect(() => {
     setPrintBlockedNotice(null);
@@ -591,6 +624,17 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           <div className="text-base font-bold font-display tracking-tight">{store.name}</div>
           {store.address && <div className="text-[11px] text-slate-600 mt-0.5">{store.address}</div>}
           {store.phone && <div className="text-[11px] text-slate-600">Tel: {store.phone}</div>}
+          {store.fbrEnabled && (store.fbrNtn || store.fbrStrn || store.fbrPosId) && (
+            <div className="text-[10px] text-slate-600 mt-0.5">
+              {[
+                store.fbrNtn ? `NTN: ${store.fbrNtn}` : '',
+                store.fbrStrn ? `STRN: ${store.fbrStrn}` : '',
+                store.fbrPosId ? `POSID: ${store.fbrPosId}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+          )}
           {isProforma && (
             <div className="mt-2 py-1 border-y border-slate-900 text-[11px] font-bold tracking-wider uppercase">
               CUSTOMER BILL (UNPAID)
@@ -814,6 +858,40 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             </div>
           )}
         </div>
+
+        {!isProforma &&
+          (sale.fbrInvoiceNumber ||
+            (store.fbrEnabled &&
+              (sale.fbrStatus === 'pending' || sale.fbrStatus === 'failed'))) && (
+            <div className="mt-3 border-t border-dashed border-slate-300 pt-3 text-center space-y-1.5">
+              {sale.fbrInvoiceNumber ? (
+                <>
+                  <div className="text-[10px] font-bold tracking-wide uppercase text-slate-900">
+                    {sale.fbrEnvironment === 'sandbox'
+                      ? 'FBR POS INVOICE (SANDBOX)'
+                      : 'FBR POS VERIFIED INVOICE'}
+                  </div>
+                  <div className="text-[11px] font-bold text-slate-950 break-all">
+                    {sale.fbrInvoiceNumber}
+                  </div>
+                  {fbrQrDataUrl && (
+                    <img
+                      src={fbrQrDataUrl}
+                      alt={`FBR QR ${sale.fbrInvoiceNumber}`}
+                      className="mx-auto w-24 h-24 object-contain"
+                    />
+                  )}
+                  <div className="text-[10px] text-slate-500">
+                    Verify via FBR Tax Asaan App
+                  </div>
+                </>
+              ) : (
+                <div className="text-[10px] font-semibold text-amber-700">
+                  FBR Fiscal Sync Pending (Saved in Retry Queue)
+                </div>
+              )}
+            </div>
+          )}
 
         <div className="mt-4 border-t border-dashed border-slate-300 pt-3 text-center text-[11px] text-slate-600">
           {store.receiptFooter || 'Thank you for your business!'}

@@ -55,6 +55,12 @@ export interface StoreBackupPayload {
     address: string;
     phone: string;
     receiptFooter: string;
+    fbrEnabled?: boolean;
+    fbrEnvironment?: 'sandbox' | 'production';
+    fbrPosId?: string;
+    fbrNtn?: string;
+    fbrStrn?: string;
+    fbrBranchCode?: string;
   };
   collections: Record<BackupCollectionName, SerializedDoc[]>;
 }
@@ -206,6 +212,27 @@ export async function exportStoreBackupJson(
       address: rawStore.address ?? store.address ?? '',
       phone: rawStore.phone ?? store.phone ?? '',
       receiptFooter: rawStore.receiptFooter ?? store.receiptFooter ?? '',
+      ...(typeof (rawStore.fbrEnabled ?? store.fbrEnabled) === 'boolean'
+        ? { fbrEnabled: Boolean(rawStore.fbrEnabled ?? store.fbrEnabled) }
+        : {}),
+      ...(rawStore.fbrEnvironment === 'production' || rawStore.fbrEnvironment === 'sandbox'
+        ? { fbrEnvironment: rawStore.fbrEnvironment }
+        : store.fbrEnvironment
+        ? { fbrEnvironment: store.fbrEnvironment }
+        : {}),
+      ...(typeof (rawStore.fbrPosId ?? store.fbrPosId) === 'string' && (rawStore.fbrPosId ?? store.fbrPosId)
+        ? { fbrPosId: String(rawStore.fbrPosId ?? store.fbrPosId) }
+        : {}),
+      ...(typeof (rawStore.fbrNtn ?? store.fbrNtn) === 'string' && (rawStore.fbrNtn ?? store.fbrNtn)
+        ? { fbrNtn: String(rawStore.fbrNtn ?? store.fbrNtn) }
+        : {}),
+      ...(typeof (rawStore.fbrStrn ?? store.fbrStrn) === 'string' && (rawStore.fbrStrn ?? store.fbrStrn)
+        ? { fbrStrn: String(rawStore.fbrStrn ?? store.fbrStrn) }
+        : {}),
+      ...(typeof (rawStore.fbrBranchCode ?? store.fbrBranchCode) === 'string' &&
+      (rawStore.fbrBranchCode ?? store.fbrBranchCode)
+        ? { fbrBranchCode: String(rawStore.fbrBranchCode ?? store.fbrBranchCode) }
+        : {}),
     },
     collections: collectionsData,
   };
@@ -343,6 +370,25 @@ export function parseBackupFileText(rawText: string): ParsedBackupSummary {
         typeof candidate.storeProfile?.receiptFooter === 'string'
           ? candidate.storeProfile.receiptFooter
           : '',
+      ...(typeof candidate.storeProfile?.fbrEnabled === 'boolean'
+        ? { fbrEnabled: candidate.storeProfile.fbrEnabled }
+        : {}),
+      ...(candidate.storeProfile?.fbrEnvironment === 'production' ||
+      candidate.storeProfile?.fbrEnvironment === 'sandbox'
+        ? { fbrEnvironment: candidate.storeProfile.fbrEnvironment }
+        : {}),
+      ...(typeof candidate.storeProfile?.fbrPosId === 'string'
+        ? { fbrPosId: candidate.storeProfile.fbrPosId }
+        : {}),
+      ...(typeof candidate.storeProfile?.fbrNtn === 'string'
+        ? { fbrNtn: candidate.storeProfile.fbrNtn }
+        : {}),
+      ...(typeof candidate.storeProfile?.fbrStrn === 'string'
+        ? { fbrStrn: candidate.storeProfile.fbrStrn }
+        : {}),
+      ...(typeof candidate.storeProfile?.fbrBranchCode === 'string'
+        ? { fbrBranchCode: candidate.storeProfile.fbrBranchCode }
+        : {}),
     },
     collections: normalizedCollections,
   };
@@ -401,6 +447,22 @@ export async function restoreStoreBackupJson(params: {
       address: clampStr(p.address, BLUEPRINT_LIMITS.ADDRESS_MAX),
       phone: clampStr(p.phone, BLUEPRINT_LIMITS.PHONE_MAX),
       receiptFooter: clampStr(p.receiptFooter, BLUEPRINT_LIMITS.RECEIPT_FOOTER_MAX),
+      ...(typeof p.fbrEnabled === 'boolean' ? { fbrEnabled: p.fbrEnabled } : {}),
+      ...(p.fbrEnvironment === 'production' || p.fbrEnvironment === 'sandbox'
+        ? { fbrEnvironment: p.fbrEnvironment }
+        : {}),
+      ...(typeof p.fbrPosId === 'string'
+        ? { fbrPosId: clampStr(p.fbrPosId, BLUEPRINT_LIMITS.FBR_POS_ID_MAX) }
+        : {}),
+      ...(typeof p.fbrNtn === 'string'
+        ? { fbrNtn: clampStr(p.fbrNtn, BLUEPRINT_LIMITS.FBR_NTN_MAX) }
+        : {}),
+      ...(typeof p.fbrStrn === 'string'
+        ? { fbrStrn: clampStr(p.fbrStrn, BLUEPRINT_LIMITS.FBR_STRN_MAX) }
+        : {}),
+      ...(typeof p.fbrBranchCode === 'string'
+        ? { fbrBranchCode: clampStr(p.fbrBranchCode, BLUEPRINT_LIMITS.FBR_BRANCH_MAX) }
+        : {}),
       updatedAt: serverTimestamp(),
     };
     if (!isRetailTarget) {
@@ -757,6 +819,29 @@ export async function restoreStoreBackupJson(params: {
     }
     if (raw.settledBy === 'counter' || raw.settledBy === 'waiter_mobile') {
       data.settledBy = raw.settledBy;
+    }
+    if (
+      raw.fbrStatus === 'not_required' ||
+      raw.fbrStatus === 'pending' ||
+      raw.fbrStatus === 'verified' ||
+      raw.fbrStatus === 'failed'
+    ) {
+      data.fbrStatus = raw.fbrStatus;
+    }
+    if (typeof raw.fbrInvoiceNumber === 'string' && raw.fbrInvoiceNumber) {
+      data.fbrInvoiceNumber = clampStr(raw.fbrInvoiceNumber, BLUEPRINT_LIMITS.FBR_INVOICE_MAX);
+    }
+    if (typeof raw.fbrQrData === 'string' && raw.fbrQrData) {
+      data.fbrQrData = clampStr(raw.fbrQrData, BLUEPRINT_LIMITS.FBR_QR_MAX);
+    }
+    if (raw.fbrEnvironment === 'sandbox' || raw.fbrEnvironment === 'production') {
+      data.fbrEnvironment = raw.fbrEnvironment;
+    }
+    if (typeof raw.fbrError === 'string' && raw.fbrError) {
+      data.fbrError = clampStr(raw.fbrError, BLUEPRINT_LIMITS.FBR_ERROR_MAX);
+    }
+    if (typeof raw.fbrReportedAt === 'string' && raw.fbrReportedAt) {
+      data.fbrReportedAt = clampStr(raw.fbrReportedAt, BLUEPRINT_LIMITS.FBR_REPORTED_AT_MAX);
     }
 
     const saleRef = doc(db, 'stores', storeId, 'sales', raw.id);

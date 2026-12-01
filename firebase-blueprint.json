@@ -106,6 +106,29 @@
           "type": "string",
           "maxLength": 240
         },
+        "fbrEnabled": {
+          "type": "boolean"
+        },
+        "fbrEnvironment": {
+          "type": "string",
+          "enum": ["sandbox", "production"]
+        },
+        "fbrPosId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "fbrNtn": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "fbrStrn": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "fbrBranchCode": {
+          "type": "string",
+          "maxLength": 40
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -212,6 +235,12 @@
         "employeeName": { "type": "string", "maxLength": 80 },
         "settledBy": { "type": "string", "enum": ["counter", "waiter_mobile"] },
         "status": { "type": "string", "enum": ["completed", "voided"] },
+        "fbrStatus": { "type": "string", "enum": ["not_required", "pending", "verified", "failed"] },
+        "fbrInvoiceNumber": { "type": "string", "maxLength": 64 },
+        "fbrQrData": { "type": "string", "maxLength": 512 },
+        "fbrEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
+        "fbrError": { "type": "string", "maxLength": 200 },
+        "fbrReportedAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

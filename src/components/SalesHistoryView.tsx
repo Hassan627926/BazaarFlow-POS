@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Eye, Printer, RotateCcw, Search, X } from 'lucide-react';
+import { Download, Eye, Printer, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -12,6 +12,11 @@ import {
   type Sale,
   type StoreConfig,
 } from '../types';
+import {
+  isStoreFbrReady,
+  reportInvoiceToFbrBackend,
+  reportSaleToFbrAndSyncFirestore,
+} from '../utils/fbrClient';
 import {
   exportSalesLedgerCSV,
   formatDailyToken,
@@ -57,6 +62,8 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [voidingId, setVoidingId] = useState<string | null>(null);
+  const [retryingFbrId, setRetryingFbrId] = useState<string | null>(null);
+  const fbrEnabled = isStoreFbrReady(store);
 
   useBackHandler(selectedSale !== null, () => setSelectedSale(null), 82);
 
@@ -101,6 +108,17 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
     const profit = completed.reduce((acc, s) => acc + s.profit, 0);
     return { count: completed.length, revenue, profit };
   }, [filteredSales]);
+
+  const handleRetryFbrSync = async (sale: Sale) => {
+    if (!fbrEnabled || sale.status === 'voided') return;
+    setRetryingFbrId(sale.id);
+    try {
+      const patch = await reportSaleToFbrAndSyncFirestore({ store, sale });
+      setSelectedSale((prev) => (prev && prev.id === sale.id ? { ...prev, ...patch } : prev));
+    } finally {
+      setRetryingFbrId(null);
+    }
+  };
 
   const handleVoidSale = async (sale: Sale) => {
     if (sale.status === 'voided') return;
@@ -200,6 +218,13 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
       await commitFirestoreWrite(() => batch.commit());
       if (selectedSale?.id === sale.id) {
         setSelectedSale({ ...sale, status: 'voided' });
+      }
+      if (fbrEnabled && sale.fbrStatus === 'verified' && sale.fbrInvoiceNumber) {
+        // Report FBR Credit Note (InvoiceType: 3) non-blockingly when a fiscalized bill is voided
+        void reportInvoiceToFbrBackend({
+          store,
+          sale: { ...sale, status: 'voided' },
+        }).catch(() => {});
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -416,12 +441,45 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                       >
                         {sale.status === 'voided' ? 'Voided' : 'Completed'}
                       </span>
+                      {(sale.fbrInvoiceNumber || (fbrEnabled && sale.status === 'completed')) && (
+                        <div className="mt-0.5 text-[10px] font-mono">
+                          {sale.fbrInvoiceNumber ? (
+                            <span className="text-teal-700 dark:text-teal-300 font-semibold">
+                              FBR: {sale.fbrInvoiceNumber}
+                            </span>
+                          ) : sale.fbrStatus === 'failed' ? (
+                            <span className="text-red-600 dark:text-red-400">FBR Sync Failed</span>
+                          ) : (
+                            <span className="text-amber-700 dark:text-amber-400">
+                              FBR Pending Sync
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                       {formatMoney(sale.total, store.currency)}
                     </td>
                     <td className="py-3 px-4 text-right">
                       <div className="inline-flex items-center gap-1">
+                        {fbrEnabled &&
+                          sale.status === 'completed' &&
+                          sale.fbrStatus !== 'verified' && (
+                            <button
+                              type="button"
+                              disabled={retryingFbrId === sale.id}
+                              onClick={() => void handleRetryFbrSync(sale)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-50 cursor-pointer"
+                              title="Sync bill to FBR"
+                            >
+                              <RefreshCw
+                                className={`w-3 h-3 ${
+                                  retryingFbrId === sale.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                              <span>{retryingFbrId === sale.id ? 'Syncing' : 'Sync FBR'}</span>
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => setSelectedSale(sale)}
@@ -680,6 +738,44 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                 </div>
               )}
             </div>
+
+            {(selectedSale.fbrInvoiceNumber ||
+              (fbrEnabled && selectedSale.status === 'completed')) && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    FBR Digital Invoice (
+                    {selectedSale.fbrEnvironment === 'production' ? 'Production' : 'Sandbox'})
+                  </div>
+                  {selectedSale.fbrInvoiceNumber ? (
+                    <div className="font-mono text-teal-700 dark:text-teal-300 break-all">
+                      {selectedSale.fbrInvoiceNumber}
+                    </div>
+                  ) : (
+                    <div className="text-amber-700 dark:text-amber-300">
+                      {selectedSale.fbrError || 'Pending FBR synchronization'}
+                    </div>
+                  )}
+                </div>
+                {fbrEnabled &&
+                  selectedSale.status === 'completed' &&
+                  selectedSale.fbrStatus !== 'verified' && (
+                    <button
+                      type="button"
+                      disabled={retryingFbrId === selectedSale.id}
+                      onClick={() => void handleRetryFbrSync(selectedSale)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          retryingFbrId === selectedSale.id ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>{retryingFbrId === selectedSale.id ? 'Syncing...' : 'Sync to FBR'}</span>
+                    </button>
+                  )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               {selectedSale.status === 'completed' ? (

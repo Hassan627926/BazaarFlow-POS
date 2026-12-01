@@ -193,6 +193,7 @@ service cloud.firestore {
           'ownerEmail', 'planTier', 'subscriptionStatus', 'subscriptionExpiresAt',
           'trialStartedAt', 'maxWaiters', 'maxCounters', 'allowWaiterApp',
           'allowCloudSync', 'monthlyFeePkr', 'billingNotes',
+          'fbrEnabled', 'fbrEnvironment', 'fbrPosId', 'fbrNtn', 'fbrStrn', 'fbrBranchCode',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -220,6 +221,12 @@ service cloud.firestore {
         (!('allowCloudSync' in data) || data.allowCloudSync is bool) &&
         (!('monthlyFeePkr' in data) || (data.monthlyFeePkr is number && data.monthlyFeePkr >= 0 && data.monthlyFeePkr <= 1000000)) &&
         (!('billingNotes' in data) || (data.billingNotes is string && data.billingNotes.size() <= 240)) &&
+        (!('fbrEnabled' in data) || data.fbrEnabled is bool) &&
+        (!('fbrEnvironment' in data) || data.fbrEnvironment in ['sandbox', 'production']) &&
+        (!('fbrPosId' in data) || (data.fbrPosId is string && data.fbrPosId.size() <= 32)) &&
+        (!('fbrNtn' in data) || (data.fbrNtn is string && data.fbrNtn.size() <= 24)) &&
+        (!('fbrStrn' in data) || (data.fbrStrn is string && data.fbrStrn.size() <= 24)) &&
+        (!('fbrBranchCode' in data) || (data.fbrBranchCode is string && data.fbrBranchCode.size() <= 40)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -270,6 +277,7 @@ service cloud.firestore {
           'creditBalanceAdded', 'creditInitialMethod', 'amountTendered', 'changeDue',
           'orderType', 'tableNumber', 'customerId', 'customerName', 'customerPhone',
           'customerAddress', 'employeeId', 'employeeName', 'settledBy', 'status',
+          'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment', 'fbrError', 'fbrReportedAt',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -313,6 +321,12 @@ service cloud.firestore {
         (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
         (!('settledBy' in data) || data.settledBy in ['counter', 'waiter_mobile']) &&
         data.status in ['completed', 'voided'] &&
+        (!('fbrStatus' in data) || data.fbrStatus in ['not_required', 'pending', 'verified', 'failed']) &&
+        (!('fbrInvoiceNumber' in data) || (data.fbrInvoiceNumber is string && data.fbrInvoiceNumber.size() <= 64)) &&
+        (!('fbrQrData' in data) || (data.fbrQrData is string && data.fbrQrData.size() <= 512)) &&
+        (!('fbrEnvironment' in data) || data.fbrEnvironment in ['sandbox', 'production']) &&
+        (!('fbrError' in data) || (data.fbrError is string && data.fbrError.size() <= 200)) &&
+        (!('fbrReportedAt' in data) || (data.fbrReportedAt is string && data.fbrReportedAt.size() <= 64)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -985,7 +999,9 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'businessType', 'logoDataUrl', 'primaryColor', 'accentColor',
               'currency', 'taxRate', 'tableCount', 'serviceChargeRate', 'defaultDeliveryFee',
-              'address', 'phone', 'receiptFooter', 'updatedAt'
+              'address', 'phone', 'receiptFooter',
+              'fbrEnabled', 'fbrEnvironment', 'fbrPosId', 'fbrNtn', 'fbrStrn', 'fbrBranchCode',
+              'updatedAt'
             ])
           ) ||
           // Tier 2 (Super Admin): SaaS Plan, Trial, Expiry, Limits & Billing Notes
@@ -1265,13 +1281,33 @@ service cloud.firestore {
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          storeHasActiveSubscription(storeId) &&
-          // Terminal State Locking: only 'completed' -> 'voided' transition allowed
-          existing().status == 'completed' &&
-          incoming().status == 'voided' &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanVoidBills(storeId))
+          storeHasActiveSubscription(storeId) && (
+            // Action 1: Terminal State Locking: 'completed' -> 'voided'
+            (
+              existing().status == 'completed' &&
+              incoming().status == 'voided' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanVoidBills(storeId))
+              )
+            ) ||
+            // Action 2: FBR Fiscalization metadata sync (financials remain strictly immutable)
+            (
+              incoming().status == existing().status &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment',
+                'fbrError', 'fbrReportedAt', 'updatedAt'
+              ]) && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId)) ||
+                (
+                  existing().storeId == storeId &&
+                  isActiveWaiter(storeId) &&
+                  isRestaurantStore(storeId) &&
+                  waiterCanSettleBills(storeId)
+                )
+              )
+            )
           );
 
         allow delete: if false;

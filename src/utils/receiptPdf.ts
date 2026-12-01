@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import type { Sale, StoreConfig } from '../types';
+import { generateQrDataUrl } from './fbrClient';
 import {
   formatDailyToken,
   formatDateTime,
@@ -41,6 +42,7 @@ function renderReceiptIntoDoc(
   store: StoreConfig,
   pageWidth: number,
   logoMeta: { width: number; height: number; format: 'PNG' | 'JPEG' | 'WEBP' } | null,
+  fbrQrDataUrl: string | null,
   dryRun: boolean,
   isProforma = false
 ): number {
@@ -134,6 +136,18 @@ function renderReceiptIntoDoc(
   if (store.phone) {
     if (!dryRun) doc.text(`Tel: ${store.phone}`, centerX, y, { align: 'center' });
     y += lineH - 0.4;
+  }
+  if (store.fbrEnabled && (store.fbrNtn || store.fbrStrn || store.fbrPosId)) {
+    const fbrHeaderParts: string[] = [];
+    if (store.fbrNtn) fbrHeaderParts.push(`NTN: ${store.fbrNtn}`);
+    if (store.fbrStrn) fbrHeaderParts.push(`STRN: ${store.fbrStrn}`);
+    if (store.fbrPosId) fbrHeaderParts.push(`POSID: ${store.fbrPosId}`);
+    const fbrLine = fbrHeaderParts.join(' · ');
+    const fbrLines = doc.splitTextToSize(fbrLine, contentWidth) as string[];
+    fbrLines.forEach((line) => {
+      if (!dryRun) doc.text(line, centerX, y, { align: 'center' });
+      y += lineH - 0.5;
+    });
   }
 
   doc.setTextColor(15, 23, 42);
@@ -374,6 +388,72 @@ function renderReceiptIntoDoc(
 
   drawDashedDivider();
 
+  // FBR Digital Invoice & Verification QR Block
+  const showFbrBlock =
+    !isProforma &&
+    (Boolean(sale.fbrInvoiceNumber) ||
+      (store.fbrEnabled &&
+        (sale.fbrStatus === 'pending' || sale.fbrStatus === 'failed')));
+
+  if (showFbrBlock) {
+    doc.setTextColor(15, 23, 42);
+    if (sale.fbrInvoiceNumber) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(smallFont);
+      if (!dryRun) {
+        doc.text(
+          sale.fbrEnvironment === 'sandbox'
+            ? 'FBR POS INVOICE (SANDBOX)'
+            : 'FBR POS VERIFIED INVOICE',
+          centerX,
+          y,
+          { align: 'center' }
+        );
+      }
+      y += lineH - 0.2;
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(smallFont);
+      const invLines = doc.splitTextToSize(sale.fbrInvoiceNumber, contentWidth) as string[];
+      invLines.forEach((line) => {
+        if (!dryRun) doc.text(line, centerX, y, { align: 'center' });
+        y += lineH - 0.3;
+      });
+
+      if (fbrQrDataUrl) {
+        const qrSize = isNarrow ? 21 : 25;
+        y += 1;
+        if (!dryRun) {
+          try {
+            doc.addImage(fbrQrDataUrl, 'PNG', centerX - qrSize / 2, y, qrSize, qrSize);
+          } catch {
+            // Skip QR image if encoder fails
+          }
+        }
+        y += qrSize + 2.5;
+      }
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(smallFont - 0.6);
+      doc.setTextColor(71, 85, 105);
+      if (!dryRun) {
+        doc.text('Verify via FBR Tax Asaan App', centerX, y, { align: 'center' });
+      }
+      y += lineH - 0.3;
+    } else {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(smallFont - 0.3);
+      doc.setTextColor(180, 83, 9);
+      if (!dryRun) {
+        doc.text('FBR FISCAL SYNC PENDING (OFFLINE QUEUE)', centerX, y, { align: 'center' });
+      }
+      y += lineH;
+      doc.setTextColor(15, 23, 42);
+    }
+
+    drawDashedDivider();
+  }
+
   // Footer
   const footer = store.receiptFooter || 'Thank you for your business!';
   doc.setFont('helvetica', 'normal');
@@ -396,6 +476,8 @@ export async function generateReceiptPdfFile(
 ): Promise<{ blob: Blob; file: File; filename: string }> {
   const widthMm = paperWidth === '58mm' ? 58 : 80;
   const logoMeta = store.logoDataUrl ? await loadImageDimensions(store.logoDataUrl) : null;
+  const qrPayload = !isProforma ? (sale.fbrQrData || sale.fbrInvoiceNumber || '') : '';
+  const fbrQrDataUrl = qrPayload ? await generateQrDataUrl(qrPayload, 220).catch(() => null) : null;
 
   // First pass: measure exact receipt height dynamically
   const measureDoc = new jsPDF({
@@ -405,7 +487,18 @@ export async function generateReceiptPdfFile(
   });
   const totalHeight = Math.max(
     80,
-    Math.ceil(renderReceiptIntoDoc(measureDoc, sale, store, widthMm, logoMeta, true, isProforma))
+    Math.ceil(
+      renderReceiptIntoDoc(
+        measureDoc,
+        sale,
+        store,
+        widthMm,
+        logoMeta,
+        fbrQrDataUrl,
+        true,
+        isProforma
+      )
+    )
   );
 
   // Second pass: render crisp vector PDF at exact receipt height
@@ -414,7 +507,7 @@ export async function generateReceiptPdfFile(
     unit: 'mm',
     format: [widthMm, totalHeight],
   });
-  renderReceiptIntoDoc(pdf, sale, store, widthMm, logoMeta, false, isProforma);
+  renderReceiptIntoDoc(pdf, sale, store, widthMm, logoMeta, fbrQrDataUrl, false, isProforma);
 
   const safeInv = sale.invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `${safeInv}.pdf`;

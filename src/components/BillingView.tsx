@@ -49,6 +49,11 @@ import {
   type TableSession,
 } from '../types';
 import {
+  getStoreFbrEnvironment,
+  isStoreFbrReady,
+  reportSaleToFbrAndSyncFirestore,
+} from '../utils/fbrClient';
+import {
   computeSplitPaymentSettlement,
   formatDailyToken,
   formatDishNameWithVariant,
@@ -2208,6 +2213,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
         employeeId: finalEmpId,
         employeeName: finalEmpName,
         status: 'completed',
+        ...(isStoreFbrReady(store)
+          ? {
+              fbrStatus: 'pending',
+              fbrEnvironment: getStoreFbrEnvironment(store),
+            }
+          : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -2424,18 +2435,47 @@ export const BillingView: React.FC<BillingViewProps> = ({
         employeeId: finalEmpId,
         employeeName: finalEmpName,
         status: 'completed',
+        ...(isStoreFbrReady(store)
+          ? {
+              fbrStatus: 'pending' as const,
+              fbrEnvironment: getStoreFbrEnvironment(store),
+            }
+          : {}),
         createdAt: null,
         updatedAt: null,
       };
 
-      setLastCompletedSale(completedSale);
+      const applyFbrPatchToState = (patch: Partial<Sale>) => {
+        setLastCompletedSale((prev) =>
+          prev && prev.id === saleId ? { ...prev, ...patch } : prev
+        );
+      };
+
+      let printableSale: Sale = completedSale;
+      const fbrSyncPromise = isStoreFbrReady(store)
+        ? reportSaleToFbrAndSyncFirestore({ store, sale: completedSale }).then((patch) => {
+            applyFbrPatchToState(patch);
+            printableSale = { ...completedSale, ...patch };
+            return patch;
+          })
+        : null;
+
+      if (autoPrint && fbrSyncPromise) {
+        // Wait briefly (up to 1.8s) so thermal receipts include FBR Invoice # & QR immediately when online
+        await Promise.race([
+          fbrSyncPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+        ]);
+      }
+
+      setLastCompletedSale(printableSale);
       clearCart(false);
       if (kotSyncWarning) {
         setCheckoutError(kotSyncWarning);
       }
       setMobileCartOpen(false);
       if (autoPrint) {
-        onPrintJob({ type: 'receipt', sale: completedSale });
+        onPrintJob({ type: 'receipt', sale: printableSale });
       } else {
         showTempNotice(
           activeTableSession

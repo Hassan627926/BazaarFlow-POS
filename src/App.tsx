@@ -3814,7 +3814,16 @@ function POSWorkspace() {
       {workspaceStore && printJob && (
         <Suspense fallback={null}>
           <PrintModal
-            job={printJob}
+            job={
+              printJob.type === 'receipt' && !printJob.isProforma
+                ? {
+                    ...printJob,
+                    sale:
+                      sales.find((s) => s.id === printJob.sale.id) ??
+                      printJob.sale,
+                  }
+                : printJob
+            }
             store={workspaceStore}
             onClose={() => setPrintJob(null)}
             onMarkKotPrinted={(kotId) => void handleMarkKotPrinted(kotId)}

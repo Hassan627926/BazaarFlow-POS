@@ -376,6 +376,7 @@ export function exportDailySummaryCSV(
       'Tax',
       'Total',
       'Profit',
+      'FBR Invoice #',
     ],
     ...daySales.map((s) => [
       s.invoiceNumber,
@@ -393,6 +394,7 @@ export function exportDailySummaryCSV(
       s.taxAmount.toFixed(2),
       s.total.toFixed(2),
       s.profit.toFixed(2),
+      s.fbrInvoiceNumber || '-',
     ]),
   ];
 
@@ -423,6 +425,7 @@ export function exportSalesLedgerCSV(
     'Tax',
     'Total',
     ...(hideProfit ? [] : ['Cost', 'Profit']),
+    'FBR Invoice #',
   ];
   const rows: (string | number)[][] = [
     headers,
@@ -443,6 +446,7 @@ export function exportSalesLedgerCSV(
       s.taxAmount.toFixed(2),
       s.total.toFixed(2),
       ...(hideProfit ? [] : [s.totalCost.toFixed(2), s.profit.toFixed(2)]),
+      s.fbrInvoiceNumber || '-',
     ]),
   ];
   const slug = store.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');

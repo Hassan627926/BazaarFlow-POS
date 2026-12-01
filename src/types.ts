@@ -11,6 +11,8 @@ export interface PaymentSplit {
 export type OrderType = 'retail' | 'dine_in' | 'takeaway' | 'delivery';
 export type SaleStatus = 'completed' | 'voided';
 export type StockReason = 'restock' | 'sale' | 'void_restore' | 'damage' | 'adjustment';
+export type FbrEnvironment = 'sandbox' | 'production';
+export type FbrSyncStatus = 'not_required' | 'pending' | 'verified' | 'failed';
 
 export type PlanTier =
   | 'trial'
@@ -79,6 +81,14 @@ export const BLUEPRINT_LIMITS = {
   SHIFT_STAFF_MAX: 80,
   SHIFT_NOTE_MAX: 240,
   LEDGER_NOTE_MAX: 160,
+  FBR_POS_ID_MAX: 32,
+  FBR_NTN_MAX: 24,
+  FBR_STRN_MAX: 24,
+  FBR_BRANCH_MAX: 40,
+  FBR_INVOICE_MAX: 64,
+  FBR_QR_MAX: 512,
+  FBR_ERROR_MAX: 200,
+  FBR_REPORTED_AT_MAX: 64,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
   ID_REGEX: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -110,6 +120,12 @@ export interface StoreConfig {
   allowCloudSync?: boolean;
   monthlyFeePkr?: number;
   billingNotes?: string;
+  fbrEnabled?: boolean;
+  fbrEnvironment?: FbrEnvironment;
+  fbrPosId?: string;
+  fbrNtn?: string;
+  fbrStrn?: string;
+  fbrBranchCode?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -191,6 +207,12 @@ export interface Sale {
   employeeName?: string;
   settledBy?: 'counter' | 'waiter_mobile';
   status: SaleStatus;
+  fbrStatus?: FbrSyncStatus;
+  fbrInvoiceNumber?: string;
+  fbrQrData?: string;
+  fbrEnvironment?: FbrEnvironment;
+  fbrError?: string;
+  fbrReportedAt?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
