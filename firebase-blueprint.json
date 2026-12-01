@@ -129,6 +129,35 @@
           "type": "string",
           "maxLength": 40
         },
+        "walletEnabled": {
+          "type": "boolean"
+        },
+        "walletEnvironment": {
+          "type": "string",
+          "enum": ["sandbox", "production"]
+        },
+        "jazzcashEnabled": {
+          "type": "boolean"
+        },
+        "jazzcashTillId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "jazzcashAccountNumber": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "easypaisaEnabled": {
+          "type": "boolean"
+        },
+        "easypaisaStoreId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "easypaisaAccountNumber": {
+          "type": "string",
+          "maxLength": 32
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -241,6 +270,11 @@
         "fbrEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
         "fbrError": { "type": "string", "maxLength": 200 },
         "fbrReportedAt": { "type": "string", "maxLength": 64 },
+        "digitalProvider": { "type": "string", "enum": ["jazzcash", "easypaisa", "bank_qr"] },
+        "digitalTxnRef": { "type": "string", "maxLength": 64 },
+        "digitalPaymentStatus": { "type": "string", "enum": ["pending", "paid", "failed"] },
+        "digitalPayerMobile": { "type": "string", "maxLength": 24 },
+        "digitalPaidAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

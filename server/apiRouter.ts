@@ -10,6 +10,15 @@ import {
   type FbrEnvironment,
   type FbrReportItemInput,
 } from './fbrService.ts';
+import {
+  getWalletServerReadiness,
+  handleWalletCallback,
+  initiateWalletPayment,
+  verifyWalletPayment,
+  type WalletEnvironment,
+  type WalletProvider,
+  type WalletVerifyAction,
+} from './walletService.ts';
 
 function asTrimmedString(val: unknown, maxLen: number): string {
   if (typeof val !== 'string') return '';
@@ -24,6 +33,15 @@ function asFiniteNumber(val: unknown, min: number, max: number, fallback = 0): n
 
 function asFbrEnvironment(val: unknown): FbrEnvironment {
   return val === 'production' ? 'production' : 'sandbox';
+}
+
+function asWalletEnvironment(val: unknown): WalletEnvironment {
+  return val === 'production' ? 'production' : 'sandbox';
+}
+
+function asWalletProvider(val: unknown): WalletProvider | null {
+  if (val === 'jazzcash' || val === 'easypaisa') return val;
+  return null;
 }
 
 export function createApiRouter(): Router {
@@ -112,7 +130,7 @@ export function createApiRouter(): Router {
 
   // Protected FBR Digital Invoicing fiscalization route
   router.post('/fbr/report-invoice', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : null) as Record<
+    const body = (req.body && typeof req.body === 'object' ? bodyOrNull(req.body) : null) as Record<
       string,
       unknown
     > | null;
@@ -199,6 +217,186 @@ export function createApiRouter(): Router {
     res.status(result.ok ? 200 : 502).json(result);
   });
 
+  // Protected JazzCash & Easypaisa backend readiness check
+  router.post('/payments/test-connection', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const body = bodyOrNull(req.body);
+    if (!body) {
+      res.status(400).json({ ok: false, error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    const environment = asWalletEnvironment(body.environment);
+    const jazzcashEnabled = Boolean(body.jazzcashEnabled);
+    const easypaisaEnabled = Boolean(body.easypaisaEnabled);
+    const jazzcashTillId = asTrimmedString(body.jazzcashTillId, 40);
+    const jazzcashAccountNumber = asTrimmedString(body.jazzcashAccountNumber, 32);
+    const easypaisaStoreId = asTrimmedString(body.easypaisaStoreId, 40);
+    const easypaisaAccountNumber = asTrimmedString(body.easypaisaAccountNumber, 32);
+
+    if (!jazzcashEnabled && !easypaisaEnabled) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enable JazzCash or Easypaisa first before testing payment readiness.',
+      });
+      return;
+    }
+
+    if (jazzcashEnabled && !jazzcashTillId && !jazzcashAccountNumber) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enter JazzCash Till ID or Mobile Account # before testing.',
+      });
+      return;
+    }
+
+    if (easypaisaEnabled && !easypaisaStoreId && !easypaisaAccountNumber) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enter Easypaisa Store / Till ID or Mobile Account # before testing.',
+      });
+      return;
+    }
+
+    const providersToCheck: WalletProvider[] = [];
+    if (jazzcashEnabled) providersToCheck.push('jazzcash');
+    if (easypaisaEnabled) providersToCheck.push('easypaisa');
+
+    const checks = providersToCheck.map((p) => getWalletServerReadiness(p, environment));
+    const urlErr = checks.find((c) => c.urlError);
+    if (urlErr) {
+      res.status(400).json({
+        ok: false,
+        environment,
+        error: urlErr.urlError,
+      });
+      return;
+    }
+
+    const liveReady = checks.some((c) => c.configuredCredentials && c.configuredUrl);
+    const labels = providersToCheck.map((p) => (p === 'jazzcash' ? 'JazzCash' : 'Easypaisa')).join(' & ');
+
+    res.json({
+      ok: true,
+      environment,
+      mode: liveReady ? 'live_gateway' : environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual',
+      checks,
+      message: liveReady
+        ? `${labels} live gateway API ready (${environment.toUpperCase()}).`
+        : environment === 'sandbox'
+        ? `${labels} Sandbox simulator ready (generate test QR & simulate Paid/Failed inside Billing).`
+        : `${labels} Counter Till QR + SMS/App confirmation ready (add gateway API keys in .env anytime for automated push).`,
+    });
+  });
+
+  // Protected JazzCash / Easypaisa payment initiation
+  router.post('/payments/initiate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = bodyOrNull(req.body);
+    if (!body) {
+      res.status(400).json({ ok: false, error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    const provider = asWalletProvider(body.provider);
+    if (!provider) {
+      res.status(400).json({ ok: false, error: 'Unsupported digital wallet provider.' });
+      return;
+    }
+
+    const storeId = asTrimmedString(body.storeId, 128);
+    const storeName = asTrimmedString(body.storeName, 80) || 'POS Store';
+    const amount = asFiniteNumber(body.amount, 0.01, 100000000, 0);
+    if (!storeId || amount <= 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid storeId and positive bill amount are required.',
+      });
+      return;
+    }
+
+    const environment = asWalletEnvironment(body.environment);
+    const result = await initiateWalletPayment({
+      provider,
+      environment,
+      storeId,
+      storeName,
+      amount,
+      currency: asTrimmedString(body.currency, 10) || 'PKR',
+      tillOrStoreId: asTrimmedString(body.tillOrStoreId, 40),
+      accountNumber: asTrimmedString(body.accountNumber, 32),
+      payerMobile: asTrimmedString(body.payerMobile, 24),
+      invoiceHint: asTrimmedString(body.invoiceHint, 40),
+    });
+
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  // Protected payment status verification / sandbox test action / cashier manual confirmation
+  router.post('/payments/verify', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const body = bodyOrNull(req.body);
+    if (!body) {
+      res.status(400).json({ ok: false, error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    const provider = asWalletProvider(body.provider);
+    const txnRef = asTrimmedString(body.txnRef, 64);
+    if (!provider || !txnRef || !/^[a-zA-Z0-9_\-]+$/.test(txnRef)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid provider and transaction reference are required.',
+      });
+      return;
+    }
+
+    const rawAction = body.action;
+    const action: WalletVerifyAction =
+      rawAction === 'simulate_paid' ||
+      rawAction === 'simulate_failed' ||
+      rawAction === 'confirm_manual'
+        ? rawAction
+        : 'check';
+
+    const result = verifyWalletPayment({
+      provider,
+      environment: asWalletEnvironment(body.environment),
+      txnRef,
+      action,
+      payerMobile: asTrimmedString(body.payerMobile, 24),
+      amount: asFiniteNumber(body.amount, 0, 100000000, 0),
+    });
+
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // External Gateway Webhook Callback (HMAC-SHA256 verified with timingSafeEqual)
+  router.post('/payments/callback/:provider', (req: Request, res: Response) => {
+    const provider = asWalletProvider(req.params.provider);
+    if (!provider) {
+      res.status(404).json({ ok: false, error: 'Unknown payment provider.' });
+      return;
+    }
+
+    const body = bodyOrNull(req.body);
+    if (!body) {
+      res.status(400).json({ ok: false, error: 'Invalid callback payload.' });
+      return;
+    }
+
+    const sigHeader = req.header('x-wallet-signature') || req.header('x-signature') || '';
+    const outcome = handleWalletCallback({
+      provider,
+      payload: body,
+      signatureHeader: sigHeader,
+    });
+
+    res.status(outcome.httpStatus).json({
+      ok: outcome.ok,
+      txnRef: outcome.txnRef,
+      status: outcome.status,
+      error: outcome.error,
+    });
+  });
+
   // Return JSON 404 for unknown /api/* paths so they never fall through to SPA index.html
   router.use((_req: Request, res: Response) => {
     res.status(404).json({
@@ -209,3 +407,10 @@ export function createApiRouter(): Router {
 
   return router;
 }
+
+function bodyOrNull(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+

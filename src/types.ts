@@ -13,6 +13,9 @@ export type SaleStatus = 'completed' | 'voided';
 export type StockReason = 'restock' | 'sale' | 'void_restore' | 'damage' | 'adjustment';
 export type FbrEnvironment = 'sandbox' | 'production';
 export type FbrSyncStatus = 'not_required' | 'pending' | 'verified' | 'failed';
+export type DigitalWalletProvider = 'jazzcash' | 'easypaisa' | 'bank_qr';
+export type WalletEnvironment = 'sandbox' | 'production';
+export type DigitalPaymentStatus = 'pending' | 'paid' | 'failed';
 
 export type PlanTier =
   | 'trial'
@@ -89,6 +92,11 @@ export const BLUEPRINT_LIMITS = {
   FBR_QR_MAX: 512,
   FBR_ERROR_MAX: 200,
   FBR_REPORTED_AT_MAX: 64,
+  WALLET_TILL_ID_MAX: 40,
+  WALLET_ACCOUNT_MAX: 32,
+  DIGITAL_TXN_REF_MAX: 64,
+  DIGITAL_MOBILE_MAX: 24,
+  DIGITAL_PAID_AT_MAX: 64,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
   ID_REGEX: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -126,6 +134,14 @@ export interface StoreConfig {
   fbrNtn?: string;
   fbrStrn?: string;
   fbrBranchCode?: string;
+  walletEnabled?: boolean;
+  walletEnvironment?: WalletEnvironment;
+  jazzcashEnabled?: boolean;
+  jazzcashTillId?: string;
+  jazzcashAccountNumber?: string;
+  easypaisaEnabled?: boolean;
+  easypaisaStoreId?: string;
+  easypaisaAccountNumber?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -213,6 +229,11 @@ export interface Sale {
   fbrEnvironment?: FbrEnvironment;
   fbrError?: string;
   fbrReportedAt?: string;
+  digitalProvider?: DigitalWalletProvider;
+  digitalTxnRef?: string;
+  digitalPaymentStatus?: DigitalPaymentStatus;
+  digitalPayerMobile?: string;
+  digitalPaidAt?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

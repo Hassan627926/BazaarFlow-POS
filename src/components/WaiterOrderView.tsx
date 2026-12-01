@@ -33,6 +33,7 @@ import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '.
 import {
   BLUEPRINT_LIMITS,
   type CartItem,
+  type DigitalWalletProvider,
   type Employee,
   type KotKitchenStatus,
   type KotTicket,
@@ -51,6 +52,8 @@ import {
   isStoreFbrReady,
   reportSaleToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
+import { getEnabledWalletProviders } from '../utils/walletClient';
+import { DigitalWalletModal, type ConfirmedDigitalPayment } from './DigitalWalletModal';
 import {
   computeSplitPaymentSettlement,
   formatDishNameWithVariant,
@@ -210,8 +213,14 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
   const [transferError, setTransferError] = useState<string | null>(null);
 
   // Waiter Cash / Table Bill Settlement Modal state
+  const enabledWallets = useMemo(() => getEnabledWalletProviders(store), [store]);
   const [billModalOpen, setBillModalOpen] = useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
+  const [digitalProvider, setDigitalProvider] = useState<DigitalWalletProvider>('bank_qr');
+  const [confirmedDigitalPay, setConfirmedDigitalPay] = useState<ConfirmedDigitalPayment | null>(
+    null
+  );
+  const [walletModalOpen, setWalletModalOpen] = useState<boolean>(false);
   const [cashReceived, setCashReceived] = useState<string>('');
   const [splitCashInput, setSplitCashInput] = useState<string>('');
   const [splitCardInput, setSplitCardInput] = useState<string>('');
@@ -544,6 +553,9 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
     const taxAmount = Number(((subtotal * taxRate) / 100).toFixed(2));
     const total = Number((subtotal + serviceChargeAmount + taxAmount).toFixed(2));
     setPaymentMethod('cash');
+    setDigitalProvider(enabledWallets[0] ?? 'bank_qr');
+    setConfirmedDigitalPay(null);
+    setWalletModalOpen(false);
     setCashReceived(String(total));
     setSplitCashInput('');
     setSplitCardInput('');
@@ -552,7 +564,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
     setBillModalOpen(true);
   };
 
-  const handleSettleTableBill = async () => {
+  const handleSettleTableBill = async (digitalOverride?: ConfirmedDigitalPayment) => {
     if (!activeTableSession || !selectedTable || !canSettleBills) return;
     if (paymentMethod === 'cash' && billCalculations.tendered < billCalculations.total) {
       setBillError(
@@ -584,6 +596,26 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         );
         return;
       }
+    }
+
+    const activeDigitalPay =
+      paymentMethod === 'bank_qr' &&
+      (digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa')
+        ? digitalOverride ??
+          (confirmedDigitalPay && confirmedDigitalPay.provider === digitalProvider
+            ? confirmedDigitalPay
+            : null)
+        : null;
+
+    if (
+      paymentMethod === 'bank_qr' &&
+      (digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa') &&
+      billCalculations.total > 0 &&
+      !activeDigitalPay
+    ) {
+      setBillError(null);
+      setWalletModalOpen(true);
+      return;
     }
 
     setSettlingBill(true);
@@ -632,6 +664,24 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
       profit,
       paymentMethod,
       ...(paymentMethod === 'split' ? { paymentSplit: billCalculations.splitMetrics.paymentSplit } : {}),
+      ...(activeDigitalPay
+        ? {
+            digitalProvider: activeDigitalPay.provider,
+            digitalTxnRef: activeDigitalPay.txnRef.slice(0, BLUEPRINT_LIMITS.DIGITAL_TXN_REF_MAX),
+            digitalPaymentStatus: activeDigitalPay.status,
+            ...(activeDigitalPay.payerMobile
+              ? {
+                  digitalPayerMobile: activeDigitalPay.payerMobile.slice(
+                    0,
+                    BLUEPRINT_LIMITS.DIGITAL_MOBILE_MAX
+                  ),
+                }
+              : {}),
+            digitalPaidAt: activeDigitalPay.paidAt.slice(0, BLUEPRINT_LIMITS.DIGITAL_PAID_AT_MAX),
+          }
+        : paymentMethod === 'bank_qr'
+        ? { digitalProvider: 'bank_qr' as const }
+        : {}),
       amountTendered: billCalculations.tendered,
       changeDue: billCalculations.changeDue,
       orderType: 'dine_in' as const,
@@ -686,17 +736,36 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         createdAt: null,
         updatedAt: null,
       };
+      const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isStoreFbrReady(store)) {
-        const fbrSyncPromise = reportSaleToFbrAndSyncFirestore({
-          store,
-          sale: receiptSale,
-        }).then((patch) => {
-          receiptSale = { ...receiptSale, ...patch };
+        const fbrBackendPromise = new Promise<void>((resolve) => {
+          let settled = false;
+          const handlePatch = (patch: Partial<Sale>) => {
+            receiptSale = { ...receiptSale, ...patch };
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          void reportSaleToFbrAndSyncFirestore({
+            store,
+            sale: receiptSale,
+            onResult: handlePatch,
+          })
+            .then(handlePatch)
+            .catch(() => {
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            });
         });
-        await Promise.race([
-          fbrSyncPromise,
-          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
-        ]);
+        if (isOnlineNow) {
+          await Promise.race([
+            fbrBackendPromise,
+            new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
+          ]);
+        }
       }
       const clearedTableNum = selectedTable;
       setBillModalOpen(false);
@@ -2944,6 +3013,9 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                     type="button"
                     onClick={() => {
                       setPaymentMethod(id);
+                      if (id === 'bank_qr' && enabledWallets.length > 0 && digitalProvider === 'bank_qr') {
+                        setDigitalProvider(enabledWallets[0]);
+                      }
                       setBillError(null);
                     }}
                     className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 px-2 text-xs font-semibold cursor-pointer transition-colors ${
@@ -2958,6 +3030,70 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
                 ))}
               </div>
             </div>
+
+            {paymentMethod === 'bank_qr' && enabledWallets.length > 0 && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-2 text-xs">
+                <div className="font-semibold text-slate-800 dark:text-slate-200">
+                  Digital Wallet / QR Channel
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {enabledWallets.includes('jazzcash') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDigitalProvider('jazzcash');
+                        setConfirmedDigitalPay(null);
+                        setBillError(null);
+                      }}
+                      className={`rounded-lg border py-2 px-2 text-xs font-semibold cursor-pointer ${
+                        digitalProvider === 'jazzcash'
+                          ? 'border-red-500 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      JazzCash
+                    </button>
+                  )}
+                  {enabledWallets.includes('easypaisa') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDigitalProvider('easypaisa');
+                        setConfirmedDigitalPay(null);
+                        setBillError(null);
+                      }}
+                      className={`rounded-lg border py-2 px-2 text-xs font-semibold cursor-pointer ${
+                        digitalProvider === 'easypaisa'
+                          ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      Easypaisa
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDigitalProvider('bank_qr');
+                      setConfirmedDigitalPay(null);
+                      setBillError(null);
+                    }}
+                    className={`rounded-lg border py-2 px-2 text-xs font-medium cursor-pointer ${
+                      digitalProvider === 'bank_qr'
+                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    Manual QR
+                  </button>
+                </div>
+                {(digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa') && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Tap Settle &amp; Print Bill to show customer the {digitalProvider === 'jazzcash' ? 'JazzCash' : 'Easypaisa'} QR &amp; confirm payment.
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Cash Received & Change Calculator */}
             {paymentMethod === 'cash' && (
@@ -3571,6 +3707,22 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {(digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa') && (
+        <DigitalWalletModal
+          open={walletModalOpen}
+          store={store}
+          provider={digitalProvider}
+          amount={billCalculations.total}
+          invoiceHint={selectedTable ? `TBL-${selectedTable}` : ''}
+          onClose={() => setWalletModalOpen(false)}
+          onConfirmed={(confirmed) => {
+            setConfirmedDigitalPay(confirmed);
+            setWalletModalOpen(false);
+            void handleSettleTableBill(confirmed);
+          }}
+        />
       )}
     </div>
   );

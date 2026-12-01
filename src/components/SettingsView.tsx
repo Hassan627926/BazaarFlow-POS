@@ -17,10 +17,16 @@ import {
   Trash2,
   Upload,
   UtensilsCrossed,
+  Wallet,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { BLUEPRINT_LIMITS, type FbrEnvironment, type StoreConfig } from '../types';
+import {
+  BLUEPRINT_LIMITS,
+  type FbrEnvironment,
+  type StoreConfig,
+  type WalletEnvironment,
+} from '../types';
 import {
   exportStoreBackupJson,
   parseBackupFileText,
@@ -29,6 +35,7 @@ import {
   type RestoreBackupResult,
 } from '../utils/backupRestore';
 import { testFbrConnection } from '../utils/fbrClient';
+import { testWalletConnection } from '../utils/walletClient';
 import { compressLogoImage, CURRENCY_OPTIONS, THEME_PRESETS } from '../utils/posHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -79,6 +86,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [fbrBranchCode, setFbrBranchCode] = useState(store.fbrBranchCode ?? '');
   const [testingFbr, setTestingFbr] = useState(false);
   const [fbrTestNotice, setFbrTestNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [walletEnabled, setWalletEnabled] = useState(Boolean(store.walletEnabled));
+  const [walletEnvironment, setWalletEnvironment] = useState<WalletEnvironment>(
+    store.walletEnvironment === 'production' ? 'production' : 'sandbox'
+  );
+  const [jazzcashEnabled, setJazzcashEnabled] = useState(Boolean(store.jazzcashEnabled));
+  const [jazzcashTillId, setJazzcashTillId] = useState(store.jazzcashTillId ?? '');
+  const [jazzcashAccountNumber, setJazzcashAccountNumber] = useState(
+    store.jazzcashAccountNumber ?? ''
+  );
+  const [easypaisaEnabled, setEasypaisaEnabled] = useState(Boolean(store.easypaisaEnabled));
+  const [easypaisaStoreId, setEasypaisaStoreId] = useState(store.easypaisaStoreId ?? '');
+  const [easypaisaAccountNumber, setEasypaisaAccountNumber] = useState(
+    store.easypaisaAccountNumber ?? ''
+  );
+  const [testingWallet, setTestingWallet] = useState(false);
+  const [walletTestNotice, setWalletTestNotice] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -112,6 +137,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setFbrNtn(store.fbrNtn ?? '');
     setFbrStrn(store.fbrStrn ?? '');
     setFbrBranchCode(store.fbrBranchCode ?? '');
+    setWalletEnabled(Boolean(store.walletEnabled));
+    setWalletEnvironment(store.walletEnvironment === 'production' ? 'production' : 'sandbox');
+    setJazzcashEnabled(Boolean(store.jazzcashEnabled));
+    setJazzcashTillId(store.jazzcashTillId ?? '');
+    setJazzcashAccountNumber(store.jazzcashAccountNumber ?? '');
+    setEasypaisaEnabled(Boolean(store.easypaisaEnabled));
+    setEasypaisaStoreId(store.easypaisaStoreId ?? '');
+    setEasypaisaAccountNumber(store.easypaisaAccountNumber ?? '');
   }, [store]);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -186,6 +219,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
+    const cleanJazzTill = jazzcashTillId.trim().slice(0, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX);
+    const cleanJazzAcct = jazzcashAccountNumber
+      .trim()
+      .slice(0, BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX);
+    const cleanEasyStore = easypaisaStoreId
+      .trim()
+      .slice(0, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX);
+    const cleanEasyAcct = easypaisaAccountNumber
+      .trim()
+      .slice(0, BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX);
+
+    if (walletEnabled) {
+      if (!jazzcashEnabled && !easypaisaEnabled) {
+        setError('Enable JazzCash or Easypaisa (or turn off Digital Wallets).');
+        return;
+      }
+      if (jazzcashEnabled && !cleanJazzTill && !cleanJazzAcct) {
+        setError('Enter JazzCash Till ID or Mobile Account # when JazzCash is enabled.');
+        return;
+      }
+      if (easypaisaEnabled && !cleanEasyStore && !cleanEasyAcct) {
+        setError('Enter Easypaisa Store / Till ID or Mobile Account # when Easypaisa is enabled.');
+        return;
+      }
+    }
+
     setSaving(true);
     setError(null);
     setSavedNotice(false);
@@ -208,6 +267,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         fbrNtn: fbrNtn.trim().slice(0, BLUEPRINT_LIMITS.FBR_NTN_MAX),
         fbrStrn: fbrStrn.trim().slice(0, BLUEPRINT_LIMITS.FBR_STRN_MAX),
         fbrBranchCode: fbrBranchCode.trim().slice(0, BLUEPRINT_LIMITS.FBR_BRANCH_MAX),
+        walletEnabled,
+        walletEnvironment,
+        jazzcashEnabled,
+        jazzcashTillId: cleanJazzTill,
+        jazzcashAccountNumber: cleanJazzAcct,
+        easypaisaEnabled,
+        easypaisaStoreId: cleanEasyStore,
+        easypaisaAccountNumber: cleanEasyAcct,
         updatedAt: serverTimestamp(),
       };
       if (store.businessType === 'restaurant') {
@@ -218,7 +285,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setSavedNotice(true);
       window.setTimeout(() => setSavedNotice(false), 2600);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+      if (rawMsg.toLowerCase().includes('permission')) {
+        setError(
+          'Firestore permission denied: please copy the full latest firestore.rules and click Publish in Firebase Console → Firestore Database → Rules.'
+        );
+      } else {
+        setError(rawMsg || 'Unable to save store settings.');
+      }
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // Logged & surfaced in SettingsView error banner
+      }
     } finally {
       setSaving(false);
     }
@@ -257,6 +336,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     } finally {
       setTestingFbr(false);
+    }
+  };
+
+  const handleTestWalletConnection = async () => {
+    setTestingWallet(true);
+    setWalletTestNotice(null);
+    try {
+      const res = await testWalletConnection({
+        environment: walletEnvironment,
+        jazzcashEnabled,
+        jazzcashTillId: jazzcashTillId.trim().slice(0, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX),
+        jazzcashAccountNumber: jazzcashAccountNumber
+          .trim()
+          .slice(0, BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX),
+        easypaisaEnabled,
+        easypaisaStoreId: easypaisaStoreId.trim().slice(0, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX),
+        easypaisaAccountNumber: easypaisaAccountNumber
+          .trim()
+          .slice(0, BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX),
+      });
+      setWalletTestNotice({
+        ok: res.ok,
+        text:
+          res.message ||
+          res.error ||
+          (res.ok ? 'Digital wallet setup verified.' : 'Digital wallet check failed.'),
+      });
+    } catch (err) {
+      setWalletTestNotice({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach POS backend API to verify digital wallet readiness.',
+      });
+    } finally {
+      setTestingWallet(false);
     }
   };
 
@@ -675,6 +791,186 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </p>
         </section>
 
+        {/* JazzCash & Easypaisa Digital Payments (Pakistan Mobile Wallets & QR) */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold font-display text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Wallet className="w-4 h-4 brand-text" />
+                <span>JazzCash &amp; Easypaisa Digital Wallets</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Show scannable counter QR codes &amp; track JazzCash / Easypaisa transaction references on POS bills, PDFs, and WhatsApp receipts.
+              </p>
+            </div>
+
+            <label className="inline-flex items-center gap-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={walletEnabled}
+                onChange={(e) => {
+                  setWalletEnabled(e.target.checked);
+                  setWalletTestNotice(null);
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {walletEnabled ? 'Wallets Enabled' : 'Enable Wallets'}
+              </span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Payment Mode
+              </label>
+              <select
+                value={walletEnvironment}
+                onChange={(e) => {
+                  setWalletEnvironment(e.target.value === 'production' ? 'production' : 'sandbox');
+                  setWalletTestNotice(null);
+                }}
+                className="w-full sm:w-80 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100"
+              >
+                <option value="sandbox">Sandbox / Testing (Simulate Customer Paid)</option>
+                <option value="production">Production (Counter Till QR / Live Gateway)</option>
+              </select>
+            </div>
+
+            {/* JazzCash Box */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  JazzCash
+                </span>
+                <input
+                  type="checkbox"
+                  checked={jazzcashEnabled}
+                  onChange={(e) => {
+                    setJazzcashEnabled(e.target.checked);
+                    setWalletTestNotice(null);
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+                />
+              </label>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  JazzCash Till ID / Merchant ID
+                </label>
+                <input
+                  type="text"
+                  maxLength={BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX}
+                  value={jazzcashTillId}
+                  onChange={(e) => {
+                    setJazzcashTillId(e.target.value);
+                    setWalletTestNotice(null);
+                  }}
+                  placeholder="e.g. TILL-987654"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  JazzCash Account / Mobile #
+                </label>
+                <input
+                  type="text"
+                  maxLength={BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX}
+                  value={jazzcashAccountNumber}
+                  onChange={(e) => {
+                    setJazzcashAccountNumber(e.target.value);
+                    setWalletTestNotice(null);
+                  }}
+                  placeholder="e.g. 03001234567"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            {/* Easypaisa Box */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  Easypaisa
+                </span>
+                <input
+                  type="checkbox"
+                  checked={easypaisaEnabled}
+                  onChange={(e) => {
+                    setEasypaisaEnabled(e.target.checked);
+                    setWalletTestNotice(null);
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+                />
+              </label>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Easypaisa Store / Till ID
+                </label>
+                <input
+                  type="text"
+                  maxLength={BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX}
+                  value={easypaisaStoreId}
+                  onChange={(e) => {
+                    setEasypaisaStoreId(e.target.value);
+                    setWalletTestNotice(null);
+                  }}
+                  placeholder="e.g. EP-STORE-101"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Easypaisa Account / Mobile #
+                </label>
+                <input
+                  type="text"
+                  maxLength={BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX}
+                  value={easypaisaAccountNumber}
+                  onChange={(e) => {
+                    setEasypaisaAccountNumber(e.target.value);
+                    setWalletTestNotice(null);
+                  }}
+                  placeholder="e.g. 03451234567"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={testingWallet}
+              onClick={() => void handleTestWalletConnection()}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 cursor-pointer"
+            >
+              {testingWallet ? 'Checking Backend...' : 'Test Wallet Gateway'}
+            </button>
+          </div>
+
+          {walletTestNotice && (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                walletTestNotice.ok
+                  ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {walletTestNotice.text}
+            </div>
+          )}
+
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            Security note: Merchant gateway passwords &amp; HMAC Integrity Salt / Hash Keys stay strictly inside your backend server <code className="font-mono">.env</code> and are never saved in Firestore or the browser.
+          </p>
+        </section>
+
         {/* Color Theme Customization */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -830,6 +1126,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {fbrEnabled && (
               <div className="mt-2.5 pt-2 border-t border-dashed border-slate-300 text-[10px] text-slate-600">
                 FBR {fbrEnvironment === 'sandbox' ? 'Sandbox' : 'POS'} Fiscal Invoice &amp; QR Enabled
+              </div>
+            )}
+            {walletEnabled && (jazzcashEnabled || easypaisaEnabled) && (
+              <div className="mt-1.5 text-[10px] text-slate-600">
+                Accepted:{' '}
+                {[jazzcashEnabled ? 'JazzCash' : '', easypaisaEnabled ? 'Easypaisa' : '']
+                  .filter(Boolean)
+                  .join(' · ')}
               </div>
             )}
             <div className="mt-3 text-[10px] text-slate-500">

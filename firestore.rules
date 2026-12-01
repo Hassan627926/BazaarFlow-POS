@@ -194,6 +194,8 @@ service cloud.firestore {
           'trialStartedAt', 'maxWaiters', 'maxCounters', 'allowWaiterApp',
           'allowCloudSync', 'monthlyFeePkr', 'billingNotes',
           'fbrEnabled', 'fbrEnvironment', 'fbrPosId', 'fbrNtn', 'fbrStrn', 'fbrBranchCode',
+          'walletEnabled', 'walletEnvironment', 'jazzcashEnabled', 'jazzcashTillId', 'jazzcashAccountNumber',
+          'easypaisaEnabled', 'easypaisaStoreId', 'easypaisaAccountNumber',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -227,6 +229,14 @@ service cloud.firestore {
         (!('fbrNtn' in data) || (data.fbrNtn is string && data.fbrNtn.size() <= 24)) &&
         (!('fbrStrn' in data) || (data.fbrStrn is string && data.fbrStrn.size() <= 24)) &&
         (!('fbrBranchCode' in data) || (data.fbrBranchCode is string && data.fbrBranchCode.size() <= 40)) &&
+        (!('walletEnabled' in data) || data.walletEnabled is bool) &&
+        (!('walletEnvironment' in data) || data.walletEnvironment in ['sandbox', 'production']) &&
+        (!('jazzcashEnabled' in data) || data.jazzcashEnabled is bool) &&
+        (!('jazzcashTillId' in data) || (data.jazzcashTillId is string && data.jazzcashTillId.size() <= 40)) &&
+        (!('jazzcashAccountNumber' in data) || (data.jazzcashAccountNumber is string && data.jazzcashAccountNumber.size() <= 32)) &&
+        (!('easypaisaEnabled' in data) || data.easypaisaEnabled is bool) &&
+        (!('easypaisaStoreId' in data) || (data.easypaisaStoreId is string && data.easypaisaStoreId.size() <= 40)) &&
+        (!('easypaisaAccountNumber' in data) || (data.easypaisaAccountNumber is string && data.easypaisaAccountNumber.size() <= 32)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -278,6 +288,7 @@ service cloud.firestore {
           'orderType', 'tableNumber', 'customerId', 'customerName', 'customerPhone',
           'customerAddress', 'employeeId', 'employeeName', 'settledBy', 'status',
           'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment', 'fbrError', 'fbrReportedAt',
+          'digitalProvider', 'digitalTxnRef', 'digitalPaymentStatus', 'digitalPayerMobile', 'digitalPaidAt',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -327,6 +338,11 @@ service cloud.firestore {
         (!('fbrEnvironment' in data) || data.fbrEnvironment in ['sandbox', 'production']) &&
         (!('fbrError' in data) || (data.fbrError is string && data.fbrError.size() <= 200)) &&
         (!('fbrReportedAt' in data) || (data.fbrReportedAt is string && data.fbrReportedAt.size() <= 64)) &&
+        (!('digitalProvider' in data) || data.digitalProvider in ['jazzcash', 'easypaisa', 'bank_qr']) &&
+        (!('digitalTxnRef' in data) || (data.digitalTxnRef is string && data.digitalTxnRef.size() <= 64)) &&
+        (!('digitalPaymentStatus' in data) || data.digitalPaymentStatus in ['pending', 'paid', 'failed']) &&
+        (!('digitalPayerMobile' in data) || (data.digitalPayerMobile is string && data.digitalPayerMobile.size() <= 24)) &&
+        (!('digitalPaidAt' in data) || (data.digitalPaidAt is string && data.digitalPaidAt.size() <= 64)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1001,6 +1017,8 @@ service cloud.firestore {
               'currency', 'taxRate', 'tableCount', 'serviceChargeRate', 'defaultDeliveryFee',
               'address', 'phone', 'receiptFooter',
               'fbrEnabled', 'fbrEnvironment', 'fbrPosId', 'fbrNtn', 'fbrStrn', 'fbrBranchCode',
+              'walletEnabled', 'walletEnvironment', 'jazzcashEnabled', 'jazzcashTillId', 'jazzcashAccountNumber',
+              'easypaisaEnabled', 'easypaisaStoreId', 'easypaisaAccountNumber',
               'updatedAt'
             ])
           ) ||
@@ -1297,6 +1315,23 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment',
                 'fbrError', 'fbrReportedAt', 'updatedAt'
+              ]) && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId)) ||
+                (
+                  existing().storeId == storeId &&
+                  isActiveWaiter(storeId) &&
+                  isRestaurantStore(storeId) &&
+                  waiterCanSettleBills(storeId)
+                )
+              )
+            ) ||
+            // Action 3: Digital Wallet (JazzCash / Easypaisa) payment confirmation metadata sync
+            (
+              incoming().status == existing().status &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'digitalProvider', 'digitalTxnRef', 'digitalPaymentStatus',
+                'digitalPayerMobile', 'digitalPaidAt', 'updatedAt'
               ]) && (
                 (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
                 (existing().storeId == storeId && isActiveCounterStaff(storeId)) ||

@@ -61,6 +61,14 @@ export interface StoreBackupPayload {
     fbrNtn?: string;
     fbrStrn?: string;
     fbrBranchCode?: string;
+    walletEnabled?: boolean;
+    walletEnvironment?: 'sandbox' | 'production';
+    jazzcashEnabled?: boolean;
+    jazzcashTillId?: string;
+    jazzcashAccountNumber?: string;
+    easypaisaEnabled?: boolean;
+    easypaisaStoreId?: string;
+    easypaisaAccountNumber?: string;
   };
   collections: Record<BackupCollectionName, SerializedDoc[]>;
 }
@@ -232,6 +240,44 @@ export async function exportStoreBackupJson(
       ...(typeof (rawStore.fbrBranchCode ?? store.fbrBranchCode) === 'string' &&
       (rawStore.fbrBranchCode ?? store.fbrBranchCode)
         ? { fbrBranchCode: String(rawStore.fbrBranchCode ?? store.fbrBranchCode) }
+        : {}),
+      ...(typeof (rawStore.walletEnabled ?? store.walletEnabled) === 'boolean'
+        ? { walletEnabled: Boolean(rawStore.walletEnabled ?? store.walletEnabled) }
+        : {}),
+      ...(rawStore.walletEnvironment === 'production' || rawStore.walletEnvironment === 'sandbox'
+        ? { walletEnvironment: rawStore.walletEnvironment }
+        : store.walletEnvironment
+        ? { walletEnvironment: store.walletEnvironment }
+        : {}),
+      ...(typeof (rawStore.jazzcashEnabled ?? store.jazzcashEnabled) === 'boolean'
+        ? { jazzcashEnabled: Boolean(rawStore.jazzcashEnabled ?? store.jazzcashEnabled) }
+        : {}),
+      ...(typeof (rawStore.jazzcashTillId ?? store.jazzcashTillId) === 'string' &&
+      (rawStore.jazzcashTillId ?? store.jazzcashTillId)
+        ? { jazzcashTillId: String(rawStore.jazzcashTillId ?? store.jazzcashTillId) }
+        : {}),
+      ...(typeof (rawStore.jazzcashAccountNumber ?? store.jazzcashAccountNumber) === 'string' &&
+      (rawStore.jazzcashAccountNumber ?? store.jazzcashAccountNumber)
+        ? {
+            jazzcashAccountNumber: String(
+              rawStore.jazzcashAccountNumber ?? store.jazzcashAccountNumber
+            ),
+          }
+        : {}),
+      ...(typeof (rawStore.easypaisaEnabled ?? store.easypaisaEnabled) === 'boolean'
+        ? { easypaisaEnabled: Boolean(rawStore.easypaisaEnabled ?? store.easypaisaEnabled) }
+        : {}),
+      ...(typeof (rawStore.easypaisaStoreId ?? store.easypaisaStoreId) === 'string' &&
+      (rawStore.easypaisaStoreId ?? store.easypaisaStoreId)
+        ? { easypaisaStoreId: String(rawStore.easypaisaStoreId ?? store.easypaisaStoreId) }
+        : {}),
+      ...(typeof (rawStore.easypaisaAccountNumber ?? store.easypaisaAccountNumber) === 'string' &&
+      (rawStore.easypaisaAccountNumber ?? store.easypaisaAccountNumber)
+        ? {
+            easypaisaAccountNumber: String(
+              rawStore.easypaisaAccountNumber ?? store.easypaisaAccountNumber
+            ),
+          }
         : {}),
     },
     collections: collectionsData,
@@ -462,6 +508,36 @@ export async function restoreStoreBackupJson(params: {
         : {}),
       ...(typeof p.fbrBranchCode === 'string'
         ? { fbrBranchCode: clampStr(p.fbrBranchCode, BLUEPRINT_LIMITS.FBR_BRANCH_MAX) }
+        : {}),
+      ...(typeof p.walletEnabled === 'boolean' ? { walletEnabled: p.walletEnabled } : {}),
+      ...(p.walletEnvironment === 'production' || p.walletEnvironment === 'sandbox'
+        ? { walletEnvironment: p.walletEnvironment }
+        : {}),
+      ...(typeof p.jazzcashEnabled === 'boolean' ? { jazzcashEnabled: p.jazzcashEnabled } : {}),
+      ...(typeof p.jazzcashTillId === 'string'
+        ? { jazzcashTillId: clampStr(p.jazzcashTillId, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX) }
+        : {}),
+      ...(typeof p.jazzcashAccountNumber === 'string'
+        ? {
+            jazzcashAccountNumber: clampStr(
+              p.jazzcashAccountNumber,
+              BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX
+            ),
+          }
+        : {}),
+      ...(typeof p.easypaisaEnabled === 'boolean'
+        ? { easypaisaEnabled: p.easypaisaEnabled }
+        : {}),
+      ...(typeof p.easypaisaStoreId === 'string'
+        ? { easypaisaStoreId: clampStr(p.easypaisaStoreId, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX) }
+        : {}),
+      ...(typeof p.easypaisaAccountNumber === 'string'
+        ? {
+            easypaisaAccountNumber: clampStr(
+              p.easypaisaAccountNumber,
+              BLUEPRINT_LIMITS.WALLET_ACCOUNT_MAX
+            ),
+          }
         : {}),
       updatedAt: serverTimestamp(),
     };
@@ -842,6 +918,29 @@ export async function restoreStoreBackupJson(params: {
     }
     if (typeof raw.fbrReportedAt === 'string' && raw.fbrReportedAt) {
       data.fbrReportedAt = clampStr(raw.fbrReportedAt, BLUEPRINT_LIMITS.FBR_REPORTED_AT_MAX);
+    }
+    if (
+      raw.digitalProvider === 'jazzcash' ||
+      raw.digitalProvider === 'easypaisa' ||
+      raw.digitalProvider === 'bank_qr'
+    ) {
+      data.digitalProvider = raw.digitalProvider;
+    }
+    if (typeof raw.digitalTxnRef === 'string' && raw.digitalTxnRef) {
+      data.digitalTxnRef = clampStr(raw.digitalTxnRef, BLUEPRINT_LIMITS.DIGITAL_TXN_REF_MAX);
+    }
+    if (
+      raw.digitalPaymentStatus === 'pending' ||
+      raw.digitalPaymentStatus === 'paid' ||
+      raw.digitalPaymentStatus === 'failed'
+    ) {
+      data.digitalPaymentStatus = raw.digitalPaymentStatus;
+    }
+    if (typeof raw.digitalPayerMobile === 'string' && raw.digitalPayerMobile) {
+      data.digitalPayerMobile = clampStr(raw.digitalPayerMobile, BLUEPRINT_LIMITS.DIGITAL_MOBILE_MAX);
+    }
+    if (typeof raw.digitalPaidAt === 'string' && raw.digitalPaidAt) {
+      data.digitalPaidAt = clampStr(raw.digitalPaidAt, BLUEPRINT_LIMITS.DIGITAL_PAID_AT_MAX);
     }
 
     const saleRef = doc(db, 'stores', storeId, 'sales', raw.id);

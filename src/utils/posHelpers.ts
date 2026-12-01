@@ -131,7 +131,10 @@ export function getSaleTenderBreakdown(
 }
 
 export function formatSalePaymentLabel(
-  sale: Pick<Sale, 'paymentMethod' | 'paymentSplit' | 'total' | 'creditPaidAmount' | 'creditBalanceAdded'>,
+  sale: Pick<
+    Sale,
+    'paymentMethod' | 'paymentSplit' | 'total' | 'creditPaidAmount' | 'creditBalanceAdded' | 'digitalProvider'
+  >,
   currency?: string
 ): string {
   if (sale.paymentMethod === 'credit') {
@@ -144,7 +147,12 @@ export function formatSalePaymentLabel(
     return `UDHAAR (${fmt(due)} due)`;
   }
   if (sale.paymentMethod !== 'split') {
-    return sale.paymentMethod === 'bank_qr' ? 'BANK/QR' : sale.paymentMethod.toUpperCase();
+    if (sale.paymentMethod === 'bank_qr') {
+      if (sale.digitalProvider === 'jazzcash') return 'JAZZCASH';
+      if (sale.digitalProvider === 'easypaisa') return 'EASYPAISA';
+      return 'BANK/QR';
+    }
+    return sale.paymentMethod.toUpperCase();
   }
   const split = getSaleTenderBreakdown(sale);
   const fmt = (val: number) => (currency ? formatMoney(val, currency) : val.toFixed(2));
@@ -376,6 +384,8 @@ export function exportDailySummaryCSV(
       'Tax',
       'Total',
       'Profit',
+      'Wallet Provider',
+      'Digital Txn Ref',
       'FBR Invoice #',
     ],
     ...daySales.map((s) => [
@@ -394,6 +404,14 @@ export function exportDailySummaryCSV(
       s.taxAmount.toFixed(2),
       s.total.toFixed(2),
       s.profit.toFixed(2),
+      s.digitalProvider === 'jazzcash'
+        ? 'JazzCash'
+        : s.digitalProvider === 'easypaisa'
+        ? 'Easypaisa'
+        : s.paymentMethod === 'bank_qr'
+        ? 'Bank/QR'
+        : '-',
+      s.digitalTxnRef || '-',
       s.fbrInvoiceNumber || '-',
     ]),
   ];
@@ -425,6 +443,8 @@ export function exportSalesLedgerCSV(
     'Tax',
     'Total',
     ...(hideProfit ? [] : ['Cost', 'Profit']),
+    'Wallet Provider',
+    'Digital Txn Ref',
     'FBR Invoice #',
   ];
   const rows: (string | number)[][] = [
@@ -446,6 +466,14 @@ export function exportSalesLedgerCSV(
       s.taxAmount.toFixed(2),
       s.total.toFixed(2),
       ...(hideProfit ? [] : [s.totalCost.toFixed(2), s.profit.toFixed(2)]),
+      s.digitalProvider === 'jazzcash'
+        ? 'JazzCash'
+        : s.digitalProvider === 'easypaisa'
+        ? 'Easypaisa'
+        : s.paymentMethod === 'bank_qr'
+        ? 'Bank/QR'
+        : '-',
+      s.digitalTxnRef || '-',
       s.fbrInvoiceNumber || '-',
     ]),
   ];

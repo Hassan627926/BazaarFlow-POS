@@ -33,6 +33,7 @@ import {
   BLUEPRINT_LIMITS,
   type CartItem,
   type Customer,
+  type DigitalWalletProvider,
   type Employee,
   type ExpensePaymentMethod,
   type KotKitchenStatus,
@@ -53,6 +54,8 @@ import {
   isStoreFbrReady,
   reportSaleToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
+import { getEnabledWalletProviders } from '../utils/walletClient';
+import { DigitalWalletModal, type ConfirmedDigitalPayment } from './DigitalWalletModal';
 import {
   computeSplitPaymentSettlement,
   formatDailyToken,
@@ -65,6 +68,7 @@ import {
   isProductStockTracked,
   KITCHEN_QUICK_NOTES,
 } from '../utils/posHelpers';
+import { evaluateStoreSubscription } from '../utils/subscription';
 import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface BillingViewProps {
@@ -181,7 +185,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
   );
   const [deliveryFeeInput, setDeliveryFeeInput] = useState<string>('0');
   const [discountInput, setDiscountInput] = useState<string>('0');
+  const enabledWallets = useMemo(() => getEnabledWalletProviders(store), [store]);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
+  const [digitalProvider, setDigitalProvider] = useState<DigitalWalletProvider>(() =>
+    getEnabledWalletProviders(store)[0] ?? 'bank_qr'
+  );
+  const [confirmedDigitalPay, setConfirmedDigitalPay] = useState<ConfirmedDigitalPayment | null>(
+    null
+  );
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [pendingWalletAutoPrint, setPendingWalletAutoPrint] = useState(true);
   const [amountTenderedInput, setAmountTenderedInput] = useState<string>('');
   const [splitCashInput, setSplitCashInput] = useState<string>('');
   const [splitCardInput, setSplitCardInput] = useState<string>('');
@@ -265,7 +278,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
   // Sync manual/default bill tax input whenever active store or its default tax rate changes
   useEffect(() => {
     setTaxRateInput(String(store.taxRate ?? 0));
-  }, [store.id, store.taxRate]);
+    setDigitalProvider(enabledWallets[0] ?? 'bank_qr');
+    setConfirmedDigitalPay(null);
+  }, [store.id, store.taxRate, enabledWallets]);
 
   useEffect(() => {
     if (lockedEmployee && !selectedEmployeeId) {
@@ -401,7 +416,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const formatFirestoreActionError = (err: unknown, fallback: string) => {
     const rawMsg = err instanceof Error ? err.message : String(err ?? '');
     if (rawMsg.toLowerCase().includes('permission')) {
-      return 'Firestore permission denied: please publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.';
+      const subState = evaluateStoreSubscription(store, Date.now());
+      if (subState.isLocked) {
+        return 'Store trial or subscription has expired / been suspended. Open Super Admin → Stores & Plans (or update subscriptionExpiresAt in Firestore) to renew access.';
+      }
+      return 'Firestore permission denied: please copy the full latest firestore.rules, click Publish in Firebase Console → Firestore Database → Rules, wait ~15 seconds, and try again.';
     }
     return rawMsg || fallback;
   };
@@ -894,6 +913,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
     );
     setDiscountInput('0');
     setPaymentMethod('cash');
+    setDigitalProvider(enabledWallets[0] ?? 'bank_qr');
+    setConfirmedDigitalPay(null);
+    setWalletModalOpen(false);
     setAmountTenderedInput('');
     setSplitCashInput('');
     setSplitCardInput('');
@@ -2015,7 +2037,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
   /**
    * Complete Final Bill (works for Retail, Takeaway, Delivery, Empty Dine-In, and Settling Occupied Dine-In Tables)
    */
-  const handleCheckout = async (autoPrint: boolean) => {
+  const handleCheckout = async (
+    autoPrint: boolean,
+    digitalOverride?: ConfirmedDigitalPayment
+  ) => {
     if (combinedItems.length === 0) {
       setCheckoutError('Add at least one item to create a bill.');
       return;
@@ -2116,6 +2141,27 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
     }
 
+    const activeDigitalPay =
+      paymentMethod === 'bank_qr' &&
+      (digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa')
+        ? digitalOverride ??
+          (confirmedDigitalPay && confirmedDigitalPay.provider === digitalProvider
+            ? confirmedDigitalPay
+            : null)
+        : null;
+
+    if (
+      paymentMethod === 'bank_qr' &&
+      (digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa') &&
+      grandTotal > 0 &&
+      !activeDigitalPay
+    ) {
+      setPendingWalletAutoPrint(autoPrint);
+      setCheckoutError(null);
+      setWalletModalOpen(true);
+      return;
+    }
+
     setProcessing(true);
     setCheckoutError(null);
 
@@ -2198,6 +2244,24 @@ export const BillingView: React.FC<BillingViewProps> = ({
               creditBalanceAdded: creditAdded,
               ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
             }
+          : {}),
+        ...(activeDigitalPay
+          ? {
+              digitalProvider: activeDigitalPay.provider,
+              digitalTxnRef: activeDigitalPay.txnRef.slice(0, BLUEPRINT_LIMITS.DIGITAL_TXN_REF_MAX),
+              digitalPaymentStatus: activeDigitalPay.status,
+              ...(activeDigitalPay.payerMobile
+                ? {
+                    digitalPayerMobile: activeDigitalPay.payerMobile.slice(
+                      0,
+                      BLUEPRINT_LIMITS.DIGITAL_MOBILE_MAX
+                    ),
+                  }
+                : {}),
+              digitalPaidAt: activeDigitalPay.paidAt.slice(0, BLUEPRINT_LIMITS.DIGITAL_PAID_AT_MAX),
+            }
+          : paymentMethod === 'bank_qr'
+          ? { digitalProvider: 'bank_qr' as const }
           : {}),
         amountTendered: finalAmountTendered,
         changeDue: finalChangeDue,
@@ -2424,6 +2488,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
               ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
             }
           : {}),
+        ...(activeDigitalPay
+          ? {
+              digitalProvider: activeDigitalPay.provider,
+              digitalTxnRef: activeDigitalPay.txnRef,
+              digitalPaymentStatus: activeDigitalPay.status,
+              ...(activeDigitalPay.payerMobile
+                ? { digitalPayerMobile: activeDigitalPay.payerMobile }
+                : {}),
+              digitalPaidAt: activeDigitalPay.paidAt,
+            }
+          : paymentMethod === 'bank_qr'
+          ? { digitalProvider: 'bank_qr' as const }
+          : {}),
         amountTendered: finalAmountTendered,
         changeDue: finalChangeDue,
         orderType: effectiveOrderType,
@@ -2452,19 +2529,38 @@ export const BillingView: React.FC<BillingViewProps> = ({
       };
 
       let printableSale: Sale = completedSale;
+      const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       const fbrSyncPromise = isStoreFbrReady(store)
-        ? reportSaleToFbrAndSyncFirestore({ store, sale: completedSale }).then((patch) => {
-            applyFbrPatchToState(patch);
-            printableSale = { ...completedSale, ...patch };
-            return patch;
+        ? new Promise<void>((resolve) => {
+            let settled = false;
+            const handlePatch = (patch: Partial<Sale>) => {
+              printableSale = { ...completedSale, ...patch };
+              applyFbrPatchToState(patch);
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            };
+            void reportSaleToFbrAndSyncFirestore({
+              store,
+              sale: completedSale,
+              onResult: handlePatch,
+            })
+              .then(handlePatch)
+              .catch(() => {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              });
           })
         : null;
 
-      if (autoPrint && fbrSyncPromise) {
-        // Wait briefly (up to 1.8s) so thermal receipts include FBR Invoice # & QR immediately when online
+      if (fbrSyncPromise && isOnlineNow) {
+        // Wait briefly (up to 5s) for the fast FBR backend response so receipts & PDFs include FBR Invoice # & QR automatically
         await Promise.race([
           fbrSyncPromise,
-          new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
         ]);
       }
 
@@ -3457,6 +3553,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   type="button"
                   onClick={() => {
                     setPaymentMethod(id);
+                    if (id === 'bank_qr' && enabledWallets.length > 0 && digitalProvider === 'bank_qr') {
+                      setDigitalProvider(enabledWallets[0]);
+                    }
                     setCheckoutError(null);
                   }}
                   className={`flex items-center justify-center gap-1 rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
@@ -3470,6 +3569,104 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 </button>
               ))}
             </div>
+
+            {/* Digital Wallet Selector (JazzCash / Easypaisa / Bank QR) */}
+            {paymentMethod === 'bank_qr' && enabledWallets.length > 0 && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    Choose Wallet / QR Channel
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                    {store.walletEnvironment === 'production' ? 'Live Till QR' : 'Sandbox'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {enabledWallets.includes('jazzcash') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDigitalProvider('jazzcash');
+                        setConfirmedDigitalPay(null);
+                        setCheckoutError(null);
+                      }}
+                      className={`rounded-md border py-1.5 px-2 text-xs font-semibold cursor-pointer ${
+                        digitalProvider === 'jazzcash'
+                          ? 'border-red-500 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      JazzCash
+                    </button>
+                  )}
+                  {enabledWallets.includes('easypaisa') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDigitalProvider('easypaisa');
+                        setConfirmedDigitalPay(null);
+                        setCheckoutError(null);
+                      }}
+                      className={`rounded-md border py-1.5 px-2 text-xs font-semibold cursor-pointer ${
+                        digitalProvider === 'easypaisa'
+                          ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Easypaisa
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDigitalProvider('bank_qr');
+                      setConfirmedDigitalPay(null);
+                      setCheckoutError(null);
+                    }}
+                    className={`rounded-md border py-1.5 px-2 text-xs font-medium cursor-pointer ${
+                      digitalProvider === 'bank_qr'
+                        ? 'brand-border brand-soft-bg brand-text'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Manual QR
+                  </button>
+                </div>
+
+                {(digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa') && (
+                  confirmedDigitalPay && confirmedDigitalPay.provider === digitalProvider ? (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-300">
+                      <span className="truncate font-mono">
+                        Paid · Ref: {confirmedDigitalPay.txnRef}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmedDigitalPay(null)}
+                        className="font-semibold underline shrink-0 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>QR &amp; verification modal opens at checkout.</span>
+                      {grandTotal > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingWalletAutoPrint(true);
+                            setWalletModalOpen(true);
+                          }}
+                          className="font-semibold brand-text hover:underline shrink-0 cursor-pointer"
+                        >
+                          Open QR
+                        </button>
+                      )}
+                    </div>
+                  )
+                )}
+              </div>
+            )}
 
             {/* Cash Received & Change / Baqaya Calculator */}
             {paymentMethod === 'cash' && (
@@ -4822,6 +5019,23 @@ export const BillingView: React.FC<BillingViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {(digitalProvider === 'jazzcash' || digitalProvider === 'easypaisa') && (
+        <DigitalWalletModal
+          open={walletModalOpen}
+          store={store}
+          provider={digitalProvider}
+          amount={grandTotal}
+          initialMobile={customerPhone}
+          invoiceHint={activeOrderToken ? `TKN-${activeOrderToken}` : ''}
+          onClose={() => setWalletModalOpen(false)}
+          onConfirmed={(confirmed) => {
+            setConfirmedDigitalPay(confirmed);
+            setWalletModalOpen(false);
+            void handleCheckout(pendingWalletAutoPrint, confirmed);
+          }}
+        />
       )}
     </div>
   );

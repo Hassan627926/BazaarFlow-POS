@@ -428,7 +428,22 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                           </div>
                         </div>
                       ) : (
-                        <span className="uppercase">{sale.paymentMethod.replace('_', '/')}</span>
+                        <div>
+                          <span className="uppercase">
+                            {sale.paymentMethod === 'bank_qr'
+                              ? sale.digitalProvider === 'jazzcash'
+                                ? 'JAZZCASH'
+                                : sale.digitalProvider === 'easypaisa'
+                                ? 'EASYPAISA'
+                                : 'BANK/QR'
+                              : sale.paymentMethod.replace('_', '/')}
+                          </span>
+                          {sale.digitalTxnRef && (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[140px]">
+                              Ref: {sale.digitalTxnRef}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="py-3 px-4">
@@ -730,11 +745,33 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="pt-1.5 flex justify-between border-t border-dashed border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
-                  <span>Payment Method</span>
-                  <span className="font-mono uppercase">
-                    {selectedSale.paymentMethod.replace('_', '/')}
-                  </span>
+                <div className="pt-1.5 space-y-1 border-t border-dashed border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                  <div className="flex justify-between">
+                    <span>Payment Method</span>
+                    <span className="font-mono uppercase font-semibold text-slate-900 dark:text-slate-100">
+                      {selectedSale.paymentMethod === 'bank_qr'
+                        ? selectedSale.digitalProvider === 'jazzcash'
+                          ? 'JAZZCASH'
+                          : selectedSale.digitalProvider === 'easypaisa'
+                          ? 'EASYPAISA'
+                          : 'BANK/QR'
+                        : selectedSale.paymentMethod.replace('_', '/')}
+                    </span>
+                  </div>
+                  {selectedSale.digitalTxnRef && (
+                    <div className="flex justify-between text-xs">
+                      <span>Wallet Txn Ref</span>
+                      <span className="font-mono text-slate-900 dark:text-slate-100">
+                        {selectedSale.digitalTxnRef}
+                      </span>
+                    </div>
+                  )}
+                  {selectedSale.digitalPayerMobile && (
+                    <div className="flex justify-between text-xs">
+                      <span>Wallet Mobile</span>
+                      <span className="font-mono">{selectedSale.digitalPayerMobile}</span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

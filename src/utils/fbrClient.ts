@@ -120,15 +120,18 @@ export async function reportInvoiceToFbrBackend(params: {
 export async function reportSaleToFbrAndSyncFirestore(params: {
   store: StoreConfig;
   sale: Sale;
+  onResult?: (patch: FbrSyncPatch) => void;
 }): Promise<FbrSyncPatch> {
-  const { store, sale } = params;
+  const { store, sale, onResult } = params;
   const environment = getStoreFbrEnvironment(store);
 
   if (!isStoreFbrReady(store)) {
-    return {
+    const patch: FbrSyncPatch = {
       fbrStatus: 'not_required',
       fbrEnvironment: environment,
     };
+    onResult?.(patch);
+    return patch;
   }
 
   let patch: FbrSyncPatch;
@@ -167,6 +170,9 @@ export async function reportSaleToFbrAndSyncFirestore(params: {
       fbrError: msg.slice(0, BLUEPRINT_LIMITS.FBR_ERROR_MAX),
     };
   }
+
+  // Notify UI/receipt immediately before waiting for Firestore persistence
+  onResult?.(patch);
 
   // Persist FBR result onto the Firestore sale record non-blockingly
   try {

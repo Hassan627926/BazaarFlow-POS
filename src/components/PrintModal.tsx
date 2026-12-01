@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, ExternalLink, FileText, MessageCircle, Printer, X } from 'lucide-react';
+import { Download, ExternalLink, FileText, MessageCircle, Printer, RefreshCw, X } from 'lucide-react';
 import type {
   CashShift,
   Customer,
@@ -12,7 +12,12 @@ import type {
   Supplier,
   SupplierPayment,
 } from '../types';
-import { generateQrDataUrl } from '../utils/fbrClient';
+import {
+  generateQrDataUrl,
+  isStoreFbrReady,
+  reportSaleToFbrAndSyncFirestore,
+  type FbrSyncPatch,
+} from '../utils/fbrClient';
 import {
   formatDailyToken,
   formatDateTime,
@@ -135,12 +140,26 @@ function buildWhatsAppReceiptText(sale: Sale, store: StoreConfig, isProforma = f
       }
       lines.push(`*Added to Udhaar: ${formatMoney(creditAdded, store.currency)}*`);
     } else {
+      const payLabel =
+        sale.paymentMethod === 'bank_qr'
+          ? sale.digitalProvider === 'jazzcash'
+            ? 'JAZZCASH'
+            : sale.digitalProvider === 'easypaisa'
+            ? 'EASYPAISA'
+            : 'BANK/QR'
+          : sale.paymentMethod.replace('_', '/').toUpperCase();
       lines.push(
-        `Payment (${sale.paymentMethod.replace('_', '/').toUpperCase()}): ${formatMoney(
+        `Payment (${payLabel}): ${formatMoney(
           sale.amountTendered,
           store.currency
         )}`
       );
+      if (sale.digitalTxnRef) {
+        lines.push(`Wallet Ref #: ${sale.digitalTxnRef}`);
+      }
+      if (sale.digitalPayerMobile) {
+        lines.push(`Wallet Mobile: ${sale.digitalPayerMobile}`);
+      }
     }
   } else {
     lines.push('_Payment Pending_');
@@ -272,11 +291,21 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [counterPrintSent, setCounterPrintSent] = useState<boolean>(false);
   const [counterPrintError, setCounterPrintError] = useState<string | null>(null);
   const [fbrQrDataUrl, setFbrQrDataUrl] = useState<string>('');
+  const [fbrOverride, setFbrOverride] = useState<{ saleId: string; patch: FbrSyncPatch } | null>(null);
+  const [fbrSyncing, setFbrSyncing] = useState<boolean>(false);
   const autoPrintedKeyRef = useRef<string | null>(null);
+  const autoSyncedFbrSaleIdsRef = useRef<Set<string>>(new Set());
+
+  const effectiveReceiptSale: Sale | null =
+    job && job.type === 'receipt'
+      ? fbrOverride && fbrOverride.saleId === job.sale.id
+        ? { ...job.sale, ...fbrOverride.patch }
+        : job.sale
+      : null;
 
   const receiptQrText =
-    job && job.type === 'receipt' && !job.isProforma
-      ? job.sale.fbrQrData || job.sale.fbrInvoiceNumber || ''
+    effectiveReceiptSale && job?.type === 'receipt' && !job.isProforma
+      ? effectiveReceiptSale.fbrQrData || effectiveReceiptSale.fbrInvoiceNumber || ''
       : '';
 
   useEffect(() => {
@@ -324,10 +353,52 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     }
   }, [job]);
 
+  const activeModalSaleIdRef = useRef<string | null>(null);
+  activeModalSaleIdRef.current =
+    job && job.type === 'receipt' && !job.isProforma ? job.sale.id : null;
+
+  // Automatic FBR sync safety net when opening any pending receipt while online
+  useEffect(() => {
+    if (
+      !job ||
+      job.type !== 'receipt' ||
+      job.isProforma ||
+      !effectiveReceiptSale ||
+      !isStoreFbrReady(store) ||
+      effectiveReceiptSale.status !== 'completed' ||
+      effectiveReceiptSale.fbrInvoiceNumber ||
+      effectiveReceiptSale.fbrStatus === 'failed' ||
+      effectiveReceiptSale.fbrError ||
+      (typeof navigator !== 'undefined' && !navigator.onLine)
+    ) {
+      return;
+    }
+
+    const saleId = effectiveReceiptSale.id;
+    if (autoSyncedFbrSaleIdsRef.current.has(saleId)) return;
+    autoSyncedFbrSaleIdsRef.current.add(saleId);
+
+    setFbrSyncing(true);
+    void reportSaleToFbrAndSyncFirestore({
+      store,
+      sale: effectiveReceiptSale,
+      onResult: (patch) => {
+        if (activeModalSaleIdRef.current === saleId) {
+          setFbrOverride({ saleId, patch });
+        }
+      },
+    }).finally(() => {
+      if (activeModalSaleIdRef.current === saleId) {
+        setFbrSyncing(false);
+      }
+    });
+  }, [job, effectiveReceiptSale, store]);
+
   // Automatic print trigger for dedicated Counter/Kitchen Auto-Print & remote Waiter Counter Print requests
   useEffect(() => {
     const canAutoPrint =
       !onSendToCounterPrint &&
+      !fbrSyncing &&
       job &&
       (job.type === 'kot' || job.type === 'receipt') &&
       job.autoPrint;
@@ -389,7 +460,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       window.removeEventListener('beforeprint', handleBeforePrint);
       window.removeEventListener('afterprint', handleAfterPrint);
     };
-  }, [job, onClose, onMarkKotPrinted, onMarkCounterPrintDone, onSendToCounterPrint]);
+  }, [job, fbrSyncing, onClose, onMarkKotPrinted, onMarkCounterPrintDone, onSendToCounterPrint]);
 
   if (!job) return null;
 
@@ -466,13 +537,13 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     if (printEventFired) return;
 
     // Native print dialog was blocked by sandboxed iframe / WebView — fall back cleanly
-    if (job.type === 'receipt') {
+    if (job.type === 'receipt' && effectiveReceiptSale) {
       setPdfBusy(true);
       setPdfError(null);
       try {
         const { generateReceiptPdfFile, triggerPdfDownload } = await import('../utils/receiptPdf');
         const { blob, filename } = await generateReceiptPdfFile(
-          job.sale,
+          effectiveReceiptSale,
           store,
           paperWidth,
           !!job.isProforma
@@ -499,8 +570,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const isProformaReceipt = job.type === 'receipt' && !!job.isProforma;
 
   const receiptWhatsAppText =
-    job.type === 'receipt'
-      ? buildWhatsAppReceiptText(job.sale, store, isProformaReceipt)
+    job.type === 'receipt' && effectiveReceiptSale
+      ? buildWhatsAppReceiptText(effectiveReceiptSale, store, isProformaReceipt)
       : job.type === 'udhaar_slip'
       ? buildWhatsAppUdhaarText(job.customer, job.entry, store)
       : job.type === 'purchase_bill'
@@ -520,11 +591,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     ? `https://wa.me/${formattedWaDigits}?text=${encodeURIComponent(receiptWhatsAppText)}`
     : '';
   const whatsappPdfCaption =
-    job.type === 'receipt'
-      ? `${isProformaReceipt ? 'Customer Bill (Unpaid)' : 'Bill'} ${job.sale.invoiceNumber} from ${
+    job.type === 'receipt' && effectiveReceiptSale
+      ? `${isProformaReceipt ? 'Customer Bill (Unpaid)' : 'Bill'} ${effectiveReceiptSale.invoiceNumber} from ${
           store.name
         } — ${isProformaReceipt ? 'Total Payable' : 'Grand Total'}: ${formatMoney(
-          job.sale.total,
+          effectiveReceiptSale.total,
           store.currency
         )}. Please find the attached PDF bill.`
       : '';
@@ -533,14 +604,30 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       ? `https://wa.me/${formattedWaDigits}?text=${encodeURIComponent(whatsappPdfCaption)}`
       : '';
 
+  const handleSyncFbrNow = async () => {
+    if (job.type !== 'receipt' || !effectiveReceiptSale || isProformaReceipt || fbrSyncing) return;
+    setFbrSyncing(true);
+    try {
+      await reportSaleToFbrAndSyncFirestore({
+        store,
+        sale: effectiveReceiptSale,
+        onResult: (patch) => {
+          setFbrOverride({ saleId: effectiveReceiptSale.id, patch });
+        },
+      });
+    } finally {
+      setFbrSyncing(false);
+    }
+  };
+
   const handleDownloadPdf = async () => {
-    if (job.type !== 'receipt') return;
+    if (job.type !== 'receipt' || !effectiveReceiptSale) return;
     setPdfBusy(true);
     setPdfError(null);
     try {
       const { generateReceiptPdfFile, triggerPdfDownload } = await import('../utils/receiptPdf');
       const { blob, filename } = await generateReceiptPdfFile(
-        job.sale,
+        effectiveReceiptSale,
         store,
         paperWidth,
         isProformaReceipt
@@ -555,7 +642,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   };
 
   const handleSharePdfWhatsApp = async () => {
-    if (job.type !== 'receipt') return;
+    if (job.type !== 'receipt' || !effectiveReceiptSale) return;
     setPdfBusy(true);
     setPdfError(null);
     setPdfNotice(null);
@@ -563,7 +650,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     try {
       const { generateReceiptPdfFile, triggerPdfDownload } = await import('../utils/receiptPdf');
       const { blob, file, filename } = await generateReceiptPdfFile(
-        job.sale,
+        effectiveReceiptSale,
         store,
         paperWidth,
         isProformaReceipt
@@ -852,9 +939,33 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               </div>
             </div>
           ) : (
-            <div className="flex justify-between pt-1">
-              <span>Payment ({sale.paymentMethod.replace('_', '/').toUpperCase()})</span>
-              <span className="tabular-nums">{formatMoney(sale.amountTendered, store.currency)}</span>
+            <div className="pt-1 space-y-0.5">
+              <div className="flex justify-between">
+                <span>
+                  Payment (
+                  {sale.paymentMethod === 'bank_qr'
+                    ? sale.digitalProvider === 'jazzcash'
+                      ? 'JAZZCASH'
+                      : sale.digitalProvider === 'easypaisa'
+                      ? 'EASYPAISA'
+                      : 'BANK/QR'
+                    : sale.paymentMethod.replace('_', '/').toUpperCase()}
+                  )
+                </span>
+                <span className="tabular-nums">{formatMoney(sale.amountTendered, store.currency)}</span>
+              </div>
+              {sale.digitalTxnRef && (
+                <div className="flex justify-between text-[10px] text-slate-600">
+                  <span>Wallet Ref #</span>
+                  <span className="tabular-nums">{sale.digitalTxnRef}</span>
+                </div>
+              )}
+              {sale.digitalPayerMobile && (
+                <div className="flex justify-between text-[10px] text-slate-600">
+                  <span>Wallet Mobile</span>
+                  <span className="tabular-nums">{sale.digitalPayerMobile}</span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1809,6 +1920,33 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
         )}
 
+        {job.type === 'receipt' &&
+          !isProformaReceipt &&
+          effectiveReceiptSale &&
+          isStoreFbrReady(store) &&
+          effectiveReceiptSale.status === 'completed' &&
+          !effectiveReceiptSale.fbrInvoiceNumber && (
+            <div className="border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs no-print">
+              <div className="text-amber-900 dark:text-amber-200 min-w-0">
+                <span className="font-semibold">
+                  {fbrSyncing ? 'Syncing with FBR:' : 'FBR sync pending:'}
+                </span>{' '}
+                {fbrSyncing
+                  ? 'Fetching FBR invoice number & verification QR automatically...'
+                  : effectiveReceiptSale.fbrError || 'This receipt does not have an FBR invoice number yet.'}
+              </div>
+              <button
+                type="button"
+                disabled={fbrSyncing}
+                onClick={() => void handleSyncFbrNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${fbrSyncing ? 'animate-spin' : ''}`} />
+                <span>{fbrSyncing ? 'Syncing...' : 'Retry FBR Sync'}</span>
+              </button>
+            </div>
+          )}
+
         {/* WhatsApp Share Bar (Receipt, Udhaar Slip, Purchase Bill, or Supplier Slip) */}
         {isWhatsAppSupportedJob && (
           <div className="border-b border-slate-200 dark:border-slate-800 bg-emerald-50/70 dark:bg-emerald-950/25 px-5 py-3 space-y-2.5 no-print">
@@ -1900,7 +2038,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
         )}
 
         <div className="p-5 max-h-[78vh] overflow-y-auto print:max-h-none print:overflow-visible print:p-0">
-          {job.type === 'receipt' && renderReceipt(job.sale, isProformaReceipt)}
+          {job.type === 'receipt' && effectiveReceiptSale && renderReceipt(effectiveReceiptSale, isProformaReceipt)}
           {job.type === 'kot' && renderKOT(job.sale, job.isAddOn, job.isRevised, job.changeNotes)}
           {job.type === 'barcodes' && renderBarcodeSheet(job.labels)}
           {job.type === 'daily_report' &&

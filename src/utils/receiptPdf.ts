@@ -370,12 +370,26 @@ function renderReceiptIntoDoc(
         baseFont
       );
     } else {
+      const payLabel =
+        sale.paymentMethod === 'bank_qr'
+          ? sale.digitalProvider === 'jazzcash'
+            ? 'JAZZCASH'
+            : sale.digitalProvider === 'easypaisa'
+            ? 'EASYPAISA'
+            : 'BANK/QR'
+          : sale.paymentMethod.replace('_', '/').toUpperCase();
       drawKeyValue(
-        `Payment (${sale.paymentMethod.replace('_', '/').toUpperCase()})`,
+        `Payment (${payLabel})`,
         formatMoney(sale.amountTendered, store.currency),
         false,
         baseFont
       );
+      if (sale.digitalTxnRef) {
+        drawKeyValue('Wallet Txn Ref', sale.digitalTxnRef, false, smallFont);
+      }
+      if (sale.digitalPayerMobile) {
+        drawKeyValue('Wallet Mobile', sale.digitalPayerMobile, false, smallFont);
+      }
     }
   } else {
     doc.setFont('helvetica', 'bold');
