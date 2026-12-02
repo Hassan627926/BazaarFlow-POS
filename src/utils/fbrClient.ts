@@ -120,9 +120,10 @@ export async function reportInvoiceToFbrBackend(params: {
 export async function reportSaleToFbrAndSyncFirestore(params: {
   store: StoreConfig;
   sale: Sale;
+  skipFirestoreSync?: boolean;
   onResult?: (patch: FbrSyncPatch) => void;
 }): Promise<FbrSyncPatch> {
-  const { store, sale, onResult } = params;
+  const { store, sale, skipFirestoreSync, onResult } = params;
   const environment = getStoreFbrEnvironment(store);
 
   if (!isStoreFbrReady(store)) {
@@ -174,20 +175,29 @@ export async function reportSaleToFbrAndSyncFirestore(params: {
   // Notify UI/receipt immediately before waiting for Firestore persistence
   onResult?.(patch);
 
+  if (skipFirestoreSync) {
+    return patch;
+  }
+
   // Persist FBR result onto the Firestore sale record non-blockingly
   try {
-    await commitFirestoreWrite(() =>
-      updateDoc(doc(db, 'stores', store.id, 'sales', sale.id), {
-        fbrStatus: patch.fbrStatus,
-        fbrEnvironment: patch.fbrEnvironment,
-        ...(patch.fbrInvoiceNumber !== undefined
-          ? { fbrInvoiceNumber: patch.fbrInvoiceNumber }
-          : {}),
-        ...(patch.fbrQrData !== undefined ? { fbrQrData: patch.fbrQrData } : {}),
-        ...(patch.fbrError !== undefined ? { fbrError: patch.fbrError } : {}),
-        ...(patch.fbrReportedAt !== undefined ? { fbrReportedAt: patch.fbrReportedAt } : {}),
-        updatedAt: serverTimestamp(),
-      })
+    await commitFirestoreWrite(
+      () =>
+        updateDoc(doc(db, 'stores', store.id, 'sales', sale.id), {
+          fbrStatus: patch.fbrStatus,
+          fbrEnvironment: patch.fbrEnvironment,
+          ...(patch.fbrInvoiceNumber !== undefined
+            ? { fbrInvoiceNumber: patch.fbrInvoiceNumber }
+            : {}),
+          ...(patch.fbrQrData !== undefined ? { fbrQrData: patch.fbrQrData } : {}),
+          ...(patch.fbrError !== undefined ? { fbrError: patch.fbrError } : {}),
+          ...(patch.fbrReportedAt !== undefined ? { fbrReportedAt: patch.fbrReportedAt } : {}),
+          updatedAt: serverTimestamp(),
+        }),
+      {
+        graceMs: 8000,
+        suppressGlobalSyncError: true,
+      }
     );
   } catch {
     // Firestore offline cache or rules lag will not crash checkout

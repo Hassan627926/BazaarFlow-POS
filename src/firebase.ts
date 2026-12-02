@@ -146,8 +146,8 @@ if (typeof window !== 'undefined') {
 
 /**
  * Runs a Firestore write/batch commit in an offline-first way:
- * - Online: waits up to `graceMs` (default 3500ms) so normal server writes complete directly and fast
- *   rejections still surface immediately.
+ * - Online: waits up to `graceMs` (default 8000ms) so normal server writes complete directly and fast
+ *   rejections (including Firestore security rule errors) still surface to the caller immediately.
  * - `requireServerAck`: awaits real Firestore server confirmation (for remote Counter printing).
  * - Offline (or stalled WAN during load shedding): returns `{ queuedOffline: true }` once queued in
  *   IndexedDB so billing, thermal receipts, KOTs, and stock deductions never freeze.
@@ -157,6 +157,7 @@ export async function commitFirestoreWrite(
   options?: {
     graceMs?: number;
     requireServerAck?: boolean;
+    suppressGlobalSyncError?: boolean;
     onLateError?: (err: unknown) => void;
   }
 ): Promise<OfflineCommitResult> {
@@ -196,8 +197,8 @@ export async function commitFirestoreWrite(
   const timeoutMs = isBrowserOffline
     ? 80
     : degradedOffline
-    ? Math.min(options?.graceMs ?? 1200, 1200)
-    : options?.graceMs ?? 3500;
+    ? Math.min(options?.graceMs ?? 4500, 4500)
+    : options?.graceMs ?? 8000;
 
   let settled = false;
   let queuedAsOffline = false;
@@ -218,9 +219,11 @@ export async function commitFirestoreWrite(
       settled = true;
       if (queuedAsOffline) {
         inFlightOfflineCommits = Math.max(0, inFlightOfflineCommits - 1);
-        const msg = err instanceof Error ? err.message : String(err ?? 'Offline sync failed.');
-        lastSyncError = msg;
-        notifyOfflineSyncListeners();
+        if (!options?.suppressGlobalSyncError) {
+          const msg = err instanceof Error ? err.message : String(err ?? 'Offline sync failed.');
+          lastSyncError = msg;
+          notifyOfflineSyncListeners();
+        }
         options?.onLateError?.(err);
         return;
       }

@@ -1057,10 +1057,7 @@ function POSWorkspace() {
             data?.active === true &&
             data?.accessId === activeCounterGrant.id &&
             data?.employeeId === activeCounterGrant.employeeId &&
-            data?.counterEmail === emailLower &&
-            data?.canVoidBills === (activeCounterGrant.canVoidBills !== false) &&
-            data?.canManageDrawer === (activeCounterGrant.canManageDrawer !== false) &&
-            data?.canManageCustomers === (activeCounterGrant.canManageCustomers !== false);
+            data?.counterEmail === emailLower;
           if (!alreadySynced) {
             await commitFirestoreWrite(() =>
               updateDoc(memberRef, {
@@ -1068,9 +1065,6 @@ function POSWorkspace() {
                 employeeId: activeCounterGrant.employeeId,
                 employeeName: activeCounterGrant.employeeName,
                 counterEmail: emailLower,
-                canVoidBills: activeCounterGrant.canVoidBills !== false,
-                canManageDrawer: activeCounterGrant.canManageDrawer !== false,
-                canManageCustomers: activeCounterGrant.canManageCustomers !== false,
                 active: true,
                 updatedAt: serverTimestamp(),
               })
@@ -1086,9 +1080,6 @@ function POSWorkspace() {
               employeeName: activeCounterGrant.employeeName,
               counterUid: user.uid,
               counterEmail: emailLower,
-              canVoidBills: activeCounterGrant.canVoidBills !== false,
-              canManageDrawer: activeCounterGrant.canManageDrawer !== false,
-              canManageCustomers: activeCounterGrant.canManageCustomers !== false,
               active: true,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -1167,12 +1158,37 @@ function POSWorkspace() {
     [stores, activeStoreId]
   );
 
+  const [subEvalNowTick, setSubEvalNowTick] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const refreshTick = () => setSubEvalNowTick(Date.now());
+    const timer = window.setInterval(refreshTick, 60_000);
+    const onVisibility = () => {
+      if (!document.hidden) refreshTick();
+    };
+    window.addEventListener('focus', refreshTick);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshTick);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
   const workspaceStore = isStandaloneCounterMode ? counterStore : activeStore;
   const workspaceStoreId = workspaceStore?.id ?? null;
   const workspaceOwnerId = workspaceStore?.ownerId ?? user?.uid ?? '';
-  const activeStoreSub = useMemo(() => evaluateStoreSubscription(activeStore), [activeStore]);
-  const waiterStoreSub = useMemo(() => evaluateStoreSubscription(waiterStore), [waiterStore]);
-  const counterStoreSub = useMemo(() => evaluateStoreSubscription(counterStore), [counterStore]);
+  const activeStoreSub = useMemo(
+    () => evaluateStoreSubscription(activeStore, subEvalNowTick),
+    [activeStore, subEvalNowTick]
+  );
+  const waiterStoreSub = useMemo(
+    () => evaluateStoreSubscription(waiterStore, subEvalNowTick),
+    [waiterStore, subEvalNowTick]
+  );
+  const counterStoreSub = useMemo(
+    () => evaluateStoreSubscription(counterStore, subEvalNowTick),
+    [counterStore, subEvalNowTick]
+  );
   const workspaceStoreSub = isStandaloneCounterMode ? counterStoreSub : activeStoreSub;
   const lockedCounterEmployee: LockedEmployeeInfo | null = useMemo(
     () =>
@@ -3635,6 +3651,9 @@ function POSWorkspace() {
                       customers={customers}
                       employees={employees}
                       lockedEmployee={lockedCounterEmployee}
+                      canManageCustomers={
+                        !isStandaloneCounterMode || activeCounterGrant?.canManageCustomers !== false
+                      }
                       ownerId={workspaceOwnerId}
                       onPrintJob={setPrintJob}
                       onUpdateKitchenStatus={(kotId, nextStatus) =>
@@ -3832,7 +3851,7 @@ function POSWorkspace() {
         </Suspense>
       )}
 
-      <OfflineIndicator />
+      <OfflineIndicator allowRulesCopy={!isStandaloneWaiterMode && !isStandaloneCounterMode} />
       {exitConfirmModalNode}
     </div>
   );

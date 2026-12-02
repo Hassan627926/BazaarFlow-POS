@@ -8,6 +8,7 @@ import {
   Check,
   CheckCheck,
   ChefHat,
+  Copy,
   CreditCard,
   Edit3,
   MapPin,
@@ -27,8 +28,16 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
+import { reauthenticateWithPopup, signInWithPopup } from 'firebase/auth';
+import { doc, getDocFromServer, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import {
+  auth,
+  commitFirestoreWrite,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type CartItem,
@@ -81,6 +90,7 @@ interface BillingViewProps {
   employees: Employee[];
   ownerId: string;
   lockedEmployee?: LockedEmployeeInfo | null;
+  canManageCustomers?: boolean;
   onPrintJob: (job: PrintJob) => void;
   onUpdateKitchenStatus?: (kotId: string, nextStatus: KotKitchenStatus) => Promise<void>;
   onGoToInventory: () => void;
@@ -163,6 +173,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   employees,
   ownerId,
   lockedEmployee = null,
+  canManageCustomers = true,
   onPrintJob,
   onUpdateKitchenStatus,
   onGoToInventory,
@@ -239,6 +250,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [processing, setProcessing] = useState(false);
   const [busyKotId, setBusyKotId] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [copiedRulesNotice, setCopiedRulesNotice] = useState(false);
+  const [verifyingGoogleSession, setVerifyingGoogleSession] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [lastCompletedSale, setLastCompletedSale] = useState<Sale | null>(null);
@@ -413,6 +426,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
     window.setTimeout(() => setStatusNotice(null), 3200);
   };
 
+  const isPermissionError = (err: unknown) => {
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+    return rawMsg.toLowerCase().includes('permission');
+  };
+
   const formatFirestoreActionError = (err: unknown, fallback: string) => {
     const rawMsg = err instanceof Error ? err.message : String(err ?? '');
     if (rawMsg.toLowerCase().includes('permission')) {
@@ -420,9 +438,296 @@ export const BillingView: React.FC<BillingViewProps> = ({
       if (subState.isLocked) {
         return 'Store trial or subscription has expired / been suspended. Open Super Admin → Stores & Plans (or update subscriptionExpiresAt in Firestore) to renew access.';
       }
-      return 'Firestore permission denied: please copy the full latest firestore.rules, click Publish in Firebase Console → Firestore Database → Rules, wait ~15 seconds, and try again.';
+      return 'Firestore permission denied — verifying store status & rules...';
     }
     return rawMsg || fallback;
+  };
+
+  const handleCopyLatestRules = async () => {
+    try {
+      const mod = await import('../../firestore.rules?raw');
+      const rulesText = typeof mod.default === 'string' ? mod.default : '';
+      if (!rulesText) return;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(rulesText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = rulesText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedRulesNotice(true);
+      window.setTimeout(() => setCopiedRulesNotice(false), 4000);
+    } catch {
+      // Clipboard blocked in current context
+    }
+  };
+
+  const handleReverifyWithGoogle = async () => {
+    const current = auth.currentUser;
+    if (!current || verifyingGoogleSession) return;
+    setVerifyingGoogleSession(true);
+    try {
+      try {
+        await reauthenticateWithPopup(current, googleProvider);
+      } catch (reauthErr) {
+        const code =
+          typeof reauthErr === 'object' && reauthErr !== null && 'code' in reauthErr
+            ? String((reauthErr as { code?: unknown }).code ?? '')
+            : '';
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          return;
+        }
+        await signInWithPopup(auth, googleProvider);
+      }
+      if (auth.currentUser) {
+        await auth.currentUser.getIdToken(true);
+      }
+      setCheckoutError(null);
+      showTempNotice('Google session verified! Now click Complete & Print Bill again.');
+    } catch {
+      // User can still copy & publish latest firestore.rules in Firebase Console
+    } finally {
+      setVerifyingGoogleSession(false);
+    }
+  };
+
+  const renderCheckoutErrorActions = () => {
+    if (
+      lockedEmployee ||
+      !checkoutError ||
+      !checkoutError.toLowerCase().includes('firestore.rules')
+    ) {
+      return null;
+    }
+    const isUnverifiedAuth = auth.currentUser?.emailVerified === false;
+    return (
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        <button
+          type="button"
+          onClick={() => void handleCopyLatestRules()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-red-800 dark:text-red-200 hover:bg-red-100/70 dark:hover:bg-red-950 cursor-pointer"
+        >
+          {copiedRulesNotice ? (
+            <>
+              <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+              <span>Copied Latest firestore.rules!</span>
+            </>
+          ) : (
+            <>
+              <Copy className="w-3 h-3" />
+              <span>Copy Latest firestore.rules</span>
+            </>
+          )}
+        </button>
+        {isUnverifiedAuth && (
+          <button
+            type="button"
+            disabled={verifyingGoogleSession}
+            onClick={() => void handleReverifyWithGoogle()}
+            className="inline-flex items-center gap-1.5 rounded-md border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-red-800 dark:text-red-200 hover:bg-red-100/70 dark:hover:bg-red-950 disabled:opacity-60 cursor-pointer"
+          >
+            <UserCheck className="w-3 h-3" />
+            <span>{verifyingGoogleSession ? 'Verifying...' : 'Re-Verify via Google'}</span>
+          </button>
+        )}
+        <span className="text-[11px] text-red-600/90 dark:text-red-300/90">
+          Firebase Console → Firestore Database → Rules → Paste &amp; Publish
+        </span>
+      </div>
+    );
+  };
+
+  const diagnosePermissionDeniedReason = async (
+    err: unknown,
+    ctx?: {
+      trackedProducts?: Product[];
+      existingCustomerId?: string;
+      salePayload?: Record<string, unknown>;
+    }
+  ): Promise<string | null> => {
+    if (!isPermissionError(err)) return null;
+    try {
+      const liveStoreSnap = await getDocFromServer(doc(db, 'stores', store.id));
+      if (!liveStoreSnap.exists()) {
+        return `Store workspace (${store.id}) was not found on Firestore server.`;
+      }
+      const liveStore = {
+        id: liveStoreSnap.id,
+        ...(liveStoreSnap.data() as Omit<StoreConfig, 'id'>),
+      } as StoreConfig;
+      const liveSub = evaluateStoreSubscription(liveStore, Date.now());
+      if (liveSub.isLocked) {
+        return liveSub.isSuspended
+          ? `Store "${liveStore.name}" is currently suspended on Firestore. Open Super Admin → Stores & Plans to reactivate it.`
+          : `Store "${liveStore.name}" trial/subscription expired on ${liveSub.expiresAtMs ? new Date(liveSub.expiresAtMs).toLocaleDateString() : 'server'}. Open Super Admin → Stores & Plans to renew access.`;
+      }
+      const callerUid = auth.currentUser?.uid;
+      if (!lockedEmployee && callerUid && liveStore.ownerId !== callerUid) {
+        return `Permission denied: signed-in account (${auth.currentUser?.email || callerUid}) does not match the Store Owner on Firestore.`;
+      }
+      if (lockedEmployee && callerUid) {
+        try {
+          const memberSnap = await getDocFromServer(
+            doc(db, 'stores', store.id, 'counterMembers', callerUid)
+          );
+          if (!memberSnap.exists() || memberSnap.data()?.active !== true) {
+            return 'Counter Cashier session is inactive or paused by the Store Owner. Re-open Counter POS or check Employees / Staff permissions.';
+          }
+        } catch {
+          return 'Counter Cashier permissions could not be verified on Firestore. Ask the Store Owner to verify your Counter Access in Employees / Staff.';
+        }
+      }
+
+      // Inspect live product documents involved in stock updates against isValidProduct rules
+      if (ctx?.trackedProducts && ctx.trackedProducts.length > 0) {
+        const requiredProdKeys = [
+          'ownerId',
+          'storeId',
+          'name',
+          'sku',
+          'barcode',
+          'category',
+          'costPrice',
+          'sellingPrice',
+          'stock',
+          'minStock',
+          'unit',
+          'active',
+          'createdAt',
+          'updatedAt',
+        ];
+        const allowedProdKeys = new Set([...requiredProdKeys, 'trackStock', 'variants']);
+        for (const prod of ctx.trackedProducts) {
+          try {
+            const pSnap = await getDocFromServer(doc(db, 'stores', store.id, 'products', prod.id));
+            if (!pSnap.exists()) {
+              return `Product "${prod.name}" (${prod.id}) was not found on Firestore server.`;
+            }
+            const d = pSnap.data() as Record<string, unknown>;
+            const missing = requiredProdKeys.filter((k) => !(k in d) || d[k] === undefined);
+            const extra = Object.keys(d).filter((k) => !allowedProdKeys.has(k));
+            const issues: string[] = [];
+            if (missing.length > 0) issues.push(`missing: ${missing.join(', ')}`);
+            if (extra.length > 0) issues.push(`unexpected fields: ${extra.join(', ')}`);
+            if (d.storeId !== store.id) issues.push('storeId mismatch');
+            if (d.ownerId !== liveStore.ownerId) issues.push('ownerId mismatch');
+            if (!isRetail && typeof d.barcode === 'string' && d.barcode !== '') {
+              issues.push('non-empty barcode on restaurant item');
+            }
+            if (typeof d.stock !== 'number' || !Number.isFinite(d.stock) || d.stock < 0) {
+              issues.push('invalid stock');
+            }
+            if (typeof d.unit !== 'string' || d.unit.length < 1 || d.unit.length > 20) {
+              issues.push('invalid unit');
+            }
+            if (issues.length > 0) {
+              return `Item "${prod.name}" in Firestore has mismatched fields (${issues.join('; ')}). Open Inventory → Edit "${prod.name}" → Save Changes once to fix it.`;
+            }
+          } catch {
+            // Continue inspecting remaining items
+          }
+        }
+      }
+
+      // Inspect live customer document if updated during checkout
+      if (ctx?.existingCustomerId) {
+        try {
+          const cSnap = await getDocFromServer(
+            doc(db, 'stores', store.id, 'customers', ctx.existingCustomerId)
+          );
+          if (cSnap.exists()) {
+            const c = cSnap.data() as Record<string, unknown>;
+            const requiredCustKeys = [
+              'ownerId',
+              'storeId',
+              'name',
+              'phone',
+              'phoneDigits',
+              'address',
+              'orderCount',
+              'createdAt',
+              'updatedAt',
+            ];
+            const allowedCustKeys = new Set([
+              ...requiredCustKeys,
+              'creditBalance',
+              'totalCreditIssued',
+              'totalCreditPaid',
+              'creditLimit',
+              'notes',
+            ]);
+            const missing = requiredCustKeys.filter((k) => !(k in c) || c[k] === undefined);
+            const extra = Object.keys(c).filter((k) => !allowedCustKeys.has(k));
+            const issues: string[] = [];
+            if (missing.length > 0) issues.push(`missing: ${missing.join(', ')}`);
+            if (extra.length > 0) issues.push(`unexpected fields: ${extra.join(', ')}`);
+            if (c.ownerId !== liveStore.ownerId) issues.push('ownerId mismatch');
+            if (c.storeId !== store.id) issues.push('storeId mismatch');
+            if (
+              typeof c.phoneDigits !== 'string' ||
+              !/^[0-9]{4,24}$/.test(c.phoneDigits)
+            ) {
+              issues.push('invalid phoneDigits');
+            }
+            if (issues.length > 0) {
+              return `Customer profile on Firestore has mismatched fields (${issues.join('; ')}). Open Customers → Edit & Save that customer once to fix it.`;
+            }
+          }
+        } catch {
+          // Ignore customer probe failure
+        }
+      }
+
+      // Validate outgoing sale payload keys locally
+      if (ctx?.salePayload) {
+        const requiredSaleKeys = [
+          'ownerId',
+          'storeId',
+          'invoiceNumber',
+          'dateKey',
+          'items',
+          'itemCount',
+          'subtotal',
+          'discount',
+          'taxRate',
+          'taxAmount',
+          'total',
+          'totalCost',
+          'profit',
+          'paymentMethod',
+          'amountTendered',
+          'changeDue',
+          'orderType',
+          'tableNumber',
+          'customerName',
+          'status',
+          'createdAt',
+          'updatedAt',
+        ];
+        const missingSale = requiredSaleKeys.filter(
+          (k) => !(k in ctx.salePayload!) || ctx.salePayload![k] === undefined
+        );
+        if (missingSale.length > 0) {
+          return `Bill payload missing required fields: ${missingSale.join(', ')}.`;
+        }
+      }
+
+      const isUnverifiedAuth = auth.currentUser?.emailVerified === false;
+      if (!lockedEmployee) {
+        return isUnverifiedAuth
+          ? 'Firestore rejected this bill because live Rules in Firebase Console are still outdated (your session has emailVerified: false, or latest Digital Wallet / sales rules are not yet published). Click "Copy Latest firestore.rules" below, paste into Firebase Console → Firestore Database → Rules → Publish (or re-sign in with Google), wait ~15s, and retry.'
+          : 'Firestore rejected this bill because live Rules in Firebase Console → Firestore Database → Rules do not match the latest firestore.rules (all store, item, and bill data checked out valid). Click "Copy Latest firestore.rules" below, paste & Publish in Firebase Console, wait ~15s, and retry.';
+      }
+      return 'Firestore permission denied: ask the Store Owner to publish the complete latest firestore.rules in Firebase Console → Firestore Database → Rules and verify your Counter Cashier permissions.';
+    } catch {
+      return 'Firestore permission denied: please ensure the complete latest firestore.rules is published in Firebase Console → Firestore Database → Rules, wait ~15 seconds, and try again.';
+    }
   };
 
   const handleUpdateTableKotStatus = async (kotId: string, nextStatus: KotKitchenStatus) => {
@@ -645,6 +950,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const handleSaveUpdatedCustomerAddress = async () => {
     if (!matchedCustomer) return;
+    if (!canManageCustomers) {
+      setCheckoutError('Your cashier account does not have permission to edit customer profiles.');
+      return;
+    }
     const cleanAddr = customerAddress.trim().slice(0, BLUEPRINT_LIMITS.CUSTOMER_ADDRESS_MAX);
     const cleanName = customerName.trim().slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX) || matchedCustomer.name;
     if (!cleanAddr) {
@@ -669,7 +978,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setAddressSavedNotice(true);
       window.setTimeout(() => setAddressSavedNotice(false), 2600);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      setCheckoutError(
+        formatFirestoreActionError(err, 'Unable to update saved customer address.')
+      );
+      void diagnosePermissionDeniedReason(err).then((refined) => {
+        if (refined) setCheckoutError(refined);
+      });
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // Logged & surfaced in checkoutError
+      }
     } finally {
       setUpdatingAddress(false);
     }
@@ -1317,6 +1636,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
       BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX
     );
 
+    const trackedQtyByProduct = new Map<string, { product: Product; quantity: number }>();
+    for (const c of cart) {
+      if (!isProductStockTracked(c.product)) continue;
+      const prev = trackedQtyByProduct.get(c.product.id);
+      trackedQtyByProduct.set(c.product.id, {
+        product: c.product,
+        quantity: (prev?.quantity ?? 0) + c.quantity,
+      });
+    }
+
     try {
       const batch = writeBatch(db);
       const tableRef = doc(db, 'stores', store.id, 'tables', tableId);
@@ -1351,15 +1680,6 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
 
       // Deduct stock ONLY for newly added cart items that track stock (grouped by productId)
-      const trackedQtyByProduct = new Map<string, { product: Product; quantity: number }>();
-      for (const c of cart) {
-        if (!isProductStockTracked(c.product)) continue;
-        const prev = trackedQtyByProduct.get(c.product.id);
-        trackedQtyByProduct.set(c.product.id, {
-          product: c.product,
-          quantity: (prev?.quantity ?? 0) + c.quantity,
-        });
-      }
 
       trackedQtyByProduct.forEach(({ product: prod, quantity }) => {
         const nextStock = Math.max(0, Number((prod.stock - quantity).toFixed(2)));
@@ -1409,7 +1729,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
         updatedAt: serverTimestamp(),
       });
 
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
+        graceMs: 10000,
+      });
 
       const kotSalePreview: Sale = {
         id: kotId,
@@ -1455,6 +1777,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
           isAddOn ? 'Unable to update table order.' : 'Unable to book table.'
         )
       );
+      void diagnosePermissionDeniedReason(err, {
+        trackedProducts: Array.from(trackedQtyByProduct.values()).map((v) => v.product),
+      }).then((refined) => {
+        if (refined) setCheckoutError(refined);
+      });
       try {
         handleFirestoreError(err, isAddOn ? OperationType.UPDATE : OperationType.CREATE, tablePath);
       } catch {
@@ -1517,7 +1844,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
+        graceMs: 10000,
+      });
 
       const kotPreview: Sale = {
         id: kotId,
@@ -1557,8 +1886,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
       );
       onPrintJob({ type: 'kot', sale: kotPreview, isAddOn: draftKotSent, kotId });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to send Kitchen KOT.';
-      setCheckoutError(`KOT failed: ${msg}`);
+      setCheckoutError(formatFirestoreActionError(err, 'Unable to send Kitchen KOT.'));
+      void diagnosePermissionDeniedReason(err).then((refined) => {
+        if (refined) setCheckoutError(refined);
+      });
       try {
         handleFirestoreError(err, OperationType.CREATE, kotPath);
       } catch {
@@ -1790,8 +2121,18 @@ export const BillingView: React.FC<BillingViewProps> = ({
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to save table order update.';
-      setCheckoutError(`Could not save table update: ${msg}`);
+      setCheckoutError(formatFirestoreActionError(err, 'Unable to save table order update.'));
+      const changedTrackedProducts: Product[] = [];
+      stockDeltaByProduct.forEach((netDelta, pid) => {
+        if (netDelta === 0) return;
+        const prod = products.find((p) => p.id === pid);
+        if (prod && isProductStockTracked(prod)) changedTrackedProducts.push(prod);
+      });
+      void diagnosePermissionDeniedReason(err, {
+        trackedProducts: changedTrackedProducts,
+      }).then((refined) => {
+        if (refined) setCheckoutError(refined);
+      });
       try {
         handleFirestoreError(
           err,
@@ -2022,8 +2363,15 @@ export const BillingView: React.FC<BillingViewProps> = ({
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to complete table transfer.';
-      setTransferError(`Could not ${isMerge ? 'merge' : 'transfer'} table: ${msg}`);
+      setTransferError(
+        formatFirestoreActionError(
+          err,
+          `Could not ${isMerge ? 'merge' : 'transfer'} table.`
+        )
+      );
+      void diagnosePermissionDeniedReason(err).then((refined) => {
+        if (refined) setTransferError(refined);
+      });
       try {
         handleFirestoreError(err, isMerge ? OperationType.UPDATE : OperationType.CREATE, targetPath);
       } catch {
@@ -2119,6 +2467,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
 
     if (paymentMethod === 'credit') {
+      if (!canManageCustomers) {
+        setCheckoutError(
+          'Your cashier account does not have permission to create Udhaar / Customer Khata bills.'
+        );
+        return;
+      }
       if (grandTotal <= 0) {
         setCheckoutError('Udhaar / Credit cannot be used on a zero-total bill.');
         return;
@@ -2166,35 +2520,82 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setCheckoutError(null);
 
     const saleId = generateSafeId('sale');
-    const invoiceNumber = generateInvoiceNumber(store.name);
-    const dateKey = getTodayDateKey();
-    const netProfit = Number((grandTotal - taxAmount - totalCost).toFixed(2));
+    const invoiceNumber = generateInvoiceNumber(store.name).slice(0, BLUEPRINT_LIMITS.INVOICE_MAX);
+    const rawDateKey = getTodayDateKey();
+    const dateKey = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(rawDateKey)
+      ? rawDateKey
+      : new Date().toISOString().slice(0, 10);
+    const clampMoney = (val: number, min = 0, max = 100_000_000) => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return Math.max(min, 0);
+      return Math.max(min, Math.min(max, Number(n.toFixed(2))));
+    };
+    const sanitizedItems: SaleItem[] = combinedItems.map((item) =>
+      buildCleanSaleItem({
+        productId: String(item.productId),
+        name: String(item.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+        variantId: item.variantId ? String(item.variantId).slice(0, 128) : undefined,
+        variantName: item.variantName
+          ? String(item.variantName).slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX)
+          : undefined,
+        note: item.note,
+        quantity: Math.max(1, Math.min(10000, Number(item.quantity) || 1)),
+        unitPrice: clampMoney(Number(item.unitPrice) || 0),
+        costPrice: clampMoney(Number(item.costPrice) || 0),
+        sku: String(item.sku ?? '').slice(0, BLUEPRINT_LIMITS.SKU_MAX),
+        barcode: isRetail ? String(item.barcode ?? '').slice(0, BLUEPRINT_LIMITS.BARCODE_MAX) : '',
+      })
+    );
+    const safeItemCount = Math.max(
+      1,
+      Math.min(10000, sanitizedItems.reduce((acc, i) => acc + i.quantity, 0))
+    );
+    const safeSubtotal = clampMoney(subtotal);
+    const safeDiscount = clampMoney(discount);
+    const safeServiceChargeRate = Math.max(0, Math.min(30, Number(effectiveServiceChargeRate) || 0));
+    const safeServiceChargeAmount = clampMoney(serviceChargeAmount, 0, 10_000_000);
+    const safeDeliveryFee = clampMoney(effectiveDeliveryFee, 0, 1_000_000);
+    const safeTaxRate = Math.max(0, Math.min(50, Number(effectiveTaxRate) || 0));
+    const safeTaxAmount = clampMoney(taxAmount);
+    const safeGrandTotal = clampMoney(grandTotal);
+    const safeTotalCost = clampMoney(totalCost);
+    const netProfit = clampMoney(
+      safeGrandTotal - safeTaxAmount - safeTotalCost,
+      -100_000_000,
+      100_000_000
+    );
     const salePath = `stores/${store.id}/sales/${saleId}`;
     const finalEmpId = (resolvedEmployeeId || activeTableSession?.employeeId || '').slice(0, 128);
     const finalEmpName = (resolvedEmployeeName || activeTableSession?.employeeName || '').slice(
       0,
       BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX
     );
-    const assignedToken = !isRetail ? (draftTokenNumber ?? activeTableToken ?? nextDailyToken) : undefined;
+    const rawAssignedToken = !isRetail ? (draftTokenNumber ?? activeTableToken ?? nextDailyToken) : undefined;
+    const assignedToken =
+      typeof rawAssignedToken === 'number' && Number.isFinite(rawAssignedToken) && rawAssignedToken >= 1
+        ? Math.min(BLUEPRINT_LIMITS.TOKEN_NUMBER_MAX, Math.floor(rawAssignedToken))
+        : undefined;
     const shouldCreateTakeawayDeliveryKot =
       !isRetail &&
       (effectiveOrderType === 'takeaway' || effectiveOrderType === 'delivery') &&
       sendKotOnTakeawayDelivery &&
       !draftKotSent;
-    const creditPaidNow = paymentMethod === 'credit' ? creditMetrics.paidNow : 0;
-    const creditAdded = paymentMethod === 'credit' ? creditMetrics.creditAdded : 0;
-    const finalAmountTendered =
+    const creditPaidNow = paymentMethod === 'credit' ? clampMoney(creditMetrics.paidNow) : 0;
+    const creditAdded = paymentMethod === 'credit' ? clampMoney(creditMetrics.creditAdded) : 0;
+    const finalAmountTendered = clampMoney(
       paymentMethod === 'split'
         ? splitMetrics.tenderedTotal
         : paymentMethod === 'credit'
         ? creditPaidNow
-        : Number(parsedTendered.toFixed(2));
-    const finalChangeDue =
+        : parsedTendered
+    );
+    const finalChangeDue = clampMoney(
       paymentMethod === 'split'
         ? splitMetrics.changeDue
         : paymentMethod === 'credit'
         ? 0
-        : changeDue;
+        : changeDue
+    );
 
     const existingCust =
       cleanPhoneDigits.length >= 4
@@ -2203,89 +2604,104 @@ export const BillingView: React.FC<BillingViewProps> = ({
             : undefined) ?? customers.find((c) => c.phoneDigits === cleanPhoneDigits)
         : undefined;
     const shouldSaveCustomer =
-      (paymentMethod === 'credit' || !isRetail) && cleanPhoneDigits.length >= 4 && Boolean(cleanName);
+      canManageCustomers &&
+      (paymentMethod === 'credit' || !isRetail) &&
+      cleanPhoneDigits.length >= 4 &&
+      Boolean(cleanName);
     const resolvedCustomerId = shouldSaveCustomer
       ? existingCust
         ? existingCust.id
         : `cust_${cleanPhoneDigits}`
       : undefined;
 
+    const trackedCartByProduct = new Map<string, { product: Product; quantity: number }>();
+    for (const c of cart) {
+      if (!isProductStockTracked(c.product)) continue;
+      const prev = trackedCartByProduct.get(c.product.id);
+      trackedCartByProduct.set(c.product.id, {
+        product: c.product,
+        quantity: (prev?.quantity ?? 0) + c.quantity,
+      });
+    }
+
+    const salePayload: Record<string, unknown> = {
+      ownerId,
+      storeId: store.id,
+      invoiceNumber,
+      dateKey,
+      items: sanitizedItems,
+      itemCount: safeItemCount,
+      subtotal: safeSubtotal,
+      discount: safeDiscount,
+      ...(safeServiceChargeRate > 0 || safeServiceChargeAmount > 0
+        ? {
+            serviceChargeRate: safeServiceChargeRate,
+            serviceChargeAmount: safeServiceChargeAmount,
+          }
+        : {}),
+      ...(safeDeliveryFee > 0 ? { deliveryFee: safeDeliveryFee } : {}),
+      taxRate: safeTaxRate,
+      taxAmount: safeTaxAmount,
+      total: safeGrandTotal,
+      totalCost: safeTotalCost,
+      profit: netProfit,
+      ...(assignedToken ? { tokenNumber: assignedToken } : {}),
+      paymentMethod,
+      ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
+      ...(paymentMethod === 'credit'
+        ? {
+            creditPaidAmount: creditPaidNow,
+            creditBalanceAdded: creditAdded,
+            ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
+          }
+        : {}),
+      ...(activeDigitalPay
+        ? {
+            digitalProvider: activeDigitalPay.provider,
+            digitalTxnRef: activeDigitalPay.txnRef.slice(0, BLUEPRINT_LIMITS.DIGITAL_TXN_REF_MAX),
+            digitalPaymentStatus: activeDigitalPay.status,
+            ...(activeDigitalPay.payerMobile
+              ? {
+                  digitalPayerMobile: activeDigitalPay.payerMobile.slice(
+                    0,
+                    BLUEPRINT_LIMITS.DIGITAL_MOBILE_MAX
+                  ),
+                }
+              : {}),
+            digitalPaidAt: activeDigitalPay.paidAt.slice(0, BLUEPRINT_LIMITS.DIGITAL_PAID_AT_MAX),
+          }
+        : paymentMethod === 'bank_qr'
+        ? { digitalProvider: 'bank_qr' as const }
+        : {}),
+      amountTendered: finalAmountTendered,
+      changeDue: finalChangeDue,
+      orderType: effectiveOrderType,
+      tableNumber:
+        !isRetail && effectiveOrderType === 'dine_in'
+          ? tableNumber.trim().slice(0, BLUEPRINT_LIMITS.TABLE_MAX)
+          : '',
+      ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      customerAddress: effectiveOrderType === 'delivery' ? cleanAddress : '',
+      employeeId: finalEmpId,
+      employeeName: finalEmpName,
+      status: 'completed',
+      ...(isStoreFbrReady(store)
+        ? {
+            fbrStatus: 'pending',
+            fbrEnvironment: getStoreFbrEnvironment(store),
+          }
+        : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
     try {
       const batch = writeBatch(db);
       const saleRef = doc(db, 'stores', store.id, 'sales', saleId);
 
-      batch.set(saleRef, {
-        ownerId,
-        storeId: store.id,
-        invoiceNumber,
-        dateKey,
-        items: combinedItems,
-        itemCount: totalItemsCount,
-        subtotal: Number(subtotal.toFixed(2)),
-        discount: Number(discount.toFixed(2)),
-        ...(effectiveServiceChargeRate > 0 || serviceChargeAmount > 0
-          ? {
-              serviceChargeRate: effectiveServiceChargeRate,
-              serviceChargeAmount,
-            }
-          : {}),
-        ...(effectiveDeliveryFee > 0 ? { deliveryFee: effectiveDeliveryFee } : {}),
-        taxRate: effectiveTaxRate,
-        taxAmount,
-        total: grandTotal,
-        totalCost: Number(totalCost.toFixed(2)),
-        profit: netProfit,
-        ...(assignedToken ? { tokenNumber: assignedToken } : {}),
-        paymentMethod,
-        ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
-        ...(paymentMethod === 'credit'
-          ? {
-              creditPaidAmount: creditPaidNow,
-              creditBalanceAdded: creditAdded,
-              ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
-            }
-          : {}),
-        ...(activeDigitalPay
-          ? {
-              digitalProvider: activeDigitalPay.provider,
-              digitalTxnRef: activeDigitalPay.txnRef.slice(0, BLUEPRINT_LIMITS.DIGITAL_TXN_REF_MAX),
-              digitalPaymentStatus: activeDigitalPay.status,
-              ...(activeDigitalPay.payerMobile
-                ? {
-                    digitalPayerMobile: activeDigitalPay.payerMobile.slice(
-                      0,
-                      BLUEPRINT_LIMITS.DIGITAL_MOBILE_MAX
-                    ),
-                  }
-                : {}),
-              digitalPaidAt: activeDigitalPay.paidAt.slice(0, BLUEPRINT_LIMITS.DIGITAL_PAID_AT_MAX),
-            }
-          : paymentMethod === 'bank_qr'
-          ? { digitalProvider: 'bank_qr' as const }
-          : {}),
-        amountTendered: finalAmountTendered,
-        changeDue: finalChangeDue,
-        orderType: effectiveOrderType,
-        tableNumber:
-          !isRetail && effectiveOrderType === 'dine_in'
-            ? tableNumber.trim().slice(0, BLUEPRINT_LIMITS.TABLE_MAX)
-            : '',
-        ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
-        customerName: cleanName,
-        customerPhone: cleanPhone,
-        customerAddress: effectiveOrderType === 'delivery' ? cleanAddress : '',
-        employeeId: finalEmpId,
-        employeeName: finalEmpName,
-        status: 'completed',
-        ...(isStoreFbrReady(store)
-          ? {
-              fbrStatus: 'pending',
-              fbrEnvironment: getStoreFbrEnvironment(store),
-            }
-          : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      batch.set(saleRef, salePayload);
 
       if (shouldCreateTakeawayDeliveryKot) {
         const kotId = generateSafeId('kot');
@@ -2297,13 +2713,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
         batch.set(doc(db, 'stores', store.id, 'kotQueue', kotId), {
           ownerId,
           storeId: store.id,
-          ticketNumber,
+          ticketNumber: ticketNumber.slice(0, 40),
           ...(assignedToken ? { tokenNumber: assignedToken } : {}),
           tableNumber: '',
           orderType: effectiveOrderType,
           ticketKind: 'new',
-          items: combinedItems,
-          itemCount: totalItemsCount,
+          items: sanitizedItems,
+          itemCount: safeItemCount,
           customerName: cleanName,
           employeeId: finalEmpId,
           employeeName: finalEmpName,
@@ -2316,18 +2732,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
 
       // Deduct stock ONLY for items currently in the unsaved cart that track stock (grouped by productId)
-      const trackedCartByProduct = new Map<string, { product: Product; quantity: number }>();
-      for (const c of cart) {
-        if (!isProductStockTracked(c.product)) continue;
-        const prev = trackedCartByProduct.get(c.product.id);
-        trackedCartByProduct.set(c.product.id, {
-          product: c.product,
-          quantity: (prev?.quantity ?? 0) + c.quantity,
-        });
-      }
 
       trackedCartByProduct.forEach(({ product: prod, quantity }) => {
-        const nextStock = Math.max(0, Number((prod.stock - quantity).toFixed(2)));
+        const currentStock = clampMoney(Number(prod.stock) || 0, 0, 10_000_000);
+        const safeQty = clampMoney(quantity, 0, 10_000_000);
+        const nextStock = clampMoney(currentStock - safeQty, 0, 10_000_000);
         const prodRef = doc(db, 'stores', store.id, 'products', prod.id);
         batch.update(prodRef, {
           stock: nextStock,
@@ -2340,9 +2749,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
           ownerId,
           storeId: store.id,
           productId: prod.id,
-          productName: prod.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          change: -quantity,
-          previousStock: prod.stock,
+          productName: String(prod.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+          change: clampMoney(-safeQty, -10_000_000, 10_000_000),
+          previousStock: currentStock,
           newStock: nextStock,
           reason: 'sale',
           note: `Invoice ${invoiceNumber}${finalEmpName ? ` by ${finalEmpName}` : ''}`.slice(
@@ -2372,7 +2781,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
           batch.update(custRef, {
             name: cleanName,
             phone: cleanPhone,
-            address: cleanAddress || existingCust.address || '',
+            address: (cleanAddress || existingCust.address || '').slice(
+              0,
+              BLUEPRINT_LIMITS.CUSTOMER_ADDRESS_MAX
+            ),
             orderCount: (existingCust.orderCount ?? 0) + 1,
             ...(paymentMethod === 'credit'
               ? {
@@ -2429,7 +2841,24 @@ export const BillingView: React.FC<BillingViewProps> = ({
         }
       }
 
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
+        graceMs: 10000,
+        onLateError: (lateErr) => {
+          setCheckoutError(
+            formatFirestoreActionError(
+              lateErr,
+              activeTableSession ? 'Unable to settle table bill.' : 'Unable to complete bill.'
+            )
+          );
+          void diagnosePermissionDeniedReason(lateErr, {
+            trackedProducts: Array.from(trackedCartByProduct.values()).map((v) => v.product),
+            existingCustomerId: shouldSaveCustomer ? existingCust?.id : undefined,
+            salePayload,
+          }).then((refined) => {
+            if (refined) setCheckoutError(refined);
+          });
+        },
+      });
 
       // Mark any active kitchen KOTs for the settled table as served (non-blocking so missing/stale KOTs never block billing)
       let kotSyncWarning: string | null = null;
@@ -2449,7 +2878,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 updatedAt: serverTimestamp(),
               });
             });
-            await commitFirestoreWrite(() => kotBatch.commit());
+            await commitFirestoreWrite(() => kotBatch.commit(), {
+              graceMs: 6000,
+              suppressGlobalSyncError: true,
+              onLateError: (kotErr) => {
+                if (isPermissionError(kotErr)) {
+                  setCheckoutError(
+                    'Table settled, but KOT status could not be marked Served — please publish the latest firestore.rules in Firebase Console.'
+                  );
+                }
+              },
+            });
           } catch (kotErr) {
             const rawKotMsg = kotErr instanceof Error ? kotErr.message : String(kotErr ?? '');
             if (rawKotMsg.toLowerCase().includes('permission')) {
@@ -2544,6 +2983,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
             void reportSaleToFbrAndSyncFirestore({
               store,
               sale: completedSale,
+              skipFirestoreSync: queuedOffline,
               onResult: handlePatch,
             })
               .then(handlePatch)
@@ -2586,6 +3026,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
           activeTableSession ? 'Unable to settle table bill.' : 'Unable to complete bill.'
         )
       );
+      void diagnosePermissionDeniedReason(err, {
+        trackedProducts: Array.from(trackedCartByProduct.values()).map((v) => v.product),
+        existingCustomerId: shouldSaveCustomer ? existingCust?.id : undefined,
+        salePayload,
+      }).then((refined) => {
+        if (refined) setCheckoutError(refined);
+      });
       try {
         handleFirestoreError(err, OperationType.WRITE, salePath);
       } catch {
@@ -2810,17 +3257,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   Saved customer · {matchedCustomer.orderCount}{' '}
                   {matchedCustomer.orderCount === 1 ? 'order' : 'orders'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingAddress(true);
-                    window.setTimeout(() => addressInputRef.current?.focus(), 40);
-                  }}
-                  className="inline-flex items-center gap-1 font-semibold brand-text hover:underline cursor-pointer"
-                >
-                  <Edit3 className="w-3 h-3" />
-                  <span>Edit Address</span>
-                </button>
+                {canManageCustomers && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingAddress(true);
+                      window.setTimeout(() => addressInputRef.current?.focus(), 40);
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold brand-text hover:underline cursor-pointer"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                    <span>Edit Address</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -3872,6 +4321,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
             {/* Udhaar / Customer Credit Khata Panel */}
             {paymentMethod === 'credit' && (
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-2 text-xs">
+                {!canManageCustomers && (
+                  <div className="rounded-md border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:text-red-300">
+                    Counter Cashier permission for Customer Khata / Udhaar is disabled by the Store Owner.
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-slate-800 dark:text-slate-100">
                     Udhaar / Customer Khata
@@ -4022,8 +4476,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
         )}
 
         {checkoutError && (
-          <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
-            {checkoutError}
+          <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 space-y-2">
+            <div>{checkoutError}</div>
+            {renderCheckoutErrorActions()}
           </div>
         )}
 
@@ -4230,8 +4685,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
         )}
 
         {checkoutError && (
-          <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs font-medium text-red-700 dark:text-red-300">
-            {checkoutError}
+          <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs font-medium text-red-700 dark:text-red-300 space-y-2">
+            <div>{checkoutError}</div>
+            {renderCheckoutErrorActions()}
           </div>
         )}
 

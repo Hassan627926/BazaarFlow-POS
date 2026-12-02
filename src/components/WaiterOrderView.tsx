@@ -707,7 +707,9 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         updatedAt: serverTimestamp(),
       });
       batch.delete(doc(db, 'stores', store.id, 'tables', tableId));
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit());
+      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
+        graceMs: 10000,
+      });
 
       const kotsToServe = kotTickets.filter(
         (t) =>
@@ -724,7 +726,10 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
               updatedAt: serverTimestamp(),
             });
           });
-          await commitFirestoreWrite(() => kotBatch.commit());
+          await commitFirestoreWrite(() => kotBatch.commit(), {
+            graceMs: 6000,
+            suppressGlobalSyncError: true,
+          });
         } catch {
           // Non-blocking: bill is settled and table is cleared even if KOT sync is skipped
         }
@@ -750,6 +755,7 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
           void reportSaleToFbrAndSyncFirestore({
             store,
             sale: receiptSale,
+            skipFirestoreSync: queuedOffline,
             onResult: handlePatch,
           })
             .then(handlePatch)
