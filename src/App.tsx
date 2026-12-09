@@ -110,6 +110,8 @@ import {
   formatSubscriptionDate,
   isSuperAdminEmail,
 } from './utils/subscription';
+import { initOfflineOutboxSync, subscribeOutboxSynced } from './utils/offlineOutbox';
+import { isStoreFbrReady, reportSaleToFbrAndSyncFirestore } from './utils/fbrClient';
 
 const AuthScreen = lazy(() =>
   import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen }))
@@ -298,6 +300,7 @@ function POSWorkspace() {
   }, []);
 
   useEffect(() => {
+    const cleanupOutbox = initOfflineOutboxSync();
     initKitchenAudioUnlock();
     // Preload primary POS view chunk immediately in parallel with Firebase Auth
     if (typeof window !== 'undefined') {
@@ -315,6 +318,7 @@ function POSWorkspace() {
         void import('./components/BillingView');
       }
     }
+    return cleanupOutbox;
   }, []);
 
   useEffect(() => {
@@ -371,6 +375,30 @@ function POSWorkspace() {
   const [counterMemberReady, setCounterMemberReady] = useState(false);
   const [counterSyncError, setCounterSyncError] = useState<string | null>(null);
   const [counterStore, setCounterStore] = useState<StoreConfig | null>(null);
+
+  const storesLookupRef = useRef<Map<string, StoreConfig>>(new Map());
+  useEffect(() => {
+    const map = new Map<string, StoreConfig>();
+    for (const s of stores) map.set(s.id, s);
+    if (counterStore) map.set(counterStore.id, counterStore);
+    if (waiterStore) map.set(waiterStore.id, waiterStore);
+    storesLookupRef.current = map;
+  }, [stores, counterStore, waiterStore]);
+
+  useEffect(() => {
+    return subscribeOutboxSynced((_entry, syncedSale) => {
+      if (syncedSale.fbrStatus !== 'pending') return;
+      const store = storesLookupRef.current.get(syncedSale.storeId);
+      if (store && isStoreFbrReady(store)) {
+        void reportSaleToFbrAndSyncFirestore({
+          store,
+          sale: syncedSale,
+        }).catch(() => {
+          // FBR failure can be retried from Sales History
+        });
+      }
+    });
+  }, []);
 
   // Post-sign-in Create/Change Password modal state
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);

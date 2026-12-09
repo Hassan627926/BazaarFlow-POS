@@ -52,6 +52,8 @@ import {
   isStoreFbrReady,
   reportSaleToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
+import { ApiHttpError, type SaleCompleteRequestPayload } from '../utils/apiClient';
+import { submitSaleWithOutboxFallback } from '../utils/offlineOutbox';
 import { getEnabledWalletProviders } from '../utils/walletClient';
 import { DigitalWalletModal, type ConfirmedDigitalPayment } from './DigitalWalletModal';
 import {
@@ -628,9 +630,8 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
     const salePath = `stores/${store.id}/sales/${saleId}`;
 
     const totalCost = Number(activeTableSession.totalCost.toFixed(2));
-    const profit = Number(
-      (billCalculations.subtotal + billCalculations.serviceChargeAmount - totalCost).toFixed(2)
-    );
+    // Net Profit excludes tax and service charge
+    const profit = Number((billCalculations.subtotal - totalCost).toFixed(2));
     const empId = (activeTableSession.employeeId || effectiveWaiter.id || '').slice(0, 128);
     const empName = (activeTableSession.employeeName || effectiveWaiter.name || '').slice(
       0,
@@ -642,9 +643,12 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
     );
     const settledBySource: 'waiter_mobile' | 'counter' = waiterGrant ? 'waiter_mobile' : 'counter';
 
-    const saleRecord = {
+    const salePreview: Sale = {
+      id: saleId,
       ownerId: store.ownerId,
       storeId: store.id,
+      clientSaleId: saleId,
+      syncSource: 'server',
       invoiceNumber,
       dateKey,
       items: activeTableSession.items,
@@ -684,69 +688,81 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         : {}),
       amountTendered: billCalculations.tendered,
       changeDue: billCalculations.changeDue,
-      orderType: 'dine_in' as const,
+      orderType: 'dine_in',
       tableNumber: selectedTable,
       customerName: cleanGuest,
       employeeId: empId,
       employeeName: empName,
       settledBy: settledBySource,
-      status: 'completed' as const,
+      status: 'completed',
       ...(isStoreFbrReady(store)
         ? {
             fbrStatus: 'pending' as const,
             fbrEnvironment: getStoreFbrEnvironment(store),
           }
         : {}),
+      createdAt: null,
+      updatedAt: null,
+    };
+
+    const requestPayload: SaleCompleteRequestPayload = {
+      storeId: store.id,
+      clientSaleId: saleId,
+      invoiceNumber,
+      dateKey,
+      items: [],
+      expectedTableId: tableId,
+      tableFallbackItems: activeTableSession.items,
+      markTableKotsServed: true,
+      discount: 0,
+      taxRate: billCalculations.taxRate,
+      serviceChargeRate: billCalculations.serviceChargeRate,
+      deliveryFee: 0,
+      paymentMethod,
+      ...(paymentMethod === 'split' ? { paymentSplit: billCalculations.splitMetrics.paymentSplit } : {}),
+      amountTendered: billCalculations.tendered,
+      orderType: 'dine_in',
+      tableNumber: selectedTable,
+      customerName: cleanGuest,
+      employeeId: empId,
+      employeeName: empName,
+      settledBy: settledBySource,
+      fbrEnabled: isStoreFbrReady(store),
+      fbrEnvironment: getStoreFbrEnvironment(store),
+      ...(activeDigitalPay
+        ? {
+            digitalProvider: activeDigitalPay.provider,
+            digitalTxnRef: activeDigitalPay.txnRef.slice(0, BLUEPRINT_LIMITS.DIGITAL_TXN_REF_MAX),
+            digitalPaymentStatus: activeDigitalPay.status,
+            ...(activeDigitalPay.payerMobile
+              ? {
+                  digitalPayerMobile: activeDigitalPay.payerMobile.slice(
+                    0,
+                    BLUEPRINT_LIMITS.DIGITAL_MOBILE_MAX
+                  ),
+                }
+              : {}),
+            digitalPaidAt: activeDigitalPay.paidAt.slice(0, BLUEPRINT_LIMITS.DIGITAL_PAID_AT_MAX),
+          }
+        : paymentMethod === 'bank_qr'
+        ? { digitalProvider: 'bank_qr' as const }
+        : {}),
     };
 
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'stores', store.id, 'sales', saleId), {
-        ...saleRecord,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.delete(doc(db, 'stores', store.id, 'tables', tableId));
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
-        graceMs: 10000,
+      const { queuedOffline, sale: settledSale } = await submitSaleWithOutboxFallback({
+        payload: requestPayload,
+        localSalePreview: salePreview,
+        timeoutMs: 6000,
       });
 
-      const kotsToServe = kotTickets.filter(
-        (t) =>
-          t.tableNumber === selectedTable &&
-          t.ticketKind !== 'reprint' &&
-          t.kitchenStatus !== 'served'
-      );
-      if (kotsToServe.length > 0) {
-        try {
-          const kotBatch = writeBatch(db);
-          kotsToServe.forEach((t) => {
-            kotBatch.update(doc(db, 'stores', store.id, 'kotQueue', t.id), {
-              kitchenStatus: 'served',
-              updatedAt: serverTimestamp(),
-            });
-          });
-          await commitFirestoreWrite(() => kotBatch.commit(), {
-            graceMs: 6000,
-            suppressGlobalSyncError: true,
-          });
-        } catch {
-          // Non-blocking: bill is settled and table is cleared even if KOT sync is skipped
-        }
-      }
-
-      let receiptSale: Sale = {
-        id: saleId,
-        ...saleRecord,
-        createdAt: null,
-        updatedAt: null,
-      };
+      let receiptSale: Sale = settledSale;
       const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
-      if (isStoreFbrReady(store)) {
+      if (isStoreFbrReady(store) && !queuedOffline && isOnlineNow) {
         const fbrBackendPromise = new Promise<void>((resolve) => {
           let settled = false;
           const handlePatch = (patch: Partial<Sale>) => {
-            receiptSale = { ...receiptSale, ...patch };
+            receiptSale = { ...settledSale, ...patch };
             if (!settled) {
               settled = true;
               resolve();
@@ -754,8 +770,8 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
           };
           void reportSaleToFbrAndSyncFirestore({
             store,
-            sale: receiptSale,
-            skipFirestoreSync: queuedOffline,
+            sale: settledSale,
+            skipFirestoreSync: false,
             onResult: handlePatch,
           })
             .then(handlePatch)
@@ -766,12 +782,10 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
               }
             });
         });
-        if (isOnlineNow) {
-          await Promise.race([
-            fbrBackendPromise,
-            new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
-          ]);
-        }
+        await Promise.race([
+          fbrBackendPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
+        ]);
       }
       const clearedTableNum = selectedTable;
       setBillModalOpen(false);
@@ -780,17 +794,21 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         `Table ${clearedTableNum} bill cleared (${formatSalePaymentLabel(
           receiptSale,
           store.currency
-        )} · ${formatMoney(billCalculations.total, store.currency)})${queuedOffline ? ' — saved offline!' : '! Counter Laptop notified.'}`,
+        )} · ${formatMoney(receiptSale.total, store.currency)})${queuedOffline ? ' — saved offline!' : '! Counter Laptop notified.'}`,
         { type: 'receipt', sale: receiptSale }
       );
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : '';
-      setBillError(
-        rawMsg.toLowerCase().includes('permission')
-          ? 'Firestore permission denied: please publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.'
-          : rawMsg ||
-              'Unable to complete table bill. Ask the Owner to check Waiter Bill Settlement access & Firestore rules.'
-      );
+      if (err instanceof ApiHttpError) {
+        setBillError(err.message);
+      } else {
+        const rawMsg = err instanceof Error ? err.message : '';
+        setBillError(
+          rawMsg.toLowerCase().includes('permission')
+            ? 'Firestore permission denied: please check Waiter Bill Settlement access & Firestore rules.'
+            : rawMsg ||
+                'Unable to complete table bill. Ask the Owner to check Waiter Bill Settlement access & Firestore rules.'
+        );
+      }
       try {
         handleFirestoreError(err, OperationType.CREATE, salePath);
       } catch {

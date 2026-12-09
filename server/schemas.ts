@@ -149,6 +149,83 @@ export const WalletVerifySchema = z.object({
   amount: z.number().finite().min(0).max(100000000).optional().default(0),
 });
 
+export const SaleCompleteCartItemSchema = z.object({
+  productId: IdSchema,
+  name: z.string().trim().max(100).optional(),
+  variantId: z.string().trim().max(128).optional(),
+  variantName: z.string().trim().max(30).optional(),
+  note: z.string().trim().max(100).optional(),
+  quantity: z.number().finite().min(0.01, 'Quantity must be greater than 0.').max(10000),
+  unitPrice: z.number().finite().min(0).max(100000000).optional(),
+  costPrice: z.number().finite().min(0).max(100000000).optional(),
+  sku: z.string().trim().max(40).optional(),
+  barcode: z.string().trim().max(48).optional(),
+});
+
+export const SaleCompleteSchema = z
+  .object({
+    storeId: IdSchema,
+    clientSaleId: IdSchema,
+    invoiceNumber: z.string().trim().min(1, 'invoiceNumber is required.').max(40),
+    dateKey: z
+      .string()
+      .trim()
+      .regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/, 'dateKey must be YYYY-MM-DD.'),
+    items: z
+      .array(SaleCompleteCartItemSchema)
+      .max(100, 'Maximum 100 line items allowed per request.'),
+    expectedTableId: IdSchema.optional(),
+    tableFallbackItems: z.array(SaleCompleteCartItemSchema).max(100).optional(),
+    skipTableCheck: z.boolean().optional().default(false),
+    markTableKotsServed: z.boolean().optional().default(true),
+    createTakeawayDeliveryKot: z.boolean().optional().default(false),
+    preferredTokenNumber: z.number().int().min(1).max(99999).optional(),
+    discount: z.number().finite().min(0).max(100000000).optional().default(0),
+    taxRate: z.number().finite().min(0).max(50).optional(),
+    serviceChargeRate: z.number().finite().min(0).max(30).optional(),
+    deliveryFee: z.number().finite().min(0).max(1000000).optional(),
+    paymentMethod: z.enum(['cash', 'card', 'bank_qr', 'split', 'credit']),
+    paymentSplit: z
+      .object({
+        cash: z.number().finite().min(0).max(100000000).optional(),
+        card: z.number().finite().min(0).max(100000000).optional(),
+        bank_qr: z.number().finite().min(0).max(100000000).optional(),
+      })
+      .optional(),
+    amountTendered: z.number().finite().min(0).max(100000000).optional(),
+    creditPaidAmount: z.number().finite().min(0).max(100000000).optional().default(0),
+    creditInitialMethod: z.enum(['cash', 'card', 'bank_qr']).optional().default('cash'),
+    orderType: z.enum(['retail', 'dine_in', 'takeaway', 'delivery']),
+    tableNumber: z.string().trim().max(20).optional().default(''),
+    customerId: IdSchema.optional(),
+    customerName: z.string().trim().max(80).optional().default(''),
+    customerPhone: z.string().trim().max(32).optional().default(''),
+    customerAddress: z.string().trim().max(220).optional().default(''),
+    saveCustomer: z.boolean().optional().default(false),
+    employeeId: z.string().trim().max(128).optional().default(''),
+    employeeName: z.string().trim().max(80).optional().default(''),
+    settledBy: z.enum(['counter', 'waiter_mobile']).optional().default('counter'),
+    fbrEnabled: z.boolean().optional(),
+    fbrEnvironment: FbrEnvironmentSchema.optional(),
+    digitalProvider: z.enum(['jazzcash', 'easypaisa', 'bank_qr']).optional(),
+    digitalTxnRef: z.string().trim().max(64).optional(),
+    digitalPaymentStatus: z.enum(['pending', 'paid', 'failed']).optional(),
+    digitalPayerMobile: z.string().trim().max(24).optional(),
+    digitalPaidAt: z.string().trim().max(64).optional(),
+    syncSource: z.enum(['server', 'offline_outbox']).optional().default('server'),
+  })
+  .superRefine((data, ctx) => {
+    if (data.items.length === 0 && !data.expectedTableId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['items'],
+        message: 'At least one item or an occupied table is required to complete a bill.',
+      });
+    }
+  });
+
+export type SaleCompleteInput = z.infer<typeof SaleCompleteSchema>;
+
 export function formatZodError(error: z.ZodError): string {
   const first = error.issues[0];
   if (!first) return 'Invalid request payload.';

@@ -63,6 +63,8 @@ import {
   isStoreFbrReady,
   reportSaleToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
+import { ApiHttpError, type SaleCompleteRequestPayload } from '../utils/apiClient';
+import { submitSaleWithOutboxFallback } from '../utils/offlineOutbox';
 import { getEnabledWalletProviders } from '../utils/walletClient';
 import { DigitalWalletModal, type ConfirmedDigitalPayment } from './DigitalWalletModal';
 import {
@@ -1568,7 +1570,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       taxAmount,
       total: grandTotal,
       totalCost: Number(totalCost.toFixed(2)),
-      profit: Number((grandTotal - taxAmount - totalCost).toFixed(2)),
+      profit: Number((subtotal - discount - totalCost).toFixed(2)),
       ...(activeOrderToken ? { tokenNumber: activeOrderToken } : {}),
       paymentMethod: 'cash',
       amountTendered: 0,
@@ -2559,8 +2561,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const safeTaxAmount = clampMoney(taxAmount);
     const safeGrandTotal = clampMoney(grandTotal);
     const safeTotalCost = clampMoney(totalCost);
+    // Net Profit excludes tax, deliveryFee, and serviceChargeAmount
     const netProfit = clampMoney(
-      safeGrandTotal - safeTaxAmount - safeTotalCost,
+      safeSubtotal - safeDiscount - safeTotalCost,
       -100_000_000,
       100_000_000
     );
@@ -2614,47 +2617,71 @@ export const BillingView: React.FC<BillingViewProps> = ({
         : `cust_${cleanPhoneDigits}`
       : undefined;
 
-    const trackedCartByProduct = new Map<string, { product: Product; quantity: number }>();
-    for (const c of cart) {
-      if (!isProductStockTracked(c.product)) continue;
-      const prev = trackedCartByProduct.get(c.product.id);
-      trackedCartByProduct.set(c.product.id, {
-        product: c.product,
-        quantity: (prev?.quantity ?? 0) + c.quantity,
-      });
-    }
+    const cleanTableNum =
+      !isRetail && effectiveOrderType === 'dine_in'
+        ? tableNumber.trim().slice(0, BLUEPRINT_LIMITS.TABLE_MAX)
+        : '';
 
-    const salePayload: Record<string, unknown> = {
-      ownerId,
+    // Only new unsaved cart items need stock deduction (table items were already deducted when booked)
+    const sanitizedNewCartItems: SaleItem[] = cartSaleItems.map((item) =>
+      buildCleanSaleItem({
+        productId: String(item.productId),
+        name: String(item.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+        variantId: item.variantId ? String(item.variantId).slice(0, 128) : undefined,
+        variantName: item.variantName
+          ? String(item.variantName).slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX)
+          : undefined,
+        note: item.note,
+        quantity: Math.max(1, Math.min(10000, Number(item.quantity) || 1)),
+        unitPrice: clampMoney(Number(item.unitPrice) || 0),
+        costPrice: clampMoney(Number(item.costPrice) || 0),
+        sku: String(item.sku ?? '').slice(0, BLUEPRINT_LIMITS.SKU_MAX),
+        barcode: isRetail ? String(item.barcode ?? '').slice(0, BLUEPRINT_LIMITS.BARCODE_MAX) : '',
+      })
+    );
+
+    const requestPayload: SaleCompleteRequestPayload = {
       storeId: store.id,
+      clientSaleId: saleId,
       invoiceNumber,
       dateKey,
-      items: sanitizedItems,
-      itemCount: safeItemCount,
-      subtotal: safeSubtotal,
-      discount: safeDiscount,
-      ...(safeServiceChargeRate > 0 || safeServiceChargeAmount > 0
+      items: sanitizedNewCartItems,
+      ...(activeTableSession
         ? {
-            serviceChargeRate: safeServiceChargeRate,
-            serviceChargeAmount: safeServiceChargeAmount,
+            expectedTableId: activeTableSession.id,
+            tableFallbackItems: activeTableSession.items,
+            markTableKotsServed: true,
           }
         : {}),
-      ...(safeDeliveryFee > 0 ? { deliveryFee: safeDeliveryFee } : {}),
+      createTakeawayDeliveryKot: shouldCreateTakeawayDeliveryKot,
+      ...(!isRetail && (draftTokenNumber ?? activeTableToken)
+        ? { preferredTokenNumber: draftTokenNumber ?? activeTableToken }
+        : {}),
+      discount: safeDiscount,
       taxRate: safeTaxRate,
-      taxAmount: safeTaxAmount,
-      total: safeGrandTotal,
-      totalCost: safeTotalCost,
-      profit: netProfit,
-      ...(assignedToken ? { tokenNumber: assignedToken } : {}),
+      serviceChargeRate: safeServiceChargeRate,
+      deliveryFee: safeDeliveryFee,
       paymentMethod,
       ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
+      amountTendered: finalAmountTendered,
       ...(paymentMethod === 'credit'
         ? {
             creditPaidAmount: creditPaidNow,
-            creditBalanceAdded: creditAdded,
-            ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
+            creditInitialMethod,
           }
         : {}),
+      orderType: effectiveOrderType,
+      tableNumber: cleanTableNum,
+      ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      customerAddress: effectiveOrderType === 'delivery' ? cleanAddress : '',
+      saveCustomer: shouldSaveCustomer,
+      employeeId: finalEmpId,
+      employeeName: finalEmpName,
+      settledBy: 'counter',
+      fbrEnabled: isStoreFbrReady(store),
+      fbrEnvironment: getStoreFbrEnvironment(store),
       ...(activeDigitalPay
         ? {
             digitalProvider: activeDigitalPay.provider,
@@ -2673,13 +2700,55 @@ export const BillingView: React.FC<BillingViewProps> = ({
         : paymentMethod === 'bank_qr'
         ? { digitalProvider: 'bank_qr' as const }
         : {}),
+    };
+
+    const completedSalePreview: Sale = {
+      id: saleId,
+      ownerId,
+      storeId: store.id,
+      clientSaleId: saleId,
+      syncSource: 'server',
+      invoiceNumber,
+      dateKey,
+      items: combinedItems,
+      itemCount: totalItemsCount,
+      subtotal: Number(subtotal.toFixed(2)),
+      discount: Number(discount.toFixed(2)),
+      serviceChargeRate: effectiveServiceChargeRate,
+      serviceChargeAmount,
+      deliveryFee: effectiveDeliveryFee,
+      taxRate: effectiveTaxRate,
+      taxAmount,
+      total: grandTotal,
+      totalCost: Number(totalCost.toFixed(2)),
+      profit: netProfit,
+      ...(assignedToken ? { tokenNumber: assignedToken } : {}),
+      paymentMethod,
+      ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
+      ...(paymentMethod === 'credit'
+        ? {
+            creditPaidAmount: creditPaidNow,
+            creditBalanceAdded: creditAdded,
+            ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
+          }
+        : {}),
+      ...(activeDigitalPay
+        ? {
+            digitalProvider: activeDigitalPay.provider,
+            digitalTxnRef: activeDigitalPay.txnRef,
+            digitalPaymentStatus: activeDigitalPay.status,
+            ...(activeDigitalPay.payerMobile
+              ? { digitalPayerMobile: activeDigitalPay.payerMobile }
+              : {}),
+            digitalPaidAt: activeDigitalPay.paidAt,
+          }
+        : paymentMethod === 'bank_qr'
+        ? { digitalProvider: 'bank_qr' as const }
+        : {}),
       amountTendered: finalAmountTendered,
       changeDue: finalChangeDue,
       orderType: effectiveOrderType,
-      tableNumber:
-        !isRetail && effectiveOrderType === 'dine_in'
-          ? tableNumber.trim().slice(0, BLUEPRINT_LIMITS.TABLE_MAX)
-          : '',
+      tableNumber: cleanTableNum,
       ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
       customerName: cleanName,
       customerPhone: cleanPhone,
@@ -2689,277 +2758,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
       status: 'completed',
       ...(isStoreFbrReady(store)
         ? {
-            fbrStatus: 'pending',
+            fbrStatus: 'pending' as const,
             fbrEnvironment: getStoreFbrEnvironment(store),
           }
         : {}),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: null,
+      updatedAt: null,
     };
 
     try {
-      const batch = writeBatch(db);
-      const saleRef = doc(db, 'stores', store.id, 'sales', saleId);
-
-      batch.set(saleRef, salePayload);
-
-      if (shouldCreateTakeawayDeliveryKot) {
-        const kotId = generateSafeId('kot');
-        const prefix = effectiveOrderType === 'delivery' ? 'DLV' : 'TKW';
-        const ticketNumber = `KOT-${prefix}-${String(assignedToken ?? nextDailyToken).padStart(
-          2,
-          '0'
-        )}-${String(Date.now()).slice(-3)}`;
-        batch.set(doc(db, 'stores', store.id, 'kotQueue', kotId), {
-          ownerId,
-          storeId: store.id,
-          ticketNumber: ticketNumber.slice(0, 40),
-          ...(assignedToken ? { tokenNumber: assignedToken } : {}),
-          tableNumber: '',
-          orderType: effectiveOrderType,
-          ticketKind: 'new',
-          items: sanitizedItems,
-          itemCount: safeItemCount,
-          customerName: cleanName,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          source: 'counter',
-          status: 'printed',
-          kitchenStatus: 'preparing',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      // Deduct stock ONLY for items currently in the unsaved cart that track stock (grouped by productId)
-
-      trackedCartByProduct.forEach(({ product: prod, quantity }) => {
-        const currentStock = clampMoney(Number(prod.stock) || 0, 0, 10_000_000);
-        const safeQty = clampMoney(quantity, 0, 10_000_000);
-        const nextStock = clampMoney(currentStock - safeQty, 0, 10_000_000);
-        const prodRef = doc(db, 'stores', store.id, 'products', prod.id);
-        batch.update(prodRef, {
-          stock: nextStock,
-          updatedAt: serverTimestamp(),
-        });
-
-        const logId = generateSafeId('log');
-        const logRef = doc(db, 'stores', store.id, 'stockLogs', logId);
-        batch.set(logRef, {
-          ownerId,
-          storeId: store.id,
-          productId: prod.id,
-          productName: String(prod.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          change: clampMoney(-safeQty, -10_000_000, 10_000_000),
-          previousStock: currentStock,
-          newStock: nextStock,
-          reason: 'sale',
-          note: `Invoice ${invoiceNumber}${finalEmpName ? ` by ${finalEmpName}` : ''}`.slice(
-            0,
-            BLUEPRINT_LIMITS.STOCK_NOTE_MAX
-          ),
-          createdAt: serverTimestamp(),
-        });
+      const { queuedOffline, sale: settledSale } = await submitSaleWithOutboxFallback({
+        payload: requestPayload,
+        localSalePreview: completedSalePreview,
+        timeoutMs: 6000,
       });
-
-      // If settling an occupied dine-in table, clear the table in the atomic settlement batch
-      if (activeTableSession) {
-        batch.delete(doc(db, 'stores', store.id, 'tables', activeTableSession.id));
-      }
-
-      // Save or update Customer profile (for Delivery/Takeaway history or any Udhaar/Credit sale)
-      if (shouldSaveCustomer && resolvedCustomerId) {
-        const custRef = doc(db, 'stores', store.id, 'customers', resolvedCustomerId);
-        const prevBalance = Number((existingCust?.creditBalance ?? 0).toFixed(2));
-        const prevIssued = Number((existingCust?.totalCreditIssued ?? 0).toFixed(2));
-        const prevPaid = Number((existingCust?.totalCreditPaid ?? 0).toFixed(2));
-        const nextBalance = Number((prevBalance + creditAdded).toFixed(2));
-        const nextIssued = Number((prevIssued + creditAdded).toFixed(2));
-        const nextPaid = Number((prevPaid + creditPaidNow).toFixed(2));
-
-        if (existingCust) {
-          batch.update(custRef, {
-            name: cleanName,
-            phone: cleanPhone,
-            address: (cleanAddress || existingCust.address || '').slice(
-              0,
-              BLUEPRINT_LIMITS.CUSTOMER_ADDRESS_MAX
-            ),
-            orderCount: (existingCust.orderCount ?? 0) + 1,
-            ...(paymentMethod === 'credit'
-              ? {
-                  creditBalance: nextBalance,
-                  totalCreditIssued: nextIssued,
-                  totalCreditPaid: nextPaid,
-                }
-              : {}),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          batch.set(custRef, {
-            ownerId,
-            storeId: store.id,
-            name: cleanName,
-            phone: cleanPhone,
-            phoneDigits: cleanPhoneDigits,
-            address: cleanAddress,
-            orderCount: 1,
-            creditBalance: creditAdded,
-            totalCreditIssued: creditAdded,
-            totalCreditPaid: creditPaidNow,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        if (paymentMethod === 'credit' && creditAdded > 0) {
-          const ledgerId = generateSafeId('cl');
-          const ledgerNote = (
-            creditPaidNow > 0
-              ? `Bill ${invoiceNumber} (${formatMoney(creditPaidNow, store.currency)} paid now)`
-              : `Credit bill ${invoiceNumber}`
-          ).slice(0, BLUEPRINT_LIMITS.LEDGER_NOTE_MAX);
-
-          batch.set(doc(db, 'stores', store.id, 'customerLedger', ledgerId), {
-            ownerId,
-            storeId: store.id,
-            customerId: resolvedCustomerId,
-            customerName: cleanName,
-            customerPhone: cleanPhone,
-            dateKey,
-            type: 'credit_sale',
-            amount: creditAdded,
-            balanceAfter: nextBalance,
-            ...(creditPaidNow > 0 ? { paymentMethod: creditInitialMethod } : {}),
-            saleId,
-            invoiceNumber,
-            note: ledgerNote,
-            ...(finalEmpId ? { employeeId: finalEmpId } : {}),
-            ...(finalEmpName ? { employeeName: finalEmpName } : {}),
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
-
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
-        graceMs: 10000,
-        onLateError: (lateErr) => {
-          setCheckoutError(
-            formatFirestoreActionError(
-              lateErr,
-              activeTableSession ? 'Unable to settle table bill.' : 'Unable to complete bill.'
-            )
-          );
-          void diagnosePermissionDeniedReason(lateErr, {
-            trackedProducts: Array.from(trackedCartByProduct.values()).map((v) => v.product),
-            existingCustomerId: shouldSaveCustomer ? existingCust?.id : undefined,
-            salePayload,
-          }).then((refined) => {
-            if (refined) setCheckoutError(refined);
-          });
-        },
-      });
-
-      // Mark any active kitchen KOTs for the settled table as served (non-blocking so missing/stale KOTs never block billing)
-      let kotSyncWarning: string | null = null;
-      if (activeTableSession) {
-        const tableKotsToServe = kotTickets.filter(
-          (t) =>
-            t.tableNumber === activeTableSession.tableNumber &&
-            t.ticketKind !== 'reprint' &&
-            t.kitchenStatus !== 'served'
-        );
-        if (tableKotsToServe.length > 0) {
-          try {
-            const kotBatch = writeBatch(db);
-            tableKotsToServe.forEach((t) => {
-              kotBatch.update(doc(db, 'stores', store.id, 'kotQueue', t.id), {
-                kitchenStatus: 'served',
-                updatedAt: serverTimestamp(),
-              });
-            });
-            await commitFirestoreWrite(() => kotBatch.commit(), {
-              graceMs: 6000,
-              suppressGlobalSyncError: true,
-              onLateError: (kotErr) => {
-                if (isPermissionError(kotErr)) {
-                  setCheckoutError(
-                    'Table settled, but KOT status could not be marked Served — please publish the latest firestore.rules in Firebase Console.'
-                  );
-                }
-              },
-            });
-          } catch (kotErr) {
-            const rawKotMsg = kotErr instanceof Error ? kotErr.message : String(kotErr ?? '');
-            if (rawKotMsg.toLowerCase().includes('permission')) {
-              kotSyncWarning =
-                'Table settled, but KOT status could not be marked Served — please publish the latest firestore.rules in Firebase Console.';
-            }
-          }
-        }
-      }
-
-      const completedSale: Sale = {
-        id: saleId,
-        ownerId,
-        storeId: store.id,
-        invoiceNumber,
-        dateKey,
-        items: combinedItems,
-        itemCount: totalItemsCount,
-        subtotal: Number(subtotal.toFixed(2)),
-        discount: Number(discount.toFixed(2)),
-        serviceChargeRate: effectiveServiceChargeRate,
-        serviceChargeAmount,
-        deliveryFee: effectiveDeliveryFee,
-        taxRate: effectiveTaxRate,
-        taxAmount,
-        total: grandTotal,
-        totalCost: Number(totalCost.toFixed(2)),
-        profit: netProfit,
-        ...(assignedToken ? { tokenNumber: assignedToken } : {}),
-        paymentMethod,
-        ...(paymentMethod === 'split' ? { paymentSplit: splitMetrics.paymentSplit } : {}),
-        ...(paymentMethod === 'credit'
-          ? {
-              creditPaidAmount: creditPaidNow,
-              creditBalanceAdded: creditAdded,
-              ...(creditPaidNow > 0 ? { creditInitialMethod } : {}),
-            }
-          : {}),
-        ...(activeDigitalPay
-          ? {
-              digitalProvider: activeDigitalPay.provider,
-              digitalTxnRef: activeDigitalPay.txnRef,
-              digitalPaymentStatus: activeDigitalPay.status,
-              ...(activeDigitalPay.payerMobile
-                ? { digitalPayerMobile: activeDigitalPay.payerMobile }
-                : {}),
-              digitalPaidAt: activeDigitalPay.paidAt,
-            }
-          : paymentMethod === 'bank_qr'
-          ? { digitalProvider: 'bank_qr' as const }
-          : {}),
-        amountTendered: finalAmountTendered,
-        changeDue: finalChangeDue,
-        orderType: effectiveOrderType,
-        tableNumber: !isRetail && effectiveOrderType === 'dine_in' ? tableNumber.trim() : '',
-        ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
-        customerName: cleanName,
-        customerPhone: cleanPhone,
-        customerAddress: effectiveOrderType === 'delivery' ? cleanAddress : '',
-        employeeId: finalEmpId,
-        employeeName: finalEmpName,
-        status: 'completed',
-        ...(isStoreFbrReady(store)
-          ? {
-              fbrStatus: 'pending' as const,
-              fbrEnvironment: getStoreFbrEnvironment(store),
-            }
-          : {}),
-        createdAt: null,
-        updatedAt: null,
-      };
 
       const applyFbrPatchToState = (patch: Partial<Sale>) => {
         setLastCompletedSale((prev) =>
@@ -2967,36 +2779,37 @@ export const BillingView: React.FC<BillingViewProps> = ({
         );
       };
 
-      let printableSale: Sale = completedSale;
+      let printableSale: Sale = settledSale;
       const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
-      const fbrSyncPromise = isStoreFbrReady(store)
-        ? new Promise<void>((resolve) => {
-            let settled = false;
-            const handlePatch = (patch: Partial<Sale>) => {
-              printableSale = { ...completedSale, ...patch };
-              applyFbrPatchToState(patch);
-              if (!settled) {
-                settled = true;
-                resolve();
-              }
-            };
-            void reportSaleToFbrAndSyncFirestore({
-              store,
-              sale: completedSale,
-              skipFirestoreSync: queuedOffline,
-              onResult: handlePatch,
-            })
-              .then(handlePatch)
-              .catch(() => {
+      const fbrSyncPromise =
+        isStoreFbrReady(store) && !queuedOffline && isOnlineNow
+          ? new Promise<void>((resolve) => {
+              let settled = false;
+              const handlePatch = (patch: Partial<Sale>) => {
+                printableSale = { ...settledSale, ...patch };
+                applyFbrPatchToState(patch);
                 if (!settled) {
                   settled = true;
                   resolve();
                 }
-              });
-          })
-        : null;
+              };
+              void reportSaleToFbrAndSyncFirestore({
+                store,
+                sale: settledSale,
+                skipFirestoreSync: false,
+                onResult: handlePatch,
+              })
+                .then(handlePatch)
+                .catch(() => {
+                  if (!settled) {
+                    settled = true;
+                    resolve();
+                  }
+                });
+            })
+          : null;
 
-      if (fbrSyncPromise && isOnlineNow) {
+      if (fbrSyncPromise) {
         // Wait briefly (up to 5s) for the fast FBR backend response so receipts & PDFs include FBR Invoice # & QR automatically
         await Promise.race([
           fbrSyncPromise,
@@ -3006,33 +2819,28 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
       setLastCompletedSale(printableSale);
       clearCart(false);
-      if (kotSyncWarning) {
-        setCheckoutError(kotSyncWarning);
-      }
       setMobileCartOpen(false);
       if (autoPrint) {
         onPrintJob({ type: 'receipt', sale: printableSale });
       } else {
+        const finalToken = printableSale.tokenNumber ?? assignedToken;
         showTempNotice(
           activeTableSession
             ? `Table ${activeTableSession.tableNumber} settled and cleared to Empty${queuedOffline ? ' (Saved offline — will auto-sync)' : '.'}`
-            : `Bill ${invoiceNumber}${assignedToken ? ` (Token ${formatDailyToken(assignedToken)})` : ''} saved${queuedOffline ? ' offline — will auto-sync when internet returns.' : '.'}`
+            : `Bill ${invoiceNumber}${finalToken ? ` (Token ${formatDailyToken(finalToken)})` : ''} saved${queuedOffline ? ' offline — will auto-sync when internet returns.' : '.'}`
         );
       }
     } catch (err) {
-      setCheckoutError(
-        formatFirestoreActionError(
-          err,
-          activeTableSession ? 'Unable to settle table bill.' : 'Unable to complete bill.'
-        )
-      );
-      void diagnosePermissionDeniedReason(err, {
-        trackedProducts: Array.from(trackedCartByProduct.values()).map((v) => v.product),
-        existingCustomerId: shouldSaveCustomer ? existingCust?.id : undefined,
-        salePayload,
-      }).then((refined) => {
-        if (refined) setCheckoutError(refined);
-      });
+      if (err instanceof ApiHttpError) {
+        setCheckoutError(err.message);
+      } else {
+        setCheckoutError(
+          formatFirestoreActionError(
+            err,
+            activeTableSession ? 'Unable to settle table bill.' : 'Unable to complete bill.'
+          )
+        );
+      }
       try {
         handleFirestoreError(err, OperationType.WRITE, salePath);
       } catch {

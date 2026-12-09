@@ -47,6 +47,8 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export interface OfflineSyncState {
   pendingCount: number;
+  outboxQueuedCount: number;
+  outboxConflictCount: number;
   isDegradedOffline: boolean;
   lastSyncError: string | null;
 }
@@ -57,6 +59,8 @@ export interface OfflineCommitResult {
 
 const pendingWritesByCollection = new Map<string, number>();
 let inFlightOfflineCommits = 0;
+let outboxQueuedCount = 0;
+let outboxConflictCount = 0;
 let degradedOffline = false;
 let lastSyncError: string | null = null;
 const syncListeners = new Set<(state: OfflineSyncState) => void>();
@@ -71,7 +75,9 @@ function getCollectionPendingTotal(): number {
 
 export function getOfflineSyncState(): OfflineSyncState {
   return {
-    pendingCount: Math.max(getCollectionPendingTotal(), inFlightOfflineCommits),
+    pendingCount: Math.max(getCollectionPendingTotal(), inFlightOfflineCommits) + outboxQueuedCount,
+    outboxQueuedCount,
+    outboxConflictCount,
     isDegradedOffline: degradedOffline,
     lastSyncError,
   };
@@ -86,6 +92,15 @@ function notifyOfflineSyncListeners() {
       // Ignore listener errors
     }
   });
+}
+
+export function reportOutboxCounts(queued: number, conflicts: number) {
+  const nextQueued = Math.max(0, queued);
+  const nextConflicts = Math.max(0, conflicts);
+  if (outboxQueuedCount === nextQueued && outboxConflictCount === nextConflicts) return;
+  outboxQueuedCount = nextQueued;
+  outboxConflictCount = nextConflicts;
+  notifyOfflineSyncListeners();
 }
 
 export function clearOfflineSyncError() {

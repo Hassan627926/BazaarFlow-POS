@@ -727,6 +727,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               CUSTOMER BILL (UNPAID)
             </div>
           )}
+          {!isProforma && sale.syncSource === 'offline_outbox' && (
+            <div className="mt-2 py-1 px-1.5 border border-dashed border-slate-900 rounded text-[10px] font-bold tracking-wider uppercase text-slate-900">
+              OFFLINE PROVISIONAL BILL · PENDING SYNC
+            </div>
+          )}
           {store.businessType === 'restaurant' && formatDailyToken(sale.tokenNumber) && (
             <div className="mt-2 py-1 border border-slate-900 rounded text-sm font-bold tracking-wider">
               TOKEN {formatDailyToken(sale.tokenNumber)}

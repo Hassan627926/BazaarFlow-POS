@@ -12,11 +12,16 @@ import {
 import {
   FbrReportSchema,
   FbrTestSchema,
+  SaleCompleteSchema,
   WalletInitiateSchema,
   WalletTestSchema,
   WalletVerifySchema,
   formatZodError,
 } from './schemas.ts';
+import {
+  completeSaleTransaction,
+  SaleSettlementError,
+} from './saleSettlementService.ts';
 import { assertUserCanAccessStore, sendStoreAuthError } from './storeAuthGuard.ts';
 import {
   getWalletServerReadiness,
@@ -69,6 +74,60 @@ export function createApiRouter(): Router {
       serverTime: new Date().toISOString(),
     });
   });
+
+  // Authoritative server-side sale settlement (pricing, stock, token #, customer Udhaar, table clear)
+  router.post(
+    '/sales/complete',
+    requireAuth,
+    strictFinancialLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const parsed = SaleCompleteSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const payload = parsed.data;
+      let access;
+      try {
+        access = await assertUserCanAccessStore(req, payload.storeId, {
+          requireOwnerOrCounter: false,
+          requireWaiterSettleBills: true,
+        });
+      } catch (err) {
+        sendStoreAuthError(res, err);
+        return;
+      }
+
+      try {
+        const result = await completeSaleTransaction({
+          access,
+          input: payload,
+        });
+        res.status(200).json(result);
+      } catch (err) {
+        if (err instanceof SaleSettlementError) {
+          res.status(err.status).json({
+            ok: false,
+            code: err.code,
+            error: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          });
+          return;
+        }
+        console.error('[API /sales/complete] Unexpected transaction failure:', err);
+        res.status(500).json({
+          ok: false,
+          code: 'SALE_SETTLEMENT_FAILED',
+          error: 'Failed to settle bill on server.',
+        });
+      }
+    }
+  );
 
   // Protected FBR connection / configuration readiness check (Owner or active Counter Staff only)
   router.post(

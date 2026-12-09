@@ -16,6 +16,7 @@ export interface StoreAccessResult {
   storeId: string;
   role: StoreAccessRole;
   storeData: Record<string, unknown>;
+  canManageCustomers: boolean;
 }
 
 export class StoreAuthError extends Error {
@@ -186,10 +187,12 @@ export async function assertUserCanAccessStore(
 
   let authorizedRole: StoreAccessRole | null = null;
   let waiterDeniedForSettle = false;
+  let canManageCustomers = false;
 
   // 1. Store Owner
   if (storeData.ownerId === uid) {
     authorizedRole = 'owner';
+    canManageCustomers = true;
   }
 
   // 2. Active Counter / Cashier Staff
@@ -220,6 +223,7 @@ export async function assertUserCanAccessStore(
               grantEmail === callerEmailLower
             ) {
               authorizedRole = 'counter';
+              canManageCustomers = grantData.canManageCustomers !== false;
             }
           }
         }
@@ -310,5 +314,6 @@ export async function assertUserCanAccessStore(
     storeId: cleanStoreId,
     role: authorizedRole,
     storeData,
+    canManageCustomers,
   };
 }

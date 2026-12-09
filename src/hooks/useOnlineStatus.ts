@@ -60,6 +60,8 @@ export function useOfflineSyncStatus() {
     isOnline: isEffectiveOnline,
     browserOnline,
     pendingCount: syncState.pendingCount,
+    outboxQueuedCount: syncState.outboxQueuedCount,
+    outboxConflictCount: syncState.outboxConflictCount,
     isDegradedOffline: syncState.isDegradedOffline,
     justSynced,
     lastSyncError: syncState.lastSyncError,

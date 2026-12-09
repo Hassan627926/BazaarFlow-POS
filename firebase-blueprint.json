@@ -275,6 +275,8 @@
         "digitalPaymentStatus": { "type": "string", "enum": ["pending", "paid", "failed"] },
         "digitalPayerMobile": { "type": "string", "maxLength": 24 },
         "digitalPaidAt": { "type": "string", "maxLength": 64 },
+        "clientSaleId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "syncSource": { "type": "string", "enum": ["server", "offline_outbox"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -915,6 +917,18 @@
         "note",
         "createdAt"
       ]
+    },
+    "DailyCounter": {
+      "title": "DailyCounter",
+      "description": "Server-managed atomic daily token counter per restaurant store (Admin SDK only).",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "lastToken": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "dateKey", "lastToken", "updatedAt"]
     }
   },
   "firestore": {
@@ -993,6 +1007,10 @@
     "/stores/{storeId}/supplierPayments/{paymentId}": {
       "schema": { "$ref": "#/entities/SupplierPayment" },
       "description": "Append-only supplier Khata ledger entries for bills, payouts, and void reversals."
+    },
+    "/stores/{storeId}/counters/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyCounter" },
+      "description": "Server-managed atomic daily token counter documents (Admin SDK only; direct client read/write blocked)."
     }
   }
 }

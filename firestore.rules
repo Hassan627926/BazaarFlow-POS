@@ -289,6 +289,7 @@ service cloud.firestore {
           'customerAddress', 'employeeId', 'employeeName', 'settledBy', 'status',
           'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment', 'fbrError', 'fbrReportedAt',
           'digitalProvider', 'digitalTxnRef', 'digitalPaymentStatus', 'digitalPayerMobile', 'digitalPaidAt',
+          'clientSaleId', 'syncSource',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -343,6 +344,8 @@ service cloud.firestore {
         (!('digitalPaymentStatus' in data) || data.digitalPaymentStatus in ['pending', 'paid', 'failed']) &&
         (!('digitalPayerMobile' in data) || (data.digitalPayerMobile is string && data.digitalPayerMobile.size() <= 24)) &&
         (!('digitalPaidAt' in data) || (data.digitalPaidAt is string && data.digitalPaidAt.size() <= 64)) &&
+        (!('clientSaleId' in data) || isValidId(data.clientSaleId)) &&
+        (!('syncSource' in data) || data.syncSource in ['server', 'offline_outbox']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1261,35 +1264,8 @@ service cloud.firestore {
           (existing().storeId == storeId && isActiveCounterStaff(storeId))
         );
 
-        allow create: if isAuthenticatedUser() &&
-          isValidId(storeId) &&
-          isValidId(saleId) &&
-          isValidSale(incoming(), storeId) &&
-          incoming().status == 'completed' &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          storeHasActiveSubscription(storeId) && (
-            // Tier 1 (Owner): Full counter billing
-            (
-              incoming().ownerId == request.auth.uid &&
-              isStoreOwner(storeId)
-            ) ||
-            // Tier 2 (Authorized Waiter): Settle occupied restaurant dine-in table bill & alert Counter
-            (
-              isActiveWaiter(storeId) &&
-              isRestaurantStore(storeId) &&
-              waiterCanSettleBills(storeId) &&
-              incoming().ownerId == storeOwnerId(storeId) &&
-              incoming().orderType == 'dine_in' &&
-              'settledBy' in incoming() &&
-              incoming().settledBy == 'waiter_mobile'
-            ) ||
-            // Tier 3 (Active Counter Staff): Full counter billing for assigned store
-            (
-              isActiveCounterStaff(storeId) &&
-              incoming().ownerId == storeOwnerId(storeId)
-            )
-          );
+        // Sales must be settled via server Admin SDK (/api/sales/complete)
+        allow create: if false;
 
         allow update: if isAuthenticatedUser() &&
           isValidId(storeId) &&
@@ -1476,7 +1452,12 @@ service cloud.firestore {
             (
               isActiveCounterStaff(storeId) &&
               counterCanManageCustomers(storeId) &&
-              incoming().ownerId == storeOwnerId(storeId)
+              incoming().ownerId == storeOwnerId(storeId) &&
+              incoming().orderCount == 0 &&
+              (!('creditBalance' in incoming()) || incoming().creditBalance == 0) &&
+              (!('totalCreditIssued' in incoming()) || incoming().totalCreditIssued == 0) &&
+              (!('totalCreditPaid' in incoming()) || incoming().totalCreditPaid == 0) &&
+              (!('creditLimit' in incoming()) || incoming().creditLimit == 0)
             )
           );
 
@@ -1489,17 +1470,24 @@ service cloud.firestore {
           incoming().phoneDigits == existing().phoneDigits &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          storeHasActiveSubscription(storeId) &&
-          // Action: Update Customer Profile / Order Count / Udhaar Credit Balances
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'phone', 'address', 'orderCount', 'creditBalance',
-            'totalCreditIssued', 'totalCreditPaid', 'creditLimit', 'notes', 'updatedAt'
-          ]) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+          storeHasActiveSubscription(storeId) && (
+            // Tier 1 (Owner): Update Profile, Order Count, or Udhaar Credit Balances (Wasooli/Void)
+            (
+              existing().ownerId == request.auth.uid &&
+              isStoreOwner(storeId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'phone', 'address', 'orderCount', 'creditBalance',
+                'totalCreditIssued', 'totalCreditPaid', 'creditLimit', 'notes', 'updatedAt'
+              ])
+            ) ||
+            // Tier 2 (Counter Staff): Profile details ONLY; credit balances/orderCount are server-authoritative
             (
               existing().storeId == storeId &&
               isActiveCounterStaff(storeId) &&
-              counterCanManageCustomers(storeId)
+              counterCanManageCustomers(storeId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'phone', 'address', 'notes', 'updatedAt'
+              ])
             )
           );
 
@@ -1971,6 +1959,12 @@ service cloud.firestore {
           storeHasActiveSubscription(storeId);
 
         allow update, delete: if false;
+      }
+
+      // ── /stores/{storeId}/counters/{dateKey} ────────────────────────────────
+      // Server-managed atomic daily token counters (Admin SDK only)
+      match /counters/{dateKey} {
+        allow read, write: if false;
       }
     }
   }

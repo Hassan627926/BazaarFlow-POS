@@ -234,6 +234,8 @@ export interface Sale {
   digitalPaymentStatus?: DigitalPaymentStatus;
   digitalPayerMobile?: string;
   digitalPaidAt?: string;
+  clientSaleId?: string;
+  syncSource?: 'server' | 'offline_outbox';
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
