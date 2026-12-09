@@ -1100,17 +1100,19 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   );
 
   const renderBarcodeSheet = (labels: Extract<PrintJob, { type: 'barcodes' }>['labels']) => {
-    const expanded = labels.flatMap(({ product, copies }) =>
+    const expanded = labels.flatMap(({ product, variant, copies }) =>
       Array.from({ length: Math.min(Math.max(copies, 1), 60) }, (_, idx) => ({
-        key: `${product.id}-${idx}`,
-        product,
+        key: `${product.id}-${variant?.id || 'base'}-${idx}`,
+        title: variant ? `${product.name} - ${variant.name}` : product.name,
+        barcodeValue: (variant?.barcode || '').trim() || product.barcode,
+        price: variant ? variant.price : product.sellingPrice,
       }))
     );
 
     return (
       <div className="print-full-sheet bg-white text-slate-950 p-4 rounded-lg border border-slate-200">
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          {expanded.map(({ key, product }) => (
+          {expanded.map(({ key, title, barcodeValue, price }) => (
             <div
               key={key}
               className="border border-dashed border-slate-300 rounded p-2.5 flex flex-col items-center text-center break-inside-avoid"
@@ -1119,13 +1121,13 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                 {store.name}
               </div>
               <div className="text-xs font-semibold text-slate-950 truncate w-full mt-0.5">
-                {product.name}
+                {title}
               </div>
               <div className="my-1.5 flex justify-center w-full">
-                <BarcodeSvg value={product.barcode} height={38} width={1.35} fontSize={10} />
+                <BarcodeSvg value={barcodeValue} height={38} width={1.35} fontSize={10} />
               </div>
               <div className="text-xs font-bold font-mono tabular-nums text-slate-950">
-                {formatMoney(product.sellingPrice, store.currency)}
+                {formatMoney(price, store.currency)}
               </div>
             </div>
           ))}

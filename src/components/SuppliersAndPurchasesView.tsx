@@ -28,6 +28,7 @@ import {
   type ExpensePaymentMethod,
   type PrintJob,
   type Product,
+  type ProductVariant,
   type PurchaseBill,
   type PurchaseBillItem,
   type StoreConfig,
@@ -42,8 +43,11 @@ import {
   generatePurchaseBillNumber,
   generateSafeId,
   getTodayDateKey,
+  hasVariantStockTracking,
   isProductStockTracked,
+  recomputeParentStockFromVariants,
 } from '../utils/posHelpers';
+import { findVariantMatchIndex } from '../utils/variantStockTransactions';
 import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface SuppliersAndPurchasesViewProps {
@@ -60,6 +64,8 @@ interface SuppliersAndPurchasesViewProps {
 interface DraftBillLine {
   key: string;
   productId?: string;
+  variantId?: string;
+  variantName?: string;
   name: string;
   sku?: string;
   unit: string;
@@ -157,6 +163,7 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
   const [billDateKey, setBillDateKey] = useState(todayKey);
   const [billLines, setBillLines] = useState<DraftBillLine[]>([createEmptyCustomLine()]);
   const [billProductSearch, setBillProductSearch] = useState('');
+  const [expandedCatalogProductId, setExpandedCatalogProductId] = useState<string | null>(null);
   const [billDiscountInput, setBillDiscountInput] = useState('0');
   const [billChargesInput, setBillChargesInput] = useState('0');
   const [billPayMode, setBillPayMode] = useState<ExpensePaymentMethod | 'credit'>('cash');
@@ -327,7 +334,14 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
           p.name.toLowerCase().includes(q) ||
           p.sku.toLowerCase().includes(q) ||
           p.barcode.toLowerCase().includes(q) ||
-          p.category.toLowerCase().includes(q)
+          p.category.toLowerCase().includes(q) ||
+          (Array.isArray(p.variants) &&
+            p.variants.some(
+              (v) =>
+                v.name.toLowerCase().includes(q) ||
+                (v.sku || '').toLowerCase().includes(q) ||
+                (v.barcode || '').toLowerCase().includes(q)
+            ))
       )
       .slice(0, 10);
   }, [activeProducts, billProductSearch]);
@@ -677,6 +691,7 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
     setBillDateKey(todayKey);
     setBillLines([createEmptyCustomLine()]);
     setBillProductSearch('');
+    setExpandedCatalogProductId(null);
     setBillDiscountInput('0');
     setBillChargesInput('0');
     setBillPayMode('cash');
@@ -687,15 +702,29 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
     setBillModalOpen(true);
   };
 
-  const addCatalogProductToBill = (product: Product) => {
+  const addCatalogProductToBill = (product: Product, variant?: ProductVariant) => {
     const tracked = isProductStockTracked(product);
+    const targetVariantId = variant?.id ?? '';
+    const lineName = variant
+      ? `${product.name} - ${variant.name}`.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX)
+      : product.name;
+    const lineSku = (variant?.sku || product.sku || '').slice(0, BLUEPRINT_LIMITS.SKU_MAX);
+    const defaultCost =
+      variant?.costPrice && variant.costPrice > 0
+        ? String(variant.costPrice)
+        : product.costPrice > 0
+        ? String(product.costPrice)
+        : '';
+
     setBillLines((prev) => {
       // Remove single blank custom placeholder if untouched
       const cleaned =
         prev.length === 1 && !prev[0].productId && !prev[0].name.trim() && !prev[0].unitCost.trim()
           ? []
           : prev;
-      const existingIdx = cleaned.findIndex((l) => l.productId === product.id);
+      const existingIdx = cleaned.findIndex(
+        (l) => l.productId === product.id && (l.variantId || '') === targetVariantId
+      );
       if (existingIdx >= 0) {
         return cleaned.map((l, idx) =>
           idx === existingIdx
@@ -709,15 +738,17 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
         {
           key: generateSafeId('line'),
           productId: product.id,
-          name: product.name,
-          sku: product.sku || '',
+          ...(variant ? { variantId: variant.id, variantName: variant.name } : {}),
+          name: lineName,
+          sku: lineSku,
           unit: product.unit || 'pcs',
           quantity: '1',
-          unitCost: product.costPrice > 0 ? String(product.costPrice) : '',
+          unitCost: defaultCost,
           stockUpdated: tracked,
         },
       ];
     });
+    setExpandedCatalogProductId(null);
     setBillProductSearch('');
   };
 
@@ -773,6 +804,10 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
       const lineTotal = Number((safeQty * safeCost).toFixed(2));
       parsedItems.push({
         ...(line.productId ? { productId: line.productId } : {}),
+        ...(line.variantId ? { variantId: line.variantId.slice(0, 128) } : {}),
+        ...(line.variantName
+          ? { variantName: line.variantName.slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX) }
+          : {}),
         name: cleanItemName,
         ...(line.sku ? { sku: line.sku.slice(0, BLUEPRINT_LIMITS.SKU_MAX) } : {}),
         unit: (line.unit.trim() || 'pcs').slice(0, BLUEPRINT_LIMITS.UNIT_MAX),
@@ -885,43 +920,140 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
         });
       }
 
-      // Aggregate catalog stock restocks & cost price updates
-      const restockMap = new Map<string, { qty: number; unitCost: number }>();
+      // Aggregate catalog stock restocks & cost price updates (variant-aware)
+      const restockByProduct = new Map<
+        string,
+        Array<{ variantId?: string; variantName?: string; qty: number; unitCost: number }>
+      >();
       for (const it of parsedItems) {
         if (!it.productId || !it.stockUpdated) continue;
-        const prev = restockMap.get(it.productId);
-        restockMap.set(it.productId, {
-          qty: Number(((prev?.qty ?? 0) + it.quantity).toFixed(2)),
-          unitCost: it.unitCost,
-        });
+        const list = restockByProduct.get(it.productId) ?? [];
+        const vKey = `${(it.variantId || '').toLowerCase()}::${(it.variantName || '').toLowerCase()}`;
+        const existing = list.find(
+          (e) =>
+            `${(e.variantId || '').toLowerCase()}::${(e.variantName || '').toLowerCase()}` === vKey
+        );
+        if (existing) {
+          existing.qty = Number((existing.qty + it.quantity).toFixed(2));
+          existing.unitCost = it.unitCost;
+        } else {
+          list.push({
+            variantId: it.variantId,
+            variantName: it.variantName,
+            qty: it.quantity,
+            unitCost: it.unitCost,
+          });
+        }
+        restockByProduct.set(it.productId, list);
       }
 
-      for (const [prodId, info] of restockMap.entries()) {
+      for (const [prodId, reqList] of restockByProduct.entries()) {
         const product = products.find((p) => p.id === prodId);
         if (!product) continue;
-        const prevStock = Number(product.stock ?? 0);
-        const newStock = Math.min(10000000, Number((prevStock + info.qty).toFixed(2)));
-        batch.update(doc(db, 'stores', store.id, 'products', prodId), {
-          stock: newStock,
-          costPrice: info.unitCost,
-          updatedAt: serverTimestamp(),
-        });
-        const logId = generateSafeId('stk');
-        batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
-          ownerId,
-          storeId: store.id,
-          productId: prodId,
-          productName: product.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          change: Number((newStock - prevStock).toFixed(2)),
-          previousStock: prevStock,
-          newStock,
-          reason: 'restock',
-          note: `Purchase Bill ${cleanBillNo} (${supplier.name})`.slice(
-            0,
-            BLUEPRINT_LIMITS.STOCK_NOTE_MAX
-          ),
-          createdAt: serverTimestamp(),
-        });
+
+        const hasVariants = Array.isArray(product.variants) && product.variants.length > 0;
+        const hasVariantRestock =
+          hasVariants && reqList.some((r) => Boolean(r.variantId || r.variantName));
+
+        if (hasVariantRestock && product.variants) {
+          const updatedVariants = product.variants.map((v) => ({ ...v }));
+          const logRows: Array<{
+            variantId: string;
+            variantName: string;
+            prevStock: number;
+            newStock: number;
+          }> = [];
+          let fallbackProductQty = 0;
+          let latestCost = product.costPrice;
+
+          for (const req of reqList) {
+            latestCost = req.unitCost;
+            const vIdx = findVariantMatchIndex(updatedVariants, req.variantId, req.variantName);
+            if (vIdx >= 0) {
+              const targetVar = updatedVariants[vIdx];
+              const prevVarStock =
+                typeof targetVar.stock === 'number' && Number.isFinite(targetVar.stock)
+                  ? Math.max(0, Number(targetVar.stock))
+                  : 0;
+              const nextVarStock = Math.min(
+                10000000,
+                Number((prevVarStock + req.qty).toFixed(2))
+              );
+              updatedVariants[vIdx] = {
+                ...targetVar,
+                stock: nextVarStock,
+                costPrice: req.unitCost,
+              };
+              logRows.push({
+                variantId: targetVar.id,
+                variantName: targetVar.name,
+                prevStock: prevVarStock,
+                newStock: nextVarStock,
+              });
+            } else {
+              fallbackProductQty = Number((fallbackProductQty + req.qty).toFixed(2));
+            }
+          }
+
+          const prevParentStock = Number(product.stock ?? 0);
+          const nextParentStock = hasVariantStockTracking({ variants: updatedVariants })
+            ? Math.min(10000000, recomputeParentStockFromVariants(updatedVariants, prevParentStock))
+            : Math.min(10000000, Number((prevParentStock + fallbackProductQty).toFixed(2)));
+
+          batch.update(doc(db, 'stores', store.id, 'products', prodId), {
+            stock: nextParentStock,
+            costPrice: latestCost,
+            variants: updatedVariants,
+            updatedAt: serverTimestamp(),
+          });
+
+          logRows.forEach((lr) => {
+            const logId = generateSafeId('stk');
+            batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
+              ownerId,
+              storeId: store.id,
+              productId: prodId,
+              productName: product.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+              variantId: lr.variantId.slice(0, 128),
+              variantName: lr.variantName.slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX),
+              change: Number((lr.newStock - lr.prevStock).toFixed(2)),
+              previousStock: lr.prevStock,
+              newStock: lr.newStock,
+              reason: 'restock',
+              note: `Purchase Bill ${cleanBillNo} (${supplier.name}) · ${lr.variantName}`.slice(
+                0,
+                BLUEPRINT_LIMITS.STOCK_NOTE_MAX
+              ),
+              createdAt: serverTimestamp(),
+            });
+          });
+        } else {
+          const totalQty = reqList.reduce((acc, r) => acc + r.qty, 0);
+          const latestCost = reqList[reqList.length - 1]?.unitCost ?? product.costPrice;
+          const prevStock = Number(product.stock ?? 0);
+          const newStock = Math.min(10000000, Number((prevStock + totalQty).toFixed(2)));
+          batch.update(doc(db, 'stores', store.id, 'products', prodId), {
+            stock: newStock,
+            costPrice: latestCost,
+            updatedAt: serverTimestamp(),
+          });
+          const logId = generateSafeId('stk');
+          batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
+            ownerId,
+            storeId: store.id,
+            productId: prodId,
+            productName: product.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+            change: Number((newStock - prevStock).toFixed(2)),
+            previousStock: prevStock,
+            newStock,
+            reason: 'restock',
+            note: `Purchase Bill ${cleanBillNo} (${supplier.name})`.slice(
+              0,
+              BLUEPRINT_LIMITS.STOCK_NOTE_MAX
+            ),
+            createdAt: serverTimestamp(),
+          });
+        }
       }
 
       await commitFirestoreWrite(() => batch.commit());
@@ -1006,37 +1138,126 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
         }
       }
 
-      // Reverse synced catalog stock
-      const qtyMap = new Map<string, number>();
+      // Reverse synced catalog stock (variant-aware)
+      const reverseByProduct = new Map<
+        string,
+        Array<{ variantId?: string; variantName?: string; qty: number }>
+      >();
       for (const it of bill.items) {
         if (!it.productId || !it.stockUpdated) continue;
-        qtyMap.set(it.productId, Number(((qtyMap.get(it.productId) ?? 0) + it.quantity).toFixed(2)));
+        const list = reverseByProduct.get(it.productId) ?? [];
+        const vKey = `${(it.variantId || '').toLowerCase()}::${(it.variantName || '').toLowerCase()}`;
+        const existing = list.find(
+          (e) =>
+            `${(e.variantId || '').toLowerCase()}::${(e.variantName || '').toLowerCase()}` === vKey
+        );
+        if (existing) {
+          existing.qty = Number((existing.qty + it.quantity).toFixed(2));
+        } else {
+          list.push({
+            variantId: it.variantId,
+            variantName: it.variantName,
+            qty: it.quantity,
+          });
+        }
+        reverseByProduct.set(it.productId, list);
       }
-      for (const [prodId, qty] of qtyMap.entries()) {
+
+      for (const [prodId, reqList] of reverseByProduct.entries()) {
         const product = products.find((p) => p.id === prodId);
         if (!product) continue;
-        const prevStock = Number(product.stock ?? 0);
-        const newStock = Math.max(0, Number((prevStock - qty).toFixed(2)));
-        batch.update(doc(db, 'stores', store.id, 'products', prodId), {
-          stock: newStock,
-          updatedAt: serverTimestamp(),
-        });
-        const logId = generateSafeId('stk');
-        batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
-          ownerId,
-          storeId: store.id,
-          productId: prodId,
-          productName: product.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          change: Number((newStock - prevStock).toFixed(2)),
-          previousStock: prevStock,
-          newStock,
-          reason: 'adjustment',
-          note: `Voided Purchase Bill ${bill.billNumber}`.slice(
-            0,
-            BLUEPRINT_LIMITS.STOCK_NOTE_MAX
-          ),
-          createdAt: serverTimestamp(),
-        });
+
+        const hasVariants = Array.isArray(product.variants) && product.variants.length > 0;
+        const hasVariantReverse =
+          hasVariants && reqList.some((r) => Boolean(r.variantId || r.variantName));
+
+        if (hasVariantReverse && product.variants) {
+          const updatedVariants = product.variants.map((v) => ({ ...v }));
+          const logRows: Array<{
+            variantId: string;
+            variantName: string;
+            prevStock: number;
+            newStock: number;
+          }> = [];
+          let fallbackQty = 0;
+
+          for (const req of reqList) {
+            const vIdx = findVariantMatchIndex(updatedVariants, req.variantId, req.variantName);
+            if (vIdx >= 0) {
+              const targetVar = updatedVariants[vIdx];
+              const prevVarStock =
+                typeof targetVar.stock === 'number' && Number.isFinite(targetVar.stock)
+                  ? Math.max(0, Number(targetVar.stock))
+                  : 0;
+              const nextVarStock = Math.max(0, Number((prevVarStock - req.qty).toFixed(2)));
+              updatedVariants[vIdx] = { ...targetVar, stock: nextVarStock };
+              logRows.push({
+                variantId: targetVar.id,
+                variantName: targetVar.name,
+                prevStock: prevVarStock,
+                newStock: nextVarStock,
+              });
+            } else {
+              fallbackQty = Number((fallbackQty + req.qty).toFixed(2));
+            }
+          }
+
+          const prevParentStock = Number(product.stock ?? 0);
+          const nextParentStock = hasVariantStockTracking({ variants: updatedVariants })
+            ? Math.min(10000000, recomputeParentStockFromVariants(updatedVariants, prevParentStock))
+            : Math.max(0, Number((prevParentStock - fallbackQty).toFixed(2)));
+
+          batch.update(doc(db, 'stores', store.id, 'products', prodId), {
+            stock: nextParentStock,
+            variants: updatedVariants,
+            updatedAt: serverTimestamp(),
+          });
+
+          logRows.forEach((lr) => {
+            const logId = generateSafeId('stk');
+            batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
+              ownerId,
+              storeId: store.id,
+              productId: prodId,
+              productName: product.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+              variantId: lr.variantId.slice(0, 128),
+              variantName: lr.variantName.slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX),
+              change: Number((lr.newStock - lr.prevStock).toFixed(2)),
+              previousStock: lr.prevStock,
+              newStock: lr.newStock,
+              reason: 'adjustment',
+              note: `Voided Purchase Bill ${bill.billNumber} · ${lr.variantName}`.slice(
+                0,
+                BLUEPRINT_LIMITS.STOCK_NOTE_MAX
+              ),
+              createdAt: serverTimestamp(),
+            });
+          });
+        } else {
+          const totalQty = reqList.reduce((acc, r) => acc + r.qty, 0);
+          const prevStock = Number(product.stock ?? 0);
+          const newStock = Math.max(0, Number((prevStock - totalQty).toFixed(2)));
+          batch.update(doc(db, 'stores', store.id, 'products', prodId), {
+            stock: newStock,
+            updatedAt: serverTimestamp(),
+          });
+          const logId = generateSafeId('stk');
+          batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
+            ownerId,
+            storeId: store.id,
+            productId: prodId,
+            productName: product.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+            change: Number((newStock - prevStock).toFixed(2)),
+            previousStock: prevStock,
+            newStock,
+            reason: 'adjustment',
+            note: `Voided Purchase Bill ${bill.billNumber}`.slice(
+              0,
+              BLUEPRINT_LIMITS.STOCK_NOTE_MAX
+            ),
+            createdAt: serverTimestamp(),
+          });
+        }
       }
 
       await commitFirestoreWrite(() => batch.commit());
@@ -2369,21 +2590,93 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
                 </div>
 
                 {matchingCatalogProducts.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {matchingCatalogProducts.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => addCatalogProductToBill(p)}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] text-slate-800 dark:text-slate-200 hover:border-slate-400 cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3 brand-text shrink-0" />
-                        <span className="font-medium truncate max-w-[160px]">{p.name}</span>
-                        <span className="font-mono text-slate-400">
-                          {formatMoney(p.costPrice, store.currency)}
-                        </span>
-                      </button>
-                    ))}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {matchingCatalogProducts.map((p) => {
+                        const hasVars = Array.isArray(p.variants) && p.variants.length > 0;
+                        const isExpanded = expandedCatalogProductId === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              if (hasVars) {
+                                setExpandedCatalogProductId(isExpanded ? null : p.id);
+                              } else {
+                                addCatalogProductToBill(p);
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] cursor-pointer ${
+                              isExpanded
+                                ? 'brand-border brand-soft-bg brand-text font-semibold'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:border-slate-400'
+                            }`}
+                          >
+                            <Plus className="w-3 h-3 brand-text shrink-0" />
+                            <span className="font-medium truncate max-w-[160px]">{p.name}</span>
+                            {hasVars ? (
+                              <span className="font-mono text-[10px] brand-text">
+                                ({p.variants!.length} variants)
+                              </span>
+                            ) : (
+                              <span className="font-mono text-slate-400">
+                                {formatMoney(p.costPrice, store.currency)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const expandedProd = matchingCatalogProducts.find(
+                        (p) => p.id === expandedCatalogProductId
+                      );
+                      if (!expandedProd || !expandedProd.variants?.length) return null;
+                      return (
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              Select variant of {expandedProd.name}:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedCatalogProductId(null)}
+                              className="text-slate-400 hover:text-slate-600 cursor-pointer"
+                            >
+                              Close
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {expandedProd.variants.map((v) => {
+                              const vCost =
+                                v.costPrice && v.costPrice > 0
+                                  ? v.costPrice
+                                  : expandedProd.costPrice;
+                              return (
+                                <button
+                                  key={v.id}
+                                  type="button"
+                                  onClick={() => addCatalogProductToBill(expandedProd, v)}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-[11px] text-slate-800 dark:text-slate-200 hover:border-slate-400 cursor-pointer"
+                                >
+                                  <Plus className="w-3 h-3 brand-text shrink-0" />
+                                  <span className="font-semibold">{v.name}</span>
+                                  {typeof v.stock === 'number' && (
+                                    <span className="font-mono text-[10px] text-slate-500">
+                                      ({v.stock} {expandedProd.unit})
+                                    </span>
+                                  )}
+                                  <span className="font-mono text-slate-400">
+                                    {formatMoney(vCost, store.currency)}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -2421,6 +2714,12 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
                               placeholder="Item or raw material name"
                               className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100"
                             />
+                            {line.variantName && (
+                              <div className="mt-0.5 text-[10px] font-medium brand-text">
+                                Variant: {line.variantName}
+                                {line.sku ? ` · ${line.sku}` : ''}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2 px-2">
                             <input
@@ -2737,6 +3036,11 @@ export const SuppliersAndPurchasesView: React.FC<SuppliersAndPurchasesViewProps>
                           <div className="font-medium text-slate-900 dark:text-slate-100">
                             {it.name}
                           </div>
+                          {it.variantName && (
+                            <div className="text-[10px] font-medium brand-text">
+                              Variant: {it.variantName}
+                            </div>
+                          )}
                           {it.stockUpdated && (
                             <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
                               Synced with Inventory

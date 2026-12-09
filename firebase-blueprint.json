@@ -200,7 +200,7 @@
         "minStock": { "type": "number" },
         "unit": { "type": "string", "minLength": 1, "maxLength": 20 },
         "trackStock": { "type": "boolean", "description": "Whether stock quantity is tracked and deducted on sale (false for made-to-order restaurant dishes)." },
-        "variants": { "type": "array", "description": "Optional dish sizes/variants (e.g. Half, Full, S/M/L) with custom prices." },
+        "variants": { "type": "array", "maxItems": 24, "description": "Optional dish sizes or retail size/color/pack variants (up to 24) with per-variant SKU, barcode, price, costPrice, stock, and minStock." },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -320,6 +320,8 @@
         "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "productName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "variantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "variantName": { "type": "string", "maxLength": 30 },
         "change": { "type": "number" },
         "previousStock": { "type": "number" },
         "newStock": { "type": "number" },

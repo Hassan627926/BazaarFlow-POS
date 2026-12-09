@@ -3,6 +3,7 @@ import type {
   Expense,
   PaymentSplit,
   Product,
+  ProductVariant,
   PurchaseBill,
   Sale,
   StoreConfig,
@@ -576,6 +577,142 @@ export function formatDishNameWithVariant(baseName: string, variantName?: string
 
 export function isProductStockTracked(product: Pick<Product, 'trackStock'>): boolean {
   return product.trackStock !== false;
+}
+
+export function hasVariantStockTracking(
+  product: Pick<Product, 'variants'>
+): boolean {
+  return (
+    Array.isArray(product.variants) &&
+    product.variants.length > 0 &&
+    product.variants.some((v) => typeof v?.stock === 'number' && Number.isFinite(v.stock))
+  );
+}
+
+export function getVariantEffectiveStock(
+  product: Pick<Product, 'stock' | 'variants'>,
+  variant?: Pick<ProductVariant, 'stock'> | null
+): number {
+  if (variant && typeof variant.stock === 'number' && Number.isFinite(variant.stock)) {
+    return Math.max(0, Number(variant.stock));
+  }
+  return Number.isFinite(Number(product.stock)) ? Math.max(0, Number(product.stock)) : 0;
+}
+
+export function recomputeParentStockFromVariants(
+  variants: ProductVariant[] | undefined,
+  fallbackStock = 0
+): number {
+  if (!Array.isArray(variants) || variants.length === 0) {
+    return Number.isFinite(Number(fallbackStock)) ? Math.max(0, Number(fallbackStock)) : 0;
+  }
+  const hasTrackedVar = variants.some(
+    (v) => typeof v?.stock === 'number' && Number.isFinite(v.stock)
+  );
+  if (!hasTrackedVar) {
+    return Number.isFinite(Number(fallbackStock)) ? Math.max(0, Number(fallbackStock)) : 0;
+  }
+  const sum = variants.reduce(
+    (acc, v) =>
+      acc + (typeof v?.stock === 'number' && Number.isFinite(v.stock) ? Math.max(0, v.stock) : 0),
+    0
+  );
+  return Number(sum.toFixed(2));
+}
+
+export function recomputeParentMinStockFromVariants(
+  variants: ProductVariant[] | undefined,
+  fallbackMinStock = 0
+): number {
+  if (!Array.isArray(variants) || variants.length === 0) {
+    return Number.isFinite(Number(fallbackMinStock)) ? Math.max(0, Number(fallbackMinStock)) : 0;
+  }
+  const hasMin = variants.some(
+    (v) => typeof v?.minStock === 'number' && Number.isFinite(v.minStock)
+  );
+  if (!hasMin) {
+    return Number.isFinite(Number(fallbackMinStock)) ? Math.max(0, Number(fallbackMinStock)) : 0;
+  }
+  const sum = variants.reduce(
+    (acc, v) =>
+      acc +
+      (typeof v?.minStock === 'number' && Number.isFinite(v.minStock)
+        ? Math.max(0, v.minStock)
+        : 0),
+    0
+  );
+  return Number(sum.toFixed(2));
+}
+
+/**
+ * Checks store-wide duplicate barcodes across all parent `product.barcode`
+ * values AND all `product.variants[].barcode` values.
+ * Returns Map<normalizedLowercaseBarcode, ownerLabels[]>.
+ */
+export function findDuplicateBarcodesInStore(
+  products: Product[]
+): Map<string, string[]> {
+  const occurrences = new Map<string, string[]>();
+  const add = (rawCode: string | undefined, label: string) => {
+    const clean = (rawCode || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    const list = occurrences.get(key) ?? [];
+    list.push(label);
+    occurrences.set(key, list);
+  };
+
+  for (const p of products) {
+    add(p.barcode, p.name);
+    if (Array.isArray(p.variants)) {
+      for (const v of p.variants) {
+        add(v.barcode, `${p.name} (${v.name})`);
+      }
+    }
+  }
+
+  const duplicates = new Map<string, string[]>();
+  occurrences.forEach((owners, codeKey) => {
+    if (owners.length > 1) {
+      duplicates.set(codeKey, owners);
+    }
+  });
+  return duplicates;
+}
+
+/**
+ * Matches a scanned barcode or SKU across variants first (`v.barcode` / `v.sku`),
+ * then across parent products (`p.barcode` / `p.sku`), returning the exact variant if matched.
+ */
+export function findProductOrVariantByBarcode(
+  products: Product[],
+  rawCode: string
+): { product: Product; variant?: ProductVariant } | null {
+  const needle = rawCode.trim().toLowerCase();
+  if (!needle) return null;
+
+  for (const p of products) {
+    if (!Array.isArray(p.variants) || p.variants.length === 0) continue;
+    const matchedVar = p.variants.find(
+      (v) =>
+        (v.barcode || '').trim().toLowerCase() === needle ||
+        (v.sku || '').trim().toLowerCase() === needle
+    );
+    if (matchedVar) {
+      return { product: p, variant: matchedVar };
+    }
+  }
+
+  for (const p of products) {
+    if (
+      (p.barcode || '').trim().toLowerCase() === needle ||
+      (p.sku || '').trim().toLowerCase() === needle
+    ) {
+      return { product: p };
+    }
+  }
+
+  return null;
 }
 
 export function exportInventoryCSV(store: StoreConfig, products: Product[]): void {

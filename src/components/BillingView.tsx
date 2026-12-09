@@ -81,6 +81,7 @@ import { DigitalWalletModal, type ConfirmedDigitalPayment } from './DigitalWalle
 import {
   calculateSaleNetProfit,
   computeSplitPaymentSettlement,
+  findProductOrVariantByBarcode,
   formatDailyToken,
   formatDishNameWithVariant,
   formatMoney,
@@ -88,9 +89,17 @@ import {
   generateSafeId,
   getLineItemKey,
   getTodayDateKey,
+  getVariantEffectiveStock,
+  hasVariantStockTracking,
   isProductStockTracked,
   KITCHEN_QUICK_NOTES,
 } from '../utils/posHelpers';
+import {
+  deductRetailVariantStockTx,
+  validateLocalRetailVariantStock,
+  VariantStockError,
+  verifyFreshRetailVariantStock,
+} from '../utils/variantStockTransactions';
 import { evaluateStoreSubscription } from '../utils/subscription';
 import { useBackHandler } from '../hooks/useBackNavigation';
 
@@ -366,11 +375,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
     return activeProducts.filter((p) => {
       if (selectedCategory !== 'All' && p.category !== selectedCategory) return false;
       if (!q) return true;
+      const matchesVariant =
+        Array.isArray(p.variants) &&
+        p.variants.some(
+          (v) =>
+            v.name.toLowerCase().includes(q) ||
+            (v.sku || '').toLowerCase().includes(q) ||
+            (isRetail && (v.barcode || '').toLowerCase().includes(q))
+        );
       return (
         p.name.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
         (isRetail && p.barcode.toLowerCase().includes(q)) ||
-        p.category.toLowerCase().includes(q)
+        p.category.toLowerCase().includes(q) ||
+        matchesVariant
       );
     });
   }, [activeProducts, selectedCategory, searchQuery, isRetail]);
@@ -953,7 +971,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     variant?: ProductVariant,
     note?: string,
     qtyToAdd = 1
-  ) => {
+  ): boolean => {
     const cleanNote = (note || '').trim().slice(0, BLUEPRINT_LIMITS.KITCHEN_NOTE_MAX);
     const unitPrice = variant ? variant.price : product.sellingPrice;
     const costPrice =
@@ -966,25 +984,40 @@ export const BillingView: React.FC<BillingViewProps> = ({
       note: cleanNote,
     });
     const tracked = isProductStockTracked(product);
+    const perVariantTracked = Boolean(variant && hasVariantStockTracking(product));
+    const effectiveStockLimit = perVariantTracked
+      ? getVariantEffectiveStock(product, variant)
+      : product.stock;
+    const itemLabel = variant ? `${product.name} (${variant.name})` : product.name;
+    const itemSku = variant?.sku || product.sku;
+    const itemBarcode = isRetail ? variant?.barcode || product.barcode : '';
 
     // When editing an occupied table's order, add directly into the edit draft
     if (editingTableOrder && activeTableSession) {
       setCheckoutError(null);
       const originalTotalQty = activeTableSession.items
-        .filter((i) => i.productId === product.id)
+        .filter((i) =>
+          perVariantTracked && variant
+            ? i.productId === product.id && i.variantId === variant.id
+            : i.productId === product.id
+        )
         .reduce((acc, i) => acc + i.quantity, 0);
       const currentDraftTotalQty = editTableItems
-        .filter((i) => i.productId === product.id)
+        .filter((i) =>
+          perVariantTracked && variant
+            ? i.productId === product.id && i.variantId === variant.id
+            : i.productId === product.id
+        )
         .reduce((acc, i) => acc + i.quantity, 0);
       const netExtraNeeded = currentDraftTotalQty + qtyToAdd - originalTotalQty;
 
-      if (tracked && netExtraNeeded > product.stock) {
+      if (tracked && netExtraNeeded > effectiveStockLimit) {
         setCheckoutError(
-          product.stock <= 0
-            ? `${product.name} is out of stock.`
-            : `Only ${product.stock} extra ${product.unit} available for ${product.name}.`
+          effectiveStockLimit <= 0
+            ? `${itemLabel} is out of stock.`
+            : `Only ${effectiveStockLimit} extra ${product.unit} available for ${itemLabel}.`
         );
-        return;
+        return false;
       }
 
       setEditTableItems((prev) => {
@@ -1008,25 +1041,29 @@ export const BillingView: React.FC<BillingViewProps> = ({
             quantity: qtyToAdd,
             unitPrice,
             costPrice,
-            sku: product.sku,
-            barcode: isRetail ? product.barcode : '',
+            sku: itemSku,
+            barcode: itemBarcode,
           }),
         ];
       });
-      return;
+      return true;
     }
 
-    if (tracked && product.stock <= 0) {
-      setCheckoutError(`${product.name} is out of stock.`);
-      return;
+    if (tracked && effectiveStockLimit <= 0) {
+      setCheckoutError(`${itemLabel} is out of stock.`);
+      return false;
     }
 
-    const currentCartTotalForProduct = cart
-      .filter((c) => c.product.id === product.id)
+    const currentCartTotal = cart
+      .filter((c) =>
+        perVariantTracked && variant
+          ? c.product.id === product.id && c.variant?.id === variant.id
+          : c.product.id === product.id
+      )
       .reduce((acc, c) => acc + c.quantity, 0);
-    if (tracked && currentCartTotalForProduct + qtyToAdd > product.stock) {
-      setCheckoutError(`Only ${product.stock} ${product.unit} available for ${product.name}.`);
-      return;
+    if (tracked && currentCartTotal + qtyToAdd > effectiveStockLimit) {
+      setCheckoutError(`Only ${effectiveStockLimit} ${product.unit} available for ${itemLabel}.`);
+      return false;
     }
 
     setCheckoutError(null);
@@ -1048,10 +1085,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
         },
       ];
     });
+    return true;
   };
 
   const openVariantPicker = (product: Product) => {
-    const firstVar = product.variants && product.variants.length > 0 ? product.variants[0] : null;
+    const variantsList = Array.isArray(product.variants) ? product.variants : [];
+    const trackedVar =
+      isRetail && isProductStockTracked(product) && hasVariantStockTracking(product);
+    const firstVar =
+      (trackedVar
+        ? variantsList.find((v) => getVariantEffectiveStock(product, v) > 0)
+        : undefined) ??
+      variantsList[0] ??
+      null;
     setPickerProduct(product);
     setPickerVariantId(firstVar ? firstVar.id : '');
     setPickerNote('');
@@ -1064,7 +1110,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const selectedVar =
       pickerProduct.variants?.find((v) => v.id === pickerVariantId) ??
       pickerProduct.variants?.[0];
-    addConfiguredItem(pickerProduct, selectedVar, pickerNote, pickerQty);
+    const ok = addConfiguredItem(pickerProduct, selectedVar, isRetail ? '' : pickerNote, pickerQty);
+    if (!ok) return;
     setPickerProduct(null);
     setPickerVariantId('');
     setPickerNote('');
@@ -1072,7 +1119,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   };
 
   const addToCart = (product: Product) => {
-    if (!isRetail && Array.isArray(product.variants) && product.variants.length > 0) {
+    if (Array.isArray(product.variants) && product.variants.length > 0) {
       openVariantPicker(product);
       return;
     }
@@ -1085,12 +1132,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
     if (!target) return;
 
     if (delta > 0 && isProductStockTracked(target.product)) {
-      const totalForProduct = cart
-        .filter((c) => c.product.id === target.product.id)
+      const perVariantTracked = Boolean(
+        target.variant && hasVariantStockTracking(target.product)
+      );
+      const effectiveLimit = perVariantTracked
+        ? getVariantEffectiveStock(target.product, target.variant)
+        : target.product.stock;
+      const itemLabel = target.variant
+        ? `${target.product.name} (${target.variant.name})`
+        : target.product.name;
+      const currentTotal = cart
+        .filter((c) =>
+          perVariantTracked && target.variant
+            ? c.product.id === target.product.id && c.variant?.id === target.variant.id
+            : c.product.id === target.product.id
+        )
         .reduce((acc, c) => acc + c.quantity, 0);
-      if (totalForProduct + delta > target.product.stock) {
+      if (currentTotal + delta > effectiveLimit) {
         setCheckoutError(
-          `Stock limit reached (${target.product.stock} ${target.product.unit}) for ${target.product.name}.`
+          `Stock limit reached (${effectiveLimit} ${target.product.unit}) for ${itemLabel}.`
         );
         return;
       }
@@ -1217,15 +1277,30 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const code = barcodeScanInput.trim();
     if (!code) return;
 
-    const match = activeProducts.find(
-      (p) =>
-        p.barcode.toLowerCase() === code.toLowerCase() ||
-        p.sku.toLowerCase() === code.toLowerCase()
-    );
+    const match = findProductOrVariantByBarcode(activeProducts, code);
 
     if (match) {
-      addToCart(match);
-      setScanMessage({ type: 'ok', text: `Added ${match.name}` });
+      if (match.variant) {
+        const added = addConfiguredItem(match.product, match.variant, undefined, 1);
+        setScanMessage(
+          added
+            ? { type: 'ok', text: `Added ${match.product.name} (${match.variant.name})` }
+            : {
+                type: 'err',
+                text: `${match.product.name} (${match.variant.name}) — insufficient stock`,
+              }
+        );
+      } else if (Array.isArray(match.product.variants) && match.product.variants.length > 0) {
+        openVariantPicker(match.product);
+        setScanMessage({ type: 'ok', text: `Select variant for ${match.product.name}` });
+      } else {
+        const added = addConfiguredItem(match.product, undefined, undefined, 1);
+        setScanMessage(
+          added
+            ? { type: 'ok', text: `Added ${match.product.name}` }
+            : { type: 'err', text: `${match.product.name} — insufficient stock` }
+        );
+      }
     } else {
       setScanMessage({ type: 'err', text: `No product matches barcode "${code}"` });
     }
@@ -1251,8 +1326,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
           quantity: c.quantity,
           unitPrice,
           costPrice,
-          sku: c.product.sku,
-          barcode: isRetail ? c.product.barcode : '',
+          sku: c.variant?.sku || c.product.sku,
+          barcode: isRetail ? c.variant?.barcode || c.product.barcode : '',
         });
       }),
     [cart, isRetail]
@@ -2177,6 +2252,14 @@ export const BillingView: React.FC<BillingViewProps> = ({
       return;
     }
 
+    if (isRetail) {
+      const localVariantErr = validateLocalRetailVariantStock(combinedItems, products);
+      if (localVariantErr) {
+        setCheckoutError(localVariantErr);
+        return;
+      }
+    }
+
     setProcessing(true);
     setCheckoutError(null);
 
@@ -2425,12 +2508,32 @@ export const BillingView: React.FC<BillingViewProps> = ({
       updatedAt: null,
     };
 
+    const hasRetailVariantItems =
+      isRetail && sanitizedNewCartItems.some((item) => Boolean(item.variantId || item.variantName));
+
     try {
+      if (hasRetailVariantItems) {
+        await verifyFreshRetailVariantStock({
+          storeId: store.id,
+          items: sanitizedNewCartItems,
+        });
+      }
+
       const { queuedOffline, sale: settledSale } = await submitSaleWithOutboxFallback({
         payload: requestPayload,
         localSalePreview: completedSalePreview,
         timeoutMs: 6000,
       });
+
+      if (hasRetailVariantItems) {
+        await deductRetailVariantStockTx({
+          storeId: store.id,
+          ownerId,
+          invoiceNumber,
+          items: sanitizedNewCartItems,
+          cachedProducts: products,
+        });
+      }
 
       const applyFbrPatchToState = (patch: Partial<Sale>) => {
         setLastCompletedSale((prev) =>
@@ -2490,7 +2593,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
         );
       }
     } catch (err) {
-      if (err instanceof ApiHttpError) {
+      if (err instanceof VariantStockError) {
+        setCheckoutError(err.message);
+      } else if (err instanceof ApiHttpError) {
         setCheckoutError(err.message);
       } else {
         setCheckoutError(
@@ -2500,10 +2605,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
           )
         );
       }
-      try {
-        handleFirestoreError(err, OperationType.WRITE, salePath);
-      } catch {
-        // Logged & surfaced in checkoutError
+      if (!(err instanceof VariantStockError)) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, salePath);
+        } catch {
+          // Logged & surfaced in checkoutError
+        }
       }
     } finally {
       setProcessing(false);
@@ -4361,7 +4468,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
             {filteredProducts.map((product) => {
               const hasVariants =
-                !isRetail && Array.isArray(product.variants) && product.variants.length > 0;
+                Array.isArray(product.variants) && product.variants.length > 0;
               const minVariantPrice = hasVariants
                 ? Math.min(...product.variants!.map((v) => v.price))
                 : product.sellingPrice;
@@ -4389,7 +4496,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 editingTableOrder && activeTableSession
                   ? product.stock + Math.max(0, originalOnTable - inCart)
                   : product.stock;
-              const isOut = tracked && availableStock <= 0;
+              const isOut =
+                tracked &&
+                (hasVariants && isRetail && hasVariantStockTracking(product)
+                  ? product.variants!.every((v) => getVariantEffectiveStock(product, v) <= 0)
+                  : availableStock <= 0);
               const isLow = tracked && product.stock > 0 && product.stock <= product.minStock;
 
               const handleCardDecrement = (e: React.MouseEvent) => {
@@ -4452,7 +4563,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
                       {product.category}
                       {isRetail && product.sku ? ` · ${product.sku}` : ''}
-                      {hasVariants ? ` · ${product.variants!.length} sizes` : ''}
+                      {hasVariants ? ` · ${product.variants!.length} ${isRetail ? 'variants' : 'sizes'}` : ''}
                       {!editingTableOrder && originalOnTable > 0 ? ` · On Table: ${originalOnTable}×` : ''}
                     </div>
                   </div>
@@ -4544,153 +4655,233 @@ export const BillingView: React.FC<BillingViewProps> = ({
         </div>
       )}
 
-      {/* Dish Size / Variant & Kitchen Note Picker Modal */}
-      {pickerProduct && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/65 p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <h3 className="text-base font-bold font-display text-slate-900 dark:text-slate-100 truncate">
-                  {pickerProduct.name}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Select portion size &amp; optional kitchen instructions
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPickerProduct(null)}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                aria-label="Close size picker"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {/* Dish Size / Retail Variant & Kitchen Note Picker Modal */}
+      {pickerProduct && (() => {
+        const pickerTracked = isProductStockTracked(pickerProduct);
+        const pickerVarTracked =
+          isRetail && pickerTracked && hasVariantStockTracking(pickerProduct);
+        const selectedVariantObj =
+          pickerProduct.variants?.find((v) => v.id === pickerVariantId) ??
+          pickerProduct.variants?.[0];
+        const selectedVarStock = selectedVariantObj
+          ? pickerVarTracked
+            ? getVariantEffectiveStock(pickerProduct, selectedVariantObj)
+            : pickerProduct.stock
+          : pickerProduct.stock;
+        const selectedInCart = selectedVariantObj
+          ? cart
+              .filter((c) =>
+                pickerVarTracked
+                  ? c.product.id === pickerProduct.id && c.variant?.id === selectedVariantObj.id
+                  : c.product.id === pickerProduct.id
+              )
+              .reduce((acc, c) => acc + c.quantity, 0)
+          : 0;
+        const selectedRemainingStock = pickerTracked
+          ? Math.max(0, selectedVarStock - selectedInCart)
+          : Infinity;
+        const canAddSelected = !pickerTracked || selectedRemainingStock >= pickerQty;
 
-            {pickerProduct.variants && pickerProduct.variants.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Select Size / Portion *
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/65 p-0 sm:p-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold font-display text-slate-900 dark:text-slate-100 truncate">
+                    {pickerProduct.name}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {isRetail
+                      ? 'Select variant (size, color, pack) and quantity'
+                      : 'Select portion size & optional kitchen instructions'}
+                  </p>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {pickerProduct.variants.map((v) => {
-                    const selected = pickerVariantId === v.id;
-                    return (
+                <button
+                  type="button"
+                  onClick={() => setPickerProduct(null)}
+                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  aria-label="Close variant picker"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {pickerProduct.variants && pickerProduct.variants.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {isRetail ? 'Select Variant *' : 'Select Size / Portion *'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {pickerProduct.variants.map((v) => {
+                      const selected = pickerVariantId === v.id;
+                      const vStock = pickerVarTracked
+                        ? getVariantEffectiveStock(pickerProduct, v)
+                        : pickerProduct.stock;
+                      const vInCart = cart
+                        .filter((c) =>
+                          pickerVarTracked
+                            ? c.product.id === pickerProduct.id && c.variant?.id === v.id
+                            : c.product.id === pickerProduct.id
+                        )
+                        .reduce((acc, c) => acc + c.quantity, 0);
+                      const vRemaining = pickerTracked ? Math.max(0, vStock - vInCart) : Infinity;
+                      const vDisabled = pickerVarTracked && vRemaining <= 0;
+
+                      return (
+                        <button
+                          key={v.id}
+                          type="button"
+                          disabled={vDisabled}
+                          onClick={() => {
+                            setPickerVariantId(v.id);
+                            if (pickerTracked && vRemaining > 0 && pickerQty > vRemaining) {
+                              setPickerQty(Math.max(1, Math.floor(vRemaining)));
+                            }
+                          }}
+                          className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                            vDisabled
+                              ? 'border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/50 opacity-55 cursor-not-allowed'
+                              : selected
+                              ? 'brand-border brand-soft-bg cursor-pointer'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:border-slate-400 cursor-pointer'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {v.name}
+                            </div>
+                            {pickerVarTracked && (
+                              <span
+                                className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+                                  vRemaining <= 0
+                                    ? 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                    : v.minStock !== undefined && vStock <= v.minStock
+                                    ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {vRemaining <= 0 ? 'Out' : `${vStock} ${pickerProduct.unit}`}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 mt-0.5">
+                            <div className="text-xs font-bold font-mono tabular-nums brand-text">
+                              {formatMoney(v.price, store.currency)}
+                            </div>
+                            {isRetail && v.sku && (
+                              <div className="text-[10px] font-mono text-slate-400 truncate">
+                                {v.sku}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {!isRetail && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Kitchen Note (Optional)
+                    </label>
+                    {pickerNote && (
                       <button
-                        key={v.id}
                         type="button"
-                        onClick={() => setPickerVariantId(v.id)}
-                        className={`rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer ${
-                          selected
-                            ? 'brand-border brand-soft-bg'
-                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:border-slate-400'
-                        }`}
+                        onClick={() => setPickerNote('')}
+                        className="text-[11px] text-slate-500 hover:text-red-600 cursor-pointer"
                       >
-                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {v.name}
-                        </div>
-                        <div className="text-xs font-bold font-mono tabular-nums brand-text mt-0.5">
-                          {formatMoney(v.price, store.currency)}
-                        </div>
+                        Clear
                       </button>
-                    );
-                  })}
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {KITCHEN_QUICK_NOTES.map((chip) => {
+                      const active = pickerNote.toLowerCase().includes(chip.toLowerCase());
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => {
+                            if (active) return;
+                            const next = pickerNote.trim() ? `${pickerNote.trim()}, ${chip}` : chip;
+                            setPickerNote(next.slice(0, BLUEPRINT_LIMITS.KITCHEN_NOTE_MAX));
+                          }}
+                          className={`rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                            active
+                              ? 'brand-border brand-soft-bg brand-text'
+                              : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          + {chip}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={BLUEPRINT_LIMITS.KITCHEN_NOTE_MAX}
+                    value={pickerNote}
+                    onChange={(e) => setPickerNote(e.target.value)}
+                    placeholder="e.g. Less spicy, extra garlic sauce..."
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                  />
                 </div>
-              </div>
-            )}
+              )}
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Kitchen Note (Optional)
-                </label>
-                {pickerNote && (
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setPickerNote('')}
-                    className="text-[11px] text-slate-500 hover:text-red-600 cursor-pointer"
+                    onClick={() => setPickerQty((q) => Math.max(1, q - 1))}
+                    className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
                   >
-                    Clear
+                    <Minus className="w-4 h-4" />
                   </button>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {KITCHEN_QUICK_NOTES.map((chip) => {
-                  const active = pickerNote.toLowerCase().includes(chip.toLowerCase());
-                  return (
-                    <button
-                      key={chip}
-                      type="button"
-                      onClick={() => {
-                        if (active) return;
-                        const next = pickerNote.trim() ? `${pickerNote.trim()}, ${chip}` : chip;
-                        setPickerNote(next.slice(0, BLUEPRINT_LIMITS.KITCHEN_NOTE_MAX));
-                      }}
-                      className={`rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer ${
-                        active
-                          ? 'brand-border brand-soft-bg brand-text'
-                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      + {chip}
-                    </button>
-                  );
-                })}
-              </div>
-              <input
-                type="text"
-                maxLength={BLUEPRINT_LIMITS.KITCHEN_NOTE_MAX}
-                value={pickerNote}
-                onChange={(e) => setPickerNote(e.target.value)}
-                placeholder="e.g. Less spicy, extra garlic sauce..."
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-              />
-            </div>
+                  <span className="w-7 text-center text-sm font-mono font-bold text-slate-900 dark:text-slate-100">
+                    {pickerQty}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pickerTracked && pickerQty >= selectedRemainingStock}
+                    onClick={() =>
+                      setPickerQty((q) =>
+                        pickerTracked ? Math.min(Math.max(1, selectedRemainingStock), q + 1) : q + 1
+                      )
+                    }
+                    className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
 
-            <div className="flex items-center justify-between gap-3 pt-1">
-              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setPickerQty((q) => Math.max(1, q - 1))}
-                  className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
-                >
-                  <Minus className="w-4 h-4" />
-                </button>
-                <span className="w-7 text-center text-sm font-mono font-bold text-slate-900 dark:text-slate-100">
-                  {pickerQty}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPickerQty((q) => q + 1)}
-                  className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
+                  disabled={!canAddSelected}
+                  onClick={handleConfirmVariantPicker}
+                  className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl brand-bg px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
+                  <span>
+                    {canAddSelected
+                      ? `Add ${formatMoney(
+                          (selectedVariantObj?.price ?? pickerProduct.sellingPrice) * pickerQty,
+                          store.currency
+                        )}`
+                      : 'Out of Stock'}
+                  </span>
                 </button>
               </div>
-
-              <button
-                type="button"
-                onClick={handleConfirmVariantPicker}
-                className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl brand-bg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                <span>
-                  Add{' '}
-                  {formatMoney(
-                    (pickerProduct.variants?.find((v) => v.id === pickerVariantId)?.price ??
-                      pickerProduct.sellingPrice) * pickerQty,
-                    store.currency
-                  )}
-                </span>
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Kitchen Note Editor Modal for Cart / Table Items */}
       {noteTarget && (

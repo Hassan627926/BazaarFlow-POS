@@ -7,8 +7,20 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import { db as defaultDb } from '../firebase';
-import { BLUEPRINT_LIMITS, type FbrSyncStatus, type Sale, type SaleItem } from '../types';
-import { generateSafeId, getSaleCreditAmount, getTodayDateKey } from './posHelpers';
+import {
+  BLUEPRINT_LIMITS,
+  type FbrSyncStatus,
+  type ProductVariant,
+  type Sale,
+  type SaleItem,
+} from '../types';
+import {
+  generateSafeId,
+  getSaleCreditAmount,
+  getTodayDateKey,
+  recomputeParentStockFromVariants,
+} from './posHelpers';
+import { findVariantMatchIndex } from './variantStockTransactions';
 
 export const VOID_REASON_PRESETS = [
   'Customer Cancelled',
@@ -176,13 +188,31 @@ export async function executeSaleVoidTx(
       ? (rawSale.items as SaleItem[])
       : [];
 
-    // Aggregate quantities per productId so dine-in/multi-line same-product bills restore once cleanly
+    // Aggregate quantities per productId AND per variant line so void restores exact variants cleanly
     const qtyByProduct = new Map<string, number>();
+    const variantReqsByProduct = new Map<
+      string,
+      Map<string, { variantId?: string; variantName?: string; qty: number }>
+    >();
     for (const item of items) {
       const pid = String(item.productId || '').trim();
       const qty = Math.max(0, Number(item.quantity) || 0);
       if (!pid || qty <= 0) continue;
       qtyByProduct.set(pid, Number(((qtyByProduct.get(pid) ?? 0) + qty).toFixed(4)));
+
+      const vid = (item.variantId || '').trim();
+      const vname = (item.variantName || '').trim();
+      if (vid || vname) {
+        const vMap = variantReqsByProduct.get(pid) ?? new Map();
+        const vKey = `${vid.toLowerCase()}::${vname.toLowerCase()}`;
+        const prev = vMap.get(vKey);
+        vMap.set(vKey, {
+          variantId: vid || prev?.variantId,
+          variantName: vname || prev?.variantName,
+          qty: Number(((prev?.qty ?? 0) + qty).toFixed(4)),
+        });
+        variantReqsByProduct.set(pid, vMap);
+      }
     }
 
     const productRefs = Array.from(qtyByProduct.keys()).map((pid) => ({
@@ -223,6 +253,14 @@ export async function executeSaleVoidTx(
       qtyRestore: number;
       previousStock: number;
       newStock: number;
+      updatedVariants?: ProductVariant[];
+      logs: Array<{
+        variantId?: string;
+        variantName?: string;
+        change: number;
+        previousStock: number;
+        newStock: number;
+      }>;
     }> = [];
 
     productRefs.forEach((entry, idx) => {
@@ -236,21 +274,101 @@ export async function executeSaleVoidTx(
       // Never touch stock or stockLogs for non-tracked dishes (trackStock === false)
       if (pData.trackStock === false) return;
 
-      const prevStock = Number.isFinite(Number(pData.stock))
+      const productName = String(pData.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX);
+      const prevParentStock = Number.isFinite(Number(pData.stock))
         ? Math.max(0, Number(pData.stock))
         : 0;
+
+      const rawVariants = Array.isArray(pData.variants)
+        ? (pData.variants as ProductVariant[])
+        : [];
+      const hasVarStock =
+        rawVariants.length > 0 &&
+        rawVariants.some((v) => typeof v?.stock === 'number' && Number.isFinite(v.stock));
+      const variantReqs = variantReqsByProduct.get(entry.pid);
+
+      if (hasVarStock && variantReqs && variantReqs.size > 0) {
+        const updatedVariants = rawVariants.map((v) => ({ ...v }));
+        const varLogs: Array<{
+          variantId?: string;
+          variantName?: string;
+          change: number;
+          previousStock: number;
+          newStock: number;
+        }> = [];
+        let matchedTotalQty = 0;
+
+        for (const req of variantReqs.values()) {
+          const vIdx = findVariantMatchIndex(updatedVariants, req.variantId, req.variantName);
+          if (vIdx < 0) continue;
+          const targetVar = updatedVariants[vIdx];
+          const prevVarStock =
+            typeof targetVar.stock === 'number' && Number.isFinite(targetVar.stock)
+              ? Math.max(0, Number(targetVar.stock))
+              : 0;
+          const restoredQty = Number(req.qty.toFixed(2));
+          const nextVarStock = Math.min(
+            10_000_000,
+            Number((prevVarStock + restoredQty).toFixed(2))
+          );
+          updatedVariants[vIdx] = { ...targetVar, stock: nextVarStock };
+          matchedTotalQty += restoredQty;
+          varLogs.push({
+            variantId: targetVar.id,
+            variantName: targetVar.name,
+            change: restoredQty,
+            previousStock: prevVarStock,
+            newStock: nextVarStock,
+          });
+        }
+
+        if (varLogs.length > 0) {
+          const unmatchedQty = Math.max(0, Number((qtyRestore - matchedTotalQty).toFixed(2)));
+          const sumFromVars = recomputeParentStockFromVariants(updatedVariants, prevParentStock);
+          const nextParentStock = Math.min(
+            10_000_000,
+            Number((sumFromVars + unmatchedQty).toFixed(2))
+          );
+          if (unmatchedQty > 0) {
+            varLogs.push({
+              change: unmatchedQty,
+              previousStock: prevParentStock,
+              newStock: nextParentStock,
+            });
+          }
+          stockRestorations.push({
+            pid: entry.pid,
+            ref: entry.ref,
+            productName,
+            qtyRestore,
+            previousStock: prevParentStock,
+            newStock: nextParentStock,
+            updatedVariants,
+            logs: varLogs,
+          });
+          return;
+        }
+      }
+
       const newStock = Math.min(
         10_000_000,
-        Number((prevStock + qtyRestore).toFixed(2))
+        Number((prevParentStock + qtyRestore).toFixed(2))
       );
 
       stockRestorations.push({
         pid: entry.pid,
         ref: entry.ref,
-        productName: String(pData.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+        productName,
         qtyRestore,
-        previousStock: prevStock,
+        previousStock: prevParentStock,
         newStock,
+        logs: [
+          {
+            change: qtyRestore,
+            previousStock: prevParentStock,
+            newStock,
+          },
+        ],
       });
     });
 
@@ -315,23 +433,39 @@ export async function executeSaleVoidTx(
     });
 
     stockRestorations.forEach((r, idx) => {
-      tx.update(r.ref, {
-        stock: getIncrementSentinel(r.qtyRestore),
-        updatedAt: getServerTimestampSentinel(),
-      });
-      const stockLogId = `${generateSafeId('log')}_${idx}`;
-      const stockLogRef = getDocRef(firestore, 'stores', input.storeId, 'stockLogs', stockLogId);
-      tx.set(stockLogRef, {
-        ownerId: input.ownerId,
-        storeId: input.storeId,
-        productId: r.pid,
-        productName: r.productName,
-        change: r.qtyRestore,
-        previousStock: r.previousStock,
-        newStock: r.newStock,
-        reason: 'void_restore',
-        note: `Voided ${invoiceNumber} (${cleanReason})`.slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
-        createdAt: getServerTimestampSentinel(),
+      if (r.updatedVariants) {
+        tx.update(r.ref, {
+          stock: r.newStock,
+          variants: r.updatedVariants,
+          updatedAt: getServerTimestampSentinel(),
+        });
+      } else {
+        tx.update(r.ref, {
+          stock: getIncrementSentinel(r.qtyRestore),
+          updatedAt: getServerTimestampSentinel(),
+        });
+      }
+      r.logs.forEach((logEntry, subIdx) => {
+        const stockLogId = `${generateSafeId('log')}_${idx}_${subIdx}`;
+        const stockLogRef = getDocRef(firestore, 'stores', input.storeId, 'stockLogs', stockLogId);
+        tx.set(stockLogRef, {
+          ownerId: input.ownerId,
+          storeId: input.storeId,
+          productId: r.pid,
+          productName: r.productName,
+          ...(logEntry.variantId ? { variantId: logEntry.variantId.slice(0, 128) } : {}),
+          ...(logEntry.variantName
+            ? { variantName: logEntry.variantName.slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX) }
+            : {}),
+          change: logEntry.change,
+          previousStock: logEntry.previousStock,
+          newStock: logEntry.newStock,
+          reason: 'void_restore',
+          note: `Voided ${invoiceNumber}${
+            logEntry.variantName ? ` · ${logEntry.variantName}` : ''
+          } (${cleanReason})`.slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
+          createdAt: getServerTimestampSentinel(),
+        });
       });
     });
 

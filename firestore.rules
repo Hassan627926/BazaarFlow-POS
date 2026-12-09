@@ -265,7 +265,7 @@ service cloud.firestore {
         data.minStock is number && data.minStock >= 0 && data.minStock <= 1000000 &&
         data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
         (!('trackStock' in data) || data.trackStock is bool) &&
-        (!('variants' in data) || (data.variants is list && data.variants.size() <= 12 && (data.variants.size() == 0 || data.variants[0] is map))) &&
+        (!('variants' in data) || (data.variants is list && data.variants.size() <= 24 && (data.variants.size() == 0 || data.variants[0] is map))) &&
         data.active is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -364,14 +364,16 @@ service cloud.firestore {
           'previousStock', 'newStock', 'reason', 'note', 'createdAt'
         ]) &&
         data.keys().hasOnly([
-          'ownerId', 'storeId', 'productId', 'productName', 'change',
-          'previousStock', 'newStock', 'reason', 'note', 'createdAt'
+          'ownerId', 'storeId', 'productId', 'productName', 'variantId', 'variantName',
+          'change', 'previousStock', 'newStock', 'reason', 'note', 'createdAt'
         ]) &&
         isValidId(data.ownerId) &&
         isValidId(data.storeId) &&
         data.storeId == storeId &&
         isValidId(data.productId) &&
         data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 100 &&
+        (!('variantId' in data) || isValidId(data.variantId)) &&
+        (!('variantName' in data) || (data.variantName is string && data.variantName.size() <= 30)) &&
         data.change is number && data.change >= -10000000 && data.change <= 10000000 &&
         data.previousStock is number && data.previousStock >= 0 && data.previousStock <= 10000000 &&
         data.newStock is number && data.newStock >= 0 && data.newStock <= 10000000 &&
@@ -1279,7 +1281,9 @@ service cloud.firestore {
                   ])
                 ) ||
                 incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) ||
-                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'costPrice', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'variants', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'costPrice', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'costPrice', 'variants', 'updatedAt'])
               )
             ) ||
             // Tier 2 (Active Waiter): Stock adjustment ONLY when placing/editing table orders
@@ -1290,8 +1294,10 @@ service cloud.firestore {
             ) ||
             // Tier 3 (Active Counter Staff): Stock adjustment ONLY during billing or authorized void restore
             (
-              isActiveCounterStaff(storeId) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
+              isActiveCounterStaff(storeId) && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'variants', 'updatedAt'])
+              )
             )
           );
 

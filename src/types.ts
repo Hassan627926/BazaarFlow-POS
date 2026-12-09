@@ -100,7 +100,7 @@ export const BLUEPRINT_LIMITS = {
   STOCK_NOTE_MAX: 160,
   VARIANT_NAME_MAX: 30,
   KITCHEN_NOTE_MAX: 100,
-  VARIANTS_MAX: 12,
+  VARIANTS_MAX: 24,
   SALE_ITEMS_MAX: 100,
   BILLING_NOTES_MAX: 240,
   EXPENSE_CATEGORY_MAX: 50,
@@ -178,8 +178,12 @@ export interface StoreConfig {
 export interface ProductVariant {
   id: string;
   name: string;
+  sku?: string;
+  barcode?: string;
   price: number;
   costPrice?: number;
+  stock?: number;
+  minStock?: number;
 }
 
 export interface Product {
@@ -300,6 +304,8 @@ export interface StockLog {
   storeId: string;
   productId: string;
   productName: string;
+  variantId?: string;
+  variantName?: string;
   change: number;
   previousStock: number;
   newStock: number;
@@ -576,6 +582,8 @@ export interface Supplier {
 
 export interface PurchaseBillItem {
   productId?: string;
+  variantId?: string;
+  variantName?: string;
   name: string;
   sku?: string;
   unit: string;
@@ -648,6 +656,7 @@ export interface CartItem {
 
 export interface BarcodeLabelPrintItem {
   product: Product;
+  variant?: ProductVariant;
   copies: number;
 }
 

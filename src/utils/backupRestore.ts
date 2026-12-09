@@ -645,8 +645,35 @@ export async function restoreStoreBackupJson(params: {
     if (typeof raw.trackStock === 'boolean') {
       data.trackStock = raw.trackStock;
     }
-    if (Array.isArray(raw.variants) && raw.variants.length <= 12) {
-      const validVariants = raw.variants.filter((v) => v && typeof v === 'object');
+    if (Array.isArray(raw.variants) && raw.variants.length <= BLUEPRINT_LIMITS.VARIANTS_MAX) {
+      const validVariants = raw.variants
+        .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+        .map((v, idx) => {
+          const vId =
+            isValidSafeDocId(v.id) ? String(v.id) : `var_restored_${idx}`;
+          const vName = clampStr(v.name, BLUEPRINT_LIMITS.VARIANT_NAME_MAX).trim();
+          const vPrice = clampNum(v.price, 0, 100000000, 0);
+          const vCost = clampNum(v.costPrice, 0, 100000000, 0);
+          const vSku = clampStr(v.sku, BLUEPRINT_LIMITS.SKU_MAX).trim();
+          const vBarcode = isRetailTarget
+            ? clampStr(v.barcode, BLUEPRINT_LIMITS.BARCODE_MAX).trim()
+            : '';
+          const cleanedVar: Record<string, unknown> = {
+            id: vId,
+            name: vName || `Variant ${idx + 1}`,
+            price: vPrice,
+            costPrice: vCost,
+          };
+          if (vSku) cleanedVar.sku = vSku;
+          if (vBarcode) cleanedVar.barcode = vBarcode;
+          if (typeof v.stock === 'number' && Number.isFinite(v.stock)) {
+            cleanedVar.stock = clampNum(v.stock, 0, 10000000, 0);
+          }
+          if (typeof v.minStock === 'number' && Number.isFinite(v.minStock)) {
+            cleanedVar.minStock = clampNum(v.minStock, 0, 1000000, 0);
+          }
+          return cleanedVar;
+        });
       if (validVariants.length > 0) {
         data.variants = validVariants;
       }
@@ -1116,21 +1143,28 @@ export async function restoreStoreBackupJson(params: {
     )
       ? String(raw.reason)
       : 'adjustment';
+    const logPayload: Record<string, unknown> = {
+      ownerId,
+      storeId,
+      productId,
+      productName,
+      change: clampNum(raw.change, -10000000, 10000000, 0),
+      previousStock: clampNum(raw.previousStock, 0, 10000000, 0),
+      newStock: clampNum(raw.newStock, 0, 10000000, 0),
+      reason,
+      note: clampStr(raw.note, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
+      createdAt: serverTimestamp(),
+    };
+    if (isValidSafeDocId(raw.variantId)) {
+      logPayload.variantId = String(raw.variantId);
+    }
+    if (typeof raw.variantName === 'string' && raw.variantName.trim()) {
+      logPayload.variantName = clampStr(raw.variantName, BLUEPRINT_LIMITS.VARIANT_NAME_MAX);
+    }
     phase2Ops.push({
       type: 'set',
       ref: doc(db, 'stores', storeId, 'stockLogs', raw.id),
-      data: {
-        ownerId,
-        storeId,
-        productId,
-        productName,
-        change: clampNum(raw.change, -10000000, 10000000, 0),
-        previousStock: clampNum(raw.previousStock, 0, 10000000, 0),
-        newStock: clampNum(raw.newStock, 0, 10000000, 0),
-        reason,
-        note: clampStr(raw.note, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
-        createdAt: serverTimestamp(),
-      },
+      data: logPayload,
     });
     perCollection.stockLogs.restored += 1;
   }

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpDown,
   Barcode,
   Download,
@@ -22,11 +23,15 @@ import {
 } from '../types';
 import {
   exportInventoryCSV,
+  findDuplicateBarcodesInStore,
   formatDateTime,
   formatMoney,
   generateEAN13Barcode,
   generateSafeId,
+  hasVariantStockTracking,
   isProductStockTracked,
+  recomputeParentMinStockFromVariants,
+  recomputeParentStockFromVariants,
 } from '../utils/posHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
 import { useBackHandler } from '../hooks/useBackNavigation';
@@ -65,7 +70,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [unit, setUnit] = useState(isRetail ? 'pcs' : 'plate');
   const [trackStock, setTrackStock] = useState<boolean>(isRetail);
   const [variants, setVariants] = useState<
-    Array<{ id: string; name: string; price: string; costPrice: string }>
+    Array<{
+      id: string;
+      name: string;
+      sku: string;
+      barcode: string;
+      price: string;
+      costPrice: string;
+      stock: string;
+      minStock: string;
+    }>
   >([]);
   const [active, setActive] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -73,6 +87,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   // Quick Stock Adjustment Modal State
   const [adjustingProduct, setAdjustingProduct] = useState<Product | null>(null);
+  const [adjustVariantId, setAdjustVariantId] = useState<string>('');
   const [adjustReason, setAdjustReason] = useState<StockReason>('restock');
   const [adjustQty, setAdjustQty] = useState('10');
   const [adjustNote, setAdjustNote] = useState('');
@@ -82,6 +97,35 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   useBackHandler(formOpen, () => setFormOpen(false), 82);
   useBackHandler(subTab === 'logs', () => setSubTab('items'), 72);
 
+  const duplicateBarcodesMap = useMemo(
+    () => (isRetail ? findDuplicateBarcodesInStore(products) : new Map<string, string[]>()),
+    [products, isRetail]
+  );
+
+  const draftDuplicateBarcodes = useMemo(() => {
+    if (!isRetail || !formOpen) return new Set<string>();
+    const counts = new Map<string, number>();
+    const addCode = (raw: string) => {
+      const c = raw.trim().toLowerCase();
+      if (!c) return;
+      counts.set(c, (counts.get(c) ?? 0) + 1);
+    };
+    for (const p of products) {
+      if (editingProduct && p.id === editingProduct.id) continue;
+      addCode(p.barcode);
+      if (Array.isArray(p.variants)) {
+        for (const v of p.variants) addCode(v.barcode || '');
+      }
+    }
+    addCode(barcode);
+    for (const v of variants) addCode(v.barcode);
+    const dupes = new Set<string>();
+    counts.forEach((cnt, code) => {
+      if (cnt > 1) dupes.add(code);
+    });
+    return dupes;
+  }, [isRetail, formOpen, products, editingProduct, barcode, variants]);
+
   const metrics = useMemo(() => {
     const totalSkus = products.length;
     const trackedProducts = products.filter((p) => isProductStockTracked(p));
@@ -89,23 +133,43 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     const totalUnits = trackedProducts.reduce((a, p) => a + p.stock, 0);
     const costValue = trackedProducts.reduce((a, p) => a + p.costPrice * p.stock, 0);
     const retailValue = trackedProducts.reduce((a, p) => a + p.sellingPrice * p.stock, 0);
-    const lowStock = trackedProducts.filter((p) => p.stock > 0 && p.stock <= p.minStock).length;
+    const lowStock = trackedProducts.filter((p) => {
+      if (p.stock <= 0) return false;
+      const varLow =
+        isRetail &&
+        hasVariantStockTracking(p) &&
+        p.variants!.some((v) => typeof v.stock === 'number' && v.stock <= (v.minStock ?? 0));
+      return p.stock <= p.minStock || varLow;
+    }).length;
     const outStock = trackedProducts.filter((p) => p.stock <= 0).length;
     return { totalSkus, unlimitedCount, totalUnits, costValue, retailValue, lowStock, outStock };
-  }, [products]);
+  }, [products, isRetail]);
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
       const tracked = isProductStockTracked(p);
-      if (stockFilter === 'low' && !(tracked && p.stock > 0 && p.stock <= p.minStock)) return false;
+      const varLow =
+        isRetail &&
+        hasVariantStockTracking(p) &&
+        p.variants!.some((v) => typeof v.stock === 'number' && v.stock <= (v.minStock ?? 0));
+      if (stockFilter === 'low' && !(tracked && p.stock > 0 && (p.stock <= p.minStock || varLow))) {
+        return false;
+      }
       if (stockFilter === 'out' && !(tracked && p.stock <= 0)) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
-        (isRetail && p.barcode.toLowerCase().includes(q))
+        (isRetail && p.barcode.toLowerCase().includes(q)) ||
+        (Array.isArray(p.variants) &&
+          p.variants.some(
+            (v) =>
+              v.name.toLowerCase().includes(q) ||
+              (v.sku || '').toLowerCase().includes(q) ||
+              (isRetail && (v.barcode || '').toLowerCase().includes(q))
+          ))
       );
     });
   }, [products, search, stockFilter, isRetail]);
@@ -158,12 +222,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsAddingNewCategory(!existingCategories.includes(product.category));
     setTrackStock(tracked);
     setVariants(
-      !isRetail && Array.isArray(product.variants)
+      Array.isArray(product.variants)
         ? product.variants.map((v) => ({
             id: v.id || generateSafeId('var'),
             name: v.name,
+            sku: v.sku || '',
+            barcode: isRetail ? v.barcode || '' : '',
             price: String(v.price),
             costPrice: v.costPrice && v.costPrice > 0 ? String(v.costPrice) : '',
+            stock:
+              typeof v.stock === 'number' && Number.isFinite(v.stock)
+                ? String(v.stock)
+                : isRetail
+                ? '0'
+                : '',
+            minStock:
+              typeof v.minStock === 'number' && Number.isFinite(v.minStock)
+                ? String(v.minStock)
+                : isRetail
+                ? '2'
+                : '',
           }))
         : []
     );
@@ -180,12 +258,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const applyVariantPreset = (names: string[]) => {
     const existingPrice = sellingPrice.trim();
     const existingCost = costPrice.trim();
+    const baseSku = sku.trim();
     setVariants(
       names.map((label, idx) => ({
         id: generateSafeId(`var${idx}`),
         name: label,
-        price: idx === 0 ? existingPrice : '',
-        costPrice: idx === 0 ? existingCost : '',
+        sku: isRetail && baseSku ? `${baseSku}-${label.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8)}` : '',
+        barcode: isRetail ? generateEAN13Barcode() : '',
+        price: isRetail ? existingPrice : idx === 0 ? existingPrice : '',
+        costPrice: isRetail ? existingCost : idx === 0 ? existingCost : '',
+        stock: isRetail ? '0' : '',
+        minStock: isRetail ? '2' : '',
       }))
     );
   };
@@ -194,7 +277,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     if (variants.length >= BLUEPRINT_LIMITS.VARIANTS_MAX) return;
     setVariants((prev) => [
       ...prev,
-      { id: generateSafeId('var'), name: '', price: '', costPrice: '' },
+      {
+        id: generateSafeId('var'),
+        name: '',
+        sku: '',
+        barcode: isRetail ? generateEAN13Barcode() : '',
+        price: isRetail ? sellingPrice.trim() : '',
+        costPrice: isRetail ? costPrice.trim() : '',
+        stock: isRetail ? '0' : '',
+        minStock: isRetail ? '2' : '',
+      },
     ]);
   };
 
@@ -203,10 +295,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     const cleanName = name.trim();
     const cleanCat = category.trim();
     const effectiveTrackStock = isRetail ? true : trackStock;
-    const parsedCost = costPrice.trim() === '' ? 0 : Number(costPrice);
+    let parsedCost = costPrice.trim() === '' ? 0 : Number(costPrice);
     let parsedSell = Number(sellingPrice || 0);
-    const parsedStock = effectiveTrackStock ? Number(stock || 0) : 0;
-    const parsedMin = effectiveTrackStock ? Number(minStock || 0) : 0;
+    let parsedStock = effectiveTrackStock ? Number(stock || 0) : 0;
+    let parsedMin = effectiveTrackStock ? Number(minStock || 0) : 0;
 
     if (!cleanName || !cleanCat) {
       setFormError('Item name and category are required.');
@@ -214,35 +306,67 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
 
     let sanitizedVariants: ProductVariant[] = [];
-    if (!isRetail && variants.length > 0) {
+    if (variants.length > 0) {
       if (variants.length > BLUEPRINT_LIMITS.VARIANTS_MAX) {
-        setFormError(`Maximum ${BLUEPRINT_LIMITS.VARIANTS_MAX} sizes allowed per dish.`);
+        setFormError(
+          `Maximum ${BLUEPRINT_LIMITS.VARIANTS_MAX} variants allowed per ${isRetail ? 'product' : 'dish'}.`
+        );
         return;
       }
       for (const v of variants) {
         const vName = v.name.trim().slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX);
         const vPrice = Number(v.price);
         const vCost = v.costPrice.trim() === '' ? 0 : Number(v.costPrice);
+        const vSku = v.sku.trim().slice(0, BLUEPRINT_LIMITS.SKU_MAX);
+        const vBarcode = isRetail ? v.barcode.trim().slice(0, BLUEPRINT_LIMITS.BARCODE_MAX) : '';
+        const vStock = isRetail ? Number(v.stock.trim() === '' ? 0 : v.stock) : undefined;
+        const vMin = isRetail ? Number(v.minStock.trim() === '' ? 0 : v.minStock) : undefined;
         if (!vName) {
-          setFormError('Every dish size must have a name (e.g. Half, Full, Large).');
+          setFormError(
+            `Every ${isRetail ? 'variant' : 'dish size'} must have a name (e.g. ${isRetail ? 'M, 500g, Black' : 'Half, Full, Large'}).`
+          );
           return;
         }
         if (v.price.trim() === '' || !Number.isFinite(vPrice) || vPrice < 0) {
-          setFormError(`Enter a valid price for size "${vName}".`);
+          setFormError(`Enter a valid price for "${vName}".`);
           return;
         }
         if (!Number.isFinite(vCost) || vCost < 0) {
-          setFormError(`Cost price for size "${vName}" must be 0 or greater.`);
+          setFormError(`Cost price for "${vName}" must be 0 or greater.`);
+          return;
+        }
+        if (isRetail && (vStock === undefined || !Number.isFinite(vStock) || vStock < 0 || vStock > 10_000_000)) {
+          setFormError(`Stock for variant "${vName}" must be a valid number (0 or more).`);
+          return;
+        }
+        if (isRetail && (vMin === undefined || !Number.isFinite(vMin) || vMin < 0 || vMin > 1_000_000)) {
+          setFormError(`Min stock for variant "${vName}" must be a valid number (0 or more).`);
           return;
         }
         sanitizedVariants.push({
           id: v.id || generateSafeId('var'),
           name: vName,
+          ...(vSku ? { sku: vSku } : {}),
+          ...(isRetail && vBarcode ? { barcode: vBarcode } : {}),
           price: Number(vPrice.toFixed(2)),
           costPrice: Number(vCost.toFixed(2)),
+          ...(isRetail && vStock !== undefined ? { stock: Number(vStock.toFixed(2)) } : {}),
+          ...(isRetail && vMin !== undefined ? { minStock: Number(vMin.toFixed(2)) } : {}),
         });
       }
       parsedSell = Math.min(...sanitizedVariants.map((v) => v.price));
+      if (isRetail) {
+        parsedStock = recomputeParentStockFromVariants(sanitizedVariants, parsedStock);
+        parsedMin = recomputeParentMinStockFromVariants(sanitizedVariants, parsedMin);
+        if (costPrice.trim() === '') {
+          const positiveCosts = sanitizedVariants
+            .map((v) => v.costPrice ?? 0)
+            .filter((c) => c > 0);
+          if (positiveCosts.length > 0) {
+            parsedCost = Math.min(...positiveCosts);
+          }
+        }
+      }
     }
 
     if (
@@ -341,20 +465,50 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     e.preventDefault();
     if (!adjustingProduct) return;
     const qty = Number(adjustQty);
-    if (!Number.isFinite(qty) || qty <= 0) return;
+    if (!Number.isFinite(qty) || (adjustReason === 'adjustment' ? qty < 0 : qty <= 0)) return;
 
-    let newStock = adjustingProduct.stock;
+    const productVariants = Array.isArray(adjustingProduct.variants) ? adjustingProduct.variants : [];
+    const adjustingWithVariants =
+      isRetail && productVariants.length > 0 && hasVariantStockTracking(adjustingProduct);
+    const targetVarIdx = adjustingWithVariants
+      ? Math.max(
+          0,
+          productVariants.findIndex((v) => v.id === adjustVariantId)
+        )
+      : -1;
+    const targetVariant = targetVarIdx >= 0 ? productVariants[targetVarIdx] : null;
+
+    const currentStock = targetVariant
+      ? typeof targetVariant.stock === 'number' && Number.isFinite(targetVariant.stock)
+        ? Math.max(0, targetVariant.stock)
+        : 0
+      : adjustingProduct.stock;
+
+    let newTargetStock = currentStock;
     let delta = 0;
 
     if (adjustReason === 'restock') {
       delta = qty;
-      newStock = Number((adjustingProduct.stock + qty).toFixed(2));
+      newTargetStock = Number((currentStock + qty).toFixed(2));
     } else if (adjustReason === 'damage') {
-      delta = -Math.min(qty, adjustingProduct.stock);
-      newStock = Math.max(0, Number((adjustingProduct.stock - qty).toFixed(2)));
+      delta = -Math.min(qty, currentStock);
+      newTargetStock = Math.max(0, Number((currentStock - qty).toFixed(2)));
     } else {
-      newStock = Math.max(0, qty);
-      delta = Number((newStock - adjustingProduct.stock).toFixed(2));
+      newTargetStock = Math.max(0, qty);
+      delta = Number((newTargetStock - currentStock).toFixed(2));
+    }
+
+    let nextVariantsPayload: ProductVariant[] | undefined;
+    let nextParentStock = newTargetStock;
+
+    if (targetVariant && targetVarIdx >= 0) {
+      nextVariantsPayload = productVariants.map((v, idx) =>
+        idx === targetVarIdx ? { ...v, stock: newTargetStock } : v
+      );
+      nextParentStock = recomputeParentStockFromVariants(
+        nextVariantsPayload,
+        adjustingProduct.stock
+      );
     }
 
     setAdjustSaving(true);
@@ -362,7 +516,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'stores', store.id, 'products', adjustingProduct.id), {
-        stock: newStock,
+        stock: nextParentStock,
+        ...(nextVariantsPayload ? { variants: nextVariantsPayload } : {}),
         updatedAt: serverTimestamp(),
       });
       const logId = generateSafeId('log');
@@ -371,15 +526,25 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         storeId: store.id,
         productId: adjustingProduct.id,
         productName: adjustingProduct.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
+        ...(targetVariant
+          ? {
+              variantId: targetVariant.id.slice(0, 128),
+              variantName: targetVariant.name.slice(0, BLUEPRINT_LIMITS.VARIANT_NAME_MAX),
+            }
+          : {}),
         change: delta,
-        previousStock: adjustingProduct.stock,
-        newStock,
+        previousStock: currentStock,
+        newStock: newTargetStock,
         reason: adjustReason,
-        note: (adjustNote.trim() || adjustReason).slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
+        note: (
+          adjustNote.trim() ||
+          (targetVariant ? `${adjustReason} · ${targetVariant.name}` : adjustReason)
+        ).slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
         createdAt: serverTimestamp(),
       });
       await commitFirestoreWrite(() => batch.commit());
       setAdjustingProduct(null);
+      setAdjustVariantId('');
       setAdjustNote('');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -482,6 +647,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       {subTab === 'items' ? (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+          {isRetail && duplicateBarcodesMap.size > 0 && (
+            <div className="mx-4 mt-4 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  Duplicate Barcodes Detected ({duplicateBarcodesMap.size})
+                </div>
+                <div className="text-[11px] text-amber-800 dark:text-amber-300">
+                  {Array.from(duplicateBarcodesMap.entries())
+                    .slice(0, 3)
+                    .map(([code, owners]) => `${code} -> ${owners.join(' vs ')}`)
+                    .join(' · ')}
+                  {duplicateBarcodesMap.size > 3
+                    ? ` (+${duplicateBarcodesMap.size - 3} more)`
+                    : ''}
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3 p-4 border-b border-slate-200 dark:border-slate-800">
             <div className="relative flex-1 min-w-[220px] max-w-md">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -489,7 +674,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder={isRetail ? 'Filter by name, SKU, or barcode...' : 'Filter by dish or category...'}
+                placeholder={isRetail ? 'Filter by name, variant, SKU, or barcode...' : 'Filter by dish or category...'}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100"
               />
             </div>
@@ -544,8 +729,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 ) : (
                   filteredProducts.map((p) => {
                     const tracked = isProductStockTracked(p);
+                    const varLow =
+                      tracked &&
+                      isRetail &&
+                      hasVariantStockTracking(p) &&
+                      p.variants!.some(
+                        (v) => typeof v.stock === 'number' && v.stock <= (v.minStock ?? 0)
+                      );
                     const isOut = tracked && p.stock <= 0;
-                    const isLow = tracked && p.stock > 0 && p.stock <= p.minStock;
+                    const isLow = tracked && p.stock > 0 && (p.stock <= p.minStock || varLow);
+                    const hasVariants = Array.isArray(p.variants) && p.variants.length > 0;
+                    const parentDupe =
+                      isRetail &&
+                      p.barcode.trim() &&
+                      duplicateBarcodesMap.has(p.barcode.trim().toLowerCase());
                     return (
                       <tr
                         key={p.id}
@@ -557,17 +754,43 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400">
                             {p.sku || 'No SKU'} · {p.active ? 'Active' : 'Hidden'}
+                            {hasVariants ? ` · ${p.variants!.length} variants` : ''}
                           </div>
-                          {!isRetail && p.variants && p.variants.length > 0 && (
+                          {hasVariants && (
                             <div className="mt-1 flex flex-wrap gap-1">
-                              {p.variants.map((v) => (
-                                <span
-                                  key={v.id}
-                                  className="inline-flex items-center rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-700 dark:text-slate-300"
-                                >
-                                  {v.name}: {formatMoney(v.price, store.currency)}
-                                </span>
-                              ))}
+                              {p.variants!.map((v) => {
+                                const vStock =
+                                  typeof v.stock === 'number' && Number.isFinite(v.stock)
+                                    ? v.stock
+                                    : null;
+                                const vOut = isRetail && vStock !== null && vStock <= 0;
+                                const vDupe =
+                                  isRetail &&
+                                  (v.barcode || '').trim() &&
+                                  duplicateBarcodesMap.has((v.barcode || '').trim().toLowerCase());
+                                return (
+                                  <span
+                                    key={v.id}
+                                    title={[v.sku ? `SKU: ${v.sku}` : '', v.barcode ? `Barcode: ${v.barcode}` : '']
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                                      vOut
+                                        ? 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                                        : vDupe
+                                        ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+                                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    <span>
+                                      {v.name}: {formatMoney(v.price, store.currency)}
+                                    </span>
+                                    {isRetail && vStock !== null && (
+                                      <span className="opacity-75">· {vStock}</span>
+                                    )}
+                                  </span>
+                                );
+                              })}
                             </div>
                           )}
                         </td>
@@ -576,14 +799,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </td>
                         {isRetail && (
                           <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-300">
-                            {p.barcode || '—'}
+                            <div>{p.barcode || '—'}</div>
+                            {parentDupe && (
+                              <div className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold">
+                                Duplicate barcode
+                              </div>
+                            )}
                           </td>
                         )}
                         <td className="py-3 px-4 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                           {p.costPrice > 0 ? formatMoney(p.costPrice, store.currency) : '—'}
                         </td>
                         <td className="py-3 px-4 text-right font-mono text-xs font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          {!isRetail && p.variants && p.variants.length > 0 ? (
+                          {hasVariants ? (
                             <span>From {formatMoney(p.sellingPrice, store.currency)}</span>
                           ) : (
                             formatMoney(p.sellingPrice, store.currency)
@@ -625,6 +853,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                 type="button"
                                 onClick={() => {
                                   setAdjustingProduct(p);
+                                  setAdjustVariantId(
+                                    isRetail && hasVariantStockTracking(p)
+                                      ? p.variants![0]?.id || ''
+                                      : ''
+                                  );
                                   setAdjustReason('restock');
                                   setAdjustQty('10');
                                   setAdjustNote('');
@@ -690,7 +923,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         {formatDateTime(log.createdAt)}
                       </td>
                       <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">
-                        {log.productName}
+                        <span>{log.productName}</span>
+                        {log.variantName && (
+                          <span className="ml-1.5 inline-flex items-center rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-700 dark:text-slate-300">
+                            {log.variantName}
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 capitalize text-slate-600 dark:text-slate-300">
                         {log.reason.replace('_', ' ')}
@@ -724,7 +962,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl my-auto">
+          <div
+            className={`w-full ${
+              isRetail ? 'max-w-2xl' : 'max-w-lg'
+            } rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl my-auto`}
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold font-display text-slate-900 dark:text-slate-100">
                 {editingProduct
@@ -852,8 +1094,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </button>
                     </div>
                     {barcode.trim() && (
-                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white p-2.5 flex justify-center">
-                        <BarcodeSvg value={barcode} height={38} width={1.45} fontSize={11} />
+                      <div className="space-y-1.5">
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white p-2.5 flex justify-center">
+                          <BarcodeSvg value={barcode} height={38} width={1.45} fontSize={11} />
+                        </div>
+                        {draftDuplicateBarcodes.has(barcode.trim().toLowerCase()) && (
+                          <div className="text-[11px] font-medium text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              This parent barcode is already assigned to another item or variant in this store.
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -876,17 +1128,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    {!isRetail && variants.length > 0
+                    {variants.length > 0
                       ? `Starting Price (${store.currency})`
                       : `Selling Price (${store.currency})`}
                   </label>
-                  {!isRetail && variants.length > 0 ? (
+                  {variants.length > 0 ? (
                     <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-sm font-mono tabular-nums text-slate-600 dark:text-slate-300">
                       {(() => {
                         const nums = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n) && n >= 0);
                         return nums.length > 0
                           ? `Auto: ${formatMoney(Math.min(...nums), store.currency)}`
-                          : 'Set size prices below';
+                          : 'Set variant prices below';
                       })()}
                     </div>
                   ) : (
@@ -902,114 +1154,341 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   )}
                 </div>
 
-                {!isRetail && (
-                  <div className="sm:col-span-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                          Sizes / Portions (Optional)
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Add Half / Full or Small / Medium / Large pricing
-                        </div>
+                <div className="sm:col-span-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        {isRetail
+                          ? `Variants: Size / Color / Pack (${variants.length}/${BLUEPRINT_LIMITS.VARIANTS_MAX})`
+                          : 'Sizes / Portions (Optional)'}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {variants.length === 0 && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => applyVariantPreset(['Half', 'Full'])}
-                              className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                            >
-                              + Half / Full
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => applyVariantPreset(['Small', 'Medium', 'Large'])}
-                              className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                            >
-                              + S / M / L
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          disabled={variants.length >= BLUEPRINT_LIMITS.VARIANTS_MAX}
-                          onClick={addCustomVariant}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold brand-text hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
-                        >
-                          <Plus className="w-3 h-3" />
-                          <span>Add Size</span>
-                        </button>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {isRetail
+                          ? 'Per-variant SKU, barcode, price, cost, and stock — parent stock sums automatically'
+                          : 'Add Half / Full or Small / Medium / Large pricing'}
                       </div>
                     </div>
-
-                    {variants.length > 0 && (
-                      <div className="space-y-2">
-                        {variants.map((v, idx) => (
-                          <div key={v.id} className="grid grid-cols-12 gap-2 items-center">
-                            <input
-                              type="text"
-                              required
-                              maxLength={BLUEPRINT_LIMITS.VARIANT_NAME_MAX}
-                              value={v.name}
-                              onChange={(e) =>
-                                setVariants((prev) =>
-                                  prev.map((item, i) =>
-                                    i === idx ? { ...item, name: e.target.value } : item
-                                  )
-                                )
-                              }
-                              placeholder="Size (e.g. Half)"
-                              className="col-span-5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
-                            />
-                            <input
-                              type="number"
-                              required
-                              min="0"
-                              step="any"
-                              value={v.price}
-                              onChange={(e) =>
-                                setVariants((prev) =>
-                                  prev.map((item, i) =>
-                                    i === idx ? { ...item, price: e.target.value } : item
-                                  )
-                                )
-                              }
-                              placeholder={`Price (${store.currency})`}
-                              className="col-span-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
-                            />
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              value={v.costPrice}
-                              onChange={(e) =>
-                                setVariants((prev) =>
-                                  prev.map((item, i) =>
-                                    i === idx ? { ...item, costPrice: e.target.value } : item
-                                  )
-                                )
-                              }
-                              placeholder="Cost (opt)"
-                              className="col-span-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVariants((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                              className="col-span-1 flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
-                              aria-label={`Remove size ${v.name || idx + 1}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {variants.length === 0 && !isRetail && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => applyVariantPreset(['Half', 'Full'])}
+                            className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            + Half / Full
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyVariantPreset(['Small', 'Medium', 'Large'])}
+                            className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            + S / M / L
+                          </button>
+                        </>
+                      )}
+                      {variants.length === 0 && isRetail && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => applyVariantPreset(['S', 'M', 'L', 'XL'])}
+                            className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            + S / M / L / XL
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyVariantPreset(['250g', '500g', '1kg'])}
+                            className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            + 250g / 500g / 1kg
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyVariantPreset(['Red', 'Blue', 'Black'])}
+                            className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            + Red / Blue / Black
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={variants.length >= BLUEPRINT_LIMITS.VARIANTS_MAX}
+                        onClick={addCustomVariant}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold brand-text hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>{isRetail ? 'Add Variant' : 'Add Size'}</span>
+                      </button>
+                    </div>
                   </div>
-                )}
+
+                  {variants.length > 0 && !isRetail && (
+                    <div className="space-y-2">
+                      {variants.map((v, idx) => (
+                        <div key={v.id} className="grid grid-cols-12 gap-2 items-center">
+                          <input
+                            type="text"
+                            required
+                            maxLength={BLUEPRINT_LIMITS.VARIANT_NAME_MAX}
+                            value={v.name}
+                            onChange={(e) =>
+                              setVariants((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, name: e.target.value } : item
+                                )
+                              )
+                            }
+                            placeholder="Size (e.g. Half)"
+                            className="col-span-5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                          />
+                          <input
+                            type="number"
+                            required
+                            min="0"
+                            step="any"
+                            value={v.price}
+                            onChange={(e) =>
+                              setVariants((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, price: e.target.value } : item
+                                )
+                              )
+                            }
+                            placeholder={`Price (${store.currency})`}
+                            className="col-span-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                          />
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={v.costPrice}
+                            onChange={(e) =>
+                              setVariants((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, costPrice: e.target.value } : item
+                                )
+                              )
+                            }
+                            placeholder="Cost (opt)"
+                            className="col-span-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVariants((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="col-span-1 flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                            aria-label={`Remove size ${v.name || idx + 1}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {variants.length > 0 && isRetail && (
+                    <div className="space-y-2.5">
+                      {variants.map((v, idx) => {
+                        const vBarDupe =
+                          v.barcode.trim() &&
+                          draftDuplicateBarcodes.has(v.barcode.trim().toLowerCase());
+                        return (
+                          <div
+                            key={v.id}
+                            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-2"
+                          >
+                            <div className="grid grid-cols-12 gap-2 items-center">
+                              <div className="col-span-4">
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Variant Name *
+                                </label>
+                                <input
+                                  type="text"
+                                  required
+                                  maxLength={BLUEPRINT_LIMITS.VARIANT_NAME_MAX}
+                                  value={v.name}
+                                  onChange={(e) =>
+                                    setVariants((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, name: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  placeholder="e.g. Medium / Black"
+                                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              <div className="col-span-3">
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Variant SKU
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={BLUEPRINT_LIMITS.SKU_MAX}
+                                  value={v.sku}
+                                  onChange={(e) =>
+                                    setVariants((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, sku: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  placeholder="Optional SKU"
+                                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs font-mono text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              <div className="col-span-4">
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Variant Barcode
+                                </label>
+                                <div className="flex gap-1">
+                                  <input
+                                    type="text"
+                                    maxLength={BLUEPRINT_LIMITS.BARCODE_MAX}
+                                    value={v.barcode}
+                                    onChange={(e) =>
+                                      setVariants((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx ? { ...item, barcode: e.target.value } : item
+                                        )
+                                      )
+                                    }
+                                    placeholder="EAN-13 / Scan"
+                                    className={`w-full rounded border px-2 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 ${
+                                      vBarDupe
+                                        ? 'border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30'
+                                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950'
+                                    }`}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setVariants((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx
+                                            ? { ...item, barcode: generateEAN13Barcode() }
+                                            : item
+                                        )
+                                      )
+                                    }
+                                    title="Generate EAN-13 barcode"
+                                    className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 cursor-pointer shrink-0"
+                                  >
+                                    <RefreshCw className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="col-span-1 flex justify-end pt-4">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setVariants((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  className="rounded p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                                  aria-label={`Remove variant ${v.name || idx + 1}`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-4 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Sell Price ({store.currency}) *
+                                </label>
+                                <input
+                                  type="number"
+                                  required
+                                  min="0"
+                                  step="any"
+                                  value={v.price}
+                                  onChange={(e) =>
+                                    setVariants((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, price: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Cost Price
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={v.costPrice}
+                                  onChange={(e) =>
+                                    setVariants((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, costPrice: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  placeholder="Opt"
+                                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Stock *
+                                </label>
+                                <input
+                                  type="number"
+                                  required
+                                  min="0"
+                                  step="any"
+                                  value={v.stock}
+                                  onChange={(e) =>
+                                    setVariants((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, stock: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                                  Min Stock
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={v.minStock}
+                                  onChange={(e) =>
+                                    setVariants((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, minStock: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                            </div>
+
+                            {vBarDupe && (
+                              <div className="text-[11px] font-medium text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>Duplicate barcode across store catalog — click generate for a unique EAN-13.</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
                 {!isRetail && (
                   <div className="sm:col-span-2 space-y-1.5">
@@ -1068,17 +1547,33 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 {(isRetail || trackStock) && (
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Opening / Current Stock
+                      {isRetail && variants.length > 0
+                        ? 'Total Stock (Sum of Variants)'
+                        : 'Opening / Current Stock'}
                     </label>
-                    <input
-                      type="number"
-                      required
-                      min="0"
-                      step="any"
-                      value={stock}
-                      onChange={(e) => setStock(e.target.value)}
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-slate-100"
-                    />
+                    {isRetail && variants.length > 0 ? (
+                      <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-sm font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        Auto:{' '}
+                        {variants
+                          .reduce(
+                            (acc, v) =>
+                              acc + (Number.isFinite(Number(v.stock)) && Number(v.stock) > 0 ? Number(v.stock) : 0),
+                            0
+                          )
+                          .toFixed(0)}{' '}
+                        {unit}
+                      </div>
+                    ) : (
+                      <input
+                        type="number"
+                        required
+                        min="0"
+                        step="any"
+                        value={stock}
+                        onChange={(e) => setStock(e.target.value)}
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                      />
+                    )}
                   </div>
                 )}
 
@@ -1088,15 +1583,31 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                         Low Alert
                       </label>
-                      <input
-                        type="number"
-                        required
-                        min="0"
-                        step="any"
-                        value={minStock}
-                        onChange={(e) => setMinStock(e.target.value)}
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-slate-100"
-                      />
+                      {isRetail && variants.length > 0 ? (
+                        <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-sm font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          Auto:{' '}
+                          {variants
+                            .reduce(
+                              (acc, v) =>
+                                acc +
+                                (Number.isFinite(Number(v.minStock)) && Number(v.minStock) > 0
+                                  ? Number(v.minStock)
+                                  : 0),
+                              0
+                            )
+                            .toFixed(0)}
+                        </div>
+                      ) : (
+                        <input
+                          type="number"
+                          required
+                          min="0"
+                          step="any"
+                          value={minStock}
+                          onChange={(e) => setMinStock(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                        />
+                      )}
                     </div>
                   )}
                   <div>
@@ -1167,7 +1678,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   Adjust Stock · {adjustingProduct.name}
                 </h3>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                  Current stock: {adjustingProduct.stock} {adjustingProduct.unit}
+                  Total stock: {adjustingProduct.stock} {adjustingProduct.unit}
                 </p>
               </div>
               <button
@@ -1180,6 +1691,28 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </div>
 
             <form onSubmit={handleAdjustStock} className="mt-4 space-y-4">
+              {isRetail &&
+                adjustingProduct.variants &&
+                adjustingProduct.variants.length > 0 &&
+                hasVariantStockTracking(adjustingProduct) && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Select Variant *
+                    </label>
+                    <select
+                      value={adjustVariantId}
+                      onChange={(e) => setAdjustVariantId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+                    >
+                      {adjustingProduct.variants.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.name} (Stock: {v.stock ?? 0} {adjustingProduct.unit})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
               <div className="grid grid-cols-3 gap-1.5">
                 {(
                   [
@@ -1210,7 +1743,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <input
                   type="number"
                   required
-                  min="0.01"
+                  min={adjustReason === 'adjustment' ? '0' : '0.01'}
                   step="any"
                   value={adjustQty}
                   onChange={(e) => setAdjustQty(e.target.value)}
