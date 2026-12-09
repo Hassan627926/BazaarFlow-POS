@@ -29,7 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { reauthenticateWithPopup, signInWithPopup } from 'firebase/auth';
-import { doc, getDocFromServer, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { doc, getDocFromServer, serverTimestamp, updateDoc } from 'firebase/firestore';
 import {
   auth,
   commitFirestoreWrite,
@@ -38,6 +38,17 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../firebase';
+import {
+  bookOrAddOnTableTx,
+  buildCleanSaleItem,
+  computeTableLineDiff,
+  editTableOrderTx,
+  initOfflineTableQueueSync,
+  mergeSaleItems,
+  sendTakeawayDeliveryKotTx,
+  TableTransactionError,
+  transferOrMergeTableTx,
+} from '../utils/tableTransactions';
 import {
   BLUEPRINT_LIMITS,
   type CartItem,
@@ -101,68 +112,6 @@ interface BillingViewProps {
 
 function normalizePhoneDigits(raw: string): string {
   return raw.replace(/\D/g, '').slice(0, 24);
-}
-
-function buildCleanSaleItem(params: {
-  productId: string;
-  name: string;
-  variantId?: string;
-  variantName?: string;
-  note?: string;
-  quantity: number;
-  unitPrice: number;
-  costPrice: number;
-  sku: string;
-  barcode: string;
-}): SaleItem {
-  const item: SaleItem = {
-    productId: params.productId,
-    name: params.name,
-    quantity: params.quantity,
-    unitPrice: params.unitPrice,
-    costPrice: params.costPrice,
-    lineTotal: Number((params.unitPrice * params.quantity).toFixed(2)),
-    sku: params.sku,
-    barcode: params.barcode,
-  };
-  if (params.variantId) item.variantId = params.variantId;
-  if (params.variantName) item.variantName = params.variantName;
-  const cleanNote = (params.note || '').trim().slice(0, BLUEPRINT_LIMITS.KITCHEN_NOTE_MAX);
-  if (cleanNote) item.note = cleanNote;
-  return item;
-}
-
-function mergeSaleItems(existing: SaleItem[], additions: SaleItem[]): SaleItem[] {
-  const map = new Map<string, SaleItem>();
-  for (const item of existing) {
-    const key = getLineItemKey(item);
-    const prev = map.get(key);
-    if (prev) {
-      const nextQty = prev.quantity + item.quantity;
-      map.set(key, {
-        ...prev,
-        quantity: nextQty,
-        lineTotal: Number((prev.unitPrice * nextQty).toFixed(2)),
-      });
-    } else {
-      map.set(key, { ...item });
-    }
-  }
-  for (const add of additions) {
-    const key = getLineItemKey(add);
-    const prev = map.get(key);
-    if (prev) {
-      const nextQty = prev.quantity + add.quantity;
-      map.set(key, {
-        ...prev,
-        quantity: nextQty,
-        lineTotal: Number((prev.unitPrice * nextQty).toFixed(2)),
-      });
-    } else {
-      map.set(key, { ...add });
-    }
-  }
-  return Array.from(map.values());
 }
 
 export const BillingView: React.FC<BillingViewProps> = ({
@@ -289,6 +238,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
     },
     75
   );
+
+  useEffect(() => initOfflineTableQueueSync(), []);
 
   // Sync manual/default bill tax input whenever active store or its default tax rate changes
   useEffect(() => {
@@ -1309,49 +1260,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   // Compute live diff when editing an occupied table order (keyed by lineKey so sizes/notes are tracked)
   const tableOrderDiff = useMemo(() => {
     if (!editingTableOrder || !activeTableSession) return [];
-    const origMap = new Map<string, SaleItem>();
-    activeTableSession.items.forEach((i) => {
-      const k = getLineItemKey(i);
-      const prev = origMap.get(k);
-      origMap.set(k, prev ? { ...prev, quantity: prev.quantity + i.quantity } : i);
-    });
-    const draftMap = new Map<string, SaleItem>();
-    editTableItems.forEach((i) => {
-      const k = getLineItemKey(i);
-      const prev = draftMap.get(k);
-      draftMap.set(k, prev ? { ...prev, quantity: prev.quantity + i.quantity } : i);
-    });
-
-    const allKeys = new Set<string>([...origMap.keys(), ...draftMap.keys()]);
-    const diffs: Array<{
-      lineKey: string;
-      productId: string;
-      name: string;
-      delta: number;
-      origQty: number;
-      draftQty: number;
-    }> = [];
-
-    allKeys.forEach((key) => {
-      const orig = origMap.get(key);
-      const draft = draftMap.get(key);
-      const origQty = orig?.quantity ?? 0;
-      const draftQty = draft?.quantity ?? 0;
-      const delta = draftQty - origQty;
-      if (delta !== 0) {
-        const baseName = draft?.name || orig?.name || 'Item';
-        const noteSuffix = draft?.note || orig?.note ? ` [${draft?.note || orig?.note}]` : '';
-        diffs.push({
-          lineKey: key,
-          productId: draft?.productId || orig?.productId || '',
-          name: `${baseName}${noteSuffix}`,
-          delta,
-          origQty,
-          draftQty,
-        });
-      }
-    });
-    return diffs;
+    return computeTableLineDiff(activeTableSession.items, editTableItems);
   }, [editingTableOrder, activeTableSession, editTableItems]);
 
   const hasTableEditChanges = useMemo(() => {
@@ -1425,6 +1334,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const activeTableToken = useMemo(() => {
     if (!activeTableSession) return undefined;
+    if (typeof activeTableSession.tokenNumber === 'number' && activeTableSession.tokenNumber >= 1) {
+      return activeTableSession.tokenNumber;
+    }
     const match = kotTickets.find((t) => {
       if (t.tableNumber !== activeTableSession.tableNumber || typeof t.tokenNumber !== 'number') {
         return false;
@@ -1612,11 +1524,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
       return;
     }
 
-    const merged = activeTableSession
+    const optimisticMerged = activeTableSession
       ? mergeSaleItems(activeTableSession.items, cartSaleItems)
       : cartSaleItems;
 
-    if (merged.length > BLUEPRINT_LIMITS.SALE_ITEMS_MAX) {
+    if (optimisticMerged.length > BLUEPRINT_LIMITS.SALE_ITEMS_MAX) {
       setCheckoutError(`Maximum ${BLUEPRINT_LIMITS.SALE_ITEMS_MAX} distinct items per table.`);
       return;
     }
@@ -1628,9 +1540,6 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const tablePath = `stores/${store.id}/tables/${tableId}`;
     const isAddOn = !!activeTableSession;
 
-    const mergedCount = merged.reduce((acc, i) => acc + i.quantity, 0);
-    const mergedSubtotal = Number(merged.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2));
-    const mergedCost = Number(merged.reduce((acc, i) => acc + i.costPrice * i.quantity, 0).toFixed(2));
     const cleanGuest = customerName.trim().slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX);
     const finalEmpId = (resolvedEmployeeId || activeTableSession?.employeeId || '').slice(0, 128);
     const finalEmpName = (resolvedEmployeeName || activeTableSession?.employeeName || '').slice(
@@ -1649,113 +1558,44 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
 
     try {
-      const batch = writeBatch(db);
-      const tableRef = doc(db, 'stores', store.id, 'tables', tableId);
-
-      if (activeTableSession) {
-        batch.update(tableRef, {
-          items: merged,
-          itemCount: mergedCount,
-          subtotal: mergedSubtotal,
-          totalCost: mergedCost,
-          customerName: cleanGuest || activeTableSession.customerName || '',
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(tableRef, {
-          ownerId,
-          storeId: store.id,
-          tableNumber,
-          status: 'occupied',
-          items: merged,
-          itemCount: mergedCount,
-          subtotal: mergedSubtotal,
-          totalCost: mergedCost,
-          customerName: cleanGuest,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      // Deduct stock ONLY for newly added cart items that track stock (grouped by productId)
-
-      trackedQtyByProduct.forEach(({ product: prod, quantity }) => {
-        const nextStock = Math.max(0, Number((prod.stock - quantity).toFixed(2)));
-        batch.update(doc(db, 'stores', store.id, 'products', prod.id), {
-          stock: nextStock,
-          updatedAt: serverTimestamp(),
-        });
-        const logId = generateSafeId('log');
-        batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
-          ownerId,
-          storeId: store.id,
-          productId: prod.id,
-          productName: prod.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          change: -quantity,
-          previousStock: prod.stock,
-          newStock: nextStock,
-          reason: 'sale',
-          note: `${isAddOn ? 'Add-on' : 'Booked'} Table ${tableNumber}${
-            finalEmpName ? ` by ${finalEmpName}` : ''
-          }`.slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
-          createdAt: serverTimestamp(),
-        });
-      });
-
-      const kotId = generateSafeId('kot');
-      const ticketNumber = `KOT-T${tableNumber}-${String(Date.now()).slice(-4)}`;
-      const kotItemCount = cartSaleItems.reduce((a, i) => a + i.quantity, 0);
-      const tokenForTable = activeTableToken ?? nextDailyToken;
-
-      batch.set(doc(db, 'stores', store.id, 'kotQueue', kotId), {
-        ownerId,
+      const txResult = await bookOrAddOnTableTx({
         storeId: store.id,
-        ticketNumber,
-        tokenNumber: tokenForTable,
+        ownerId,
         tableNumber,
-        orderType: 'dine_in',
-        ticketKind: isAddOn ? 'addon' : 'new',
         items: cartSaleItems,
-        itemCount: kotItemCount,
         customerName: cleanGuest,
         employeeId: finalEmpId,
         employeeName: finalEmpName,
         source: 'counter',
-        status: 'printed',
-        kitchenStatus: 'preparing',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        expectExisting: isAddOn,
+        preserveExistingEmployee: false,
+        legacyTokenHint: activeTableToken,
+        fallbackLocalToken: activeTableToken ?? nextDailyToken,
+        dateKey: todayDateKey,
       });
 
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
-        graceMs: 10000,
-      });
-
+      const kotItemCount = txResult.addedItems.reduce((a, i) => a + i.quantity, 0);
       const kotSalePreview: Sale = {
-        id: kotId,
+        id: txResult.kotId,
         ownerId,
         storeId: store.id,
-        invoiceNumber: ticketNumber,
-        dateKey: getTodayDateKey(),
-        items: cartSaleItems,
+        invoiceNumber: txResult.ticketNumber,
+        dateKey: todayDateKey,
+        items: txResult.addedItems,
         itemCount: kotItemCount,
-        subtotal: cartSaleItems.reduce((a, i) => a + i.lineTotal, 0),
+        subtotal: txResult.addedItems.reduce((a, i) => a + i.lineTotal, 0),
         discount: 0,
         taxRate: 0,
         taxAmount: 0,
-        total: cartSaleItems.reduce((a, i) => a + i.lineTotal, 0),
+        total: txResult.addedItems.reduce((a, i) => a + i.lineTotal, 0),
         totalCost: 0,
         profit: 0,
-        tokenNumber: tokenForTable,
+        tokenNumber: txResult.tokenNumber,
         paymentMethod: 'cash',
         amountTendered: 0,
         changeDue: 0,
         orderType: 'dine_in',
-        tableNumber,
+        tableNumber: txResult.tableNumber,
         customerName: cleanGuest,
         employeeId: finalEmpId,
         employeeName: finalEmpName,
@@ -1767,23 +1607,35 @@ export const BillingView: React.FC<BillingViewProps> = ({
       clearCart(false);
       setMobileCartOpen(false);
       showTempNotice(
-        isAddOn
-          ? `Add-on added to Table ${tableNumber}${queuedOffline ? ' (Saved offline — will sync)' : ' — ready to print Add-On KOT.'}`
-          : `Table ${tableNumber} is now Occupied — KOT (${formatDailyToken(tokenForTable)}) generated${queuedOffline ? ' (Saved offline).' : '.'}`
+        txResult.queuedOffline
+          ? txResult.warning ||
+              `Table ${txResult.tableNumber} order saved locally (offline) — will sync when internet returns.`
+          : txResult.isAddOn
+          ? `Add-on added to Table ${txResult.tableNumber} (${formatDailyToken(txResult.tokenNumber)}) — ready to print Add-On KOT.`
+          : `Table ${txResult.tableNumber} is now Occupied — KOT (${formatDailyToken(txResult.tokenNumber)}) generated.`
       );
-      onPrintJob({ type: 'kot', sale: kotSalePreview, isAddOn, kotId });
-    } catch (err) {
-      setCheckoutError(
-        formatFirestoreActionError(
-          err,
-          isAddOn ? 'Unable to update table order.' : 'Unable to book table.'
-        )
-      );
-      void diagnosePermissionDeniedReason(err, {
-        trackedProducts: Array.from(trackedQtyByProduct.values()).map((v) => v.product),
-      }).then((refined) => {
-        if (refined) setCheckoutError(refined);
+      onPrintJob({
+        type: 'kot',
+        sale: kotSalePreview,
+        isAddOn: txResult.isAddOn,
+        kotId: txResult.kotId,
       });
+    } catch (err) {
+      if (err instanceof TableTransactionError) {
+        setCheckoutError(err.message);
+      } else {
+        setCheckoutError(
+          formatFirestoreActionError(
+            err,
+            isAddOn ? 'Unable to update table order.' : 'Unable to book table.'
+          )
+        );
+        void diagnosePermissionDeniedReason(err, {
+          trackedProducts: Array.from(trackedQtyByProduct.values()).map((v) => v.product),
+        }).then((refined) => {
+          if (refined) setCheckoutError(refined);
+        });
+      }
       try {
         handleFirestoreError(err, isAddOn ? OperationType.UPDATE : OperationType.CREATE, tablePath);
       } catch {
@@ -1795,7 +1647,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   };
 
   /**
-   * Send a Takeaway or Delivery Kitchen KOT before collecting final payment (reserves today's Token #)
+   * Send a Takeaway or Delivery Kitchen KOT before collecting final payment (allocates today's atomic Token #)
    */
   const handleSendTakeawayDeliveryKot = async () => {
     if (isRetail || (orderType !== 'takeaway' && orderType !== 'delivery')) return;
@@ -1811,51 +1663,34 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setProcessing(true);
     setCheckoutError(null);
 
-    const tokenToUse = draftTokenNumber ?? nextDailyToken;
-    const kotId = generateSafeId('kot');
-    const prefix = orderType === 'delivery' ? 'DLV' : 'TKW';
-    const ticketNumber = `KOT-${prefix}-${String(tokenToUse).padStart(2, '0')}-${String(
-      Date.now()
-    ).slice(-3)}`;
-    const kotItemCount = cartSaleItems.reduce((a, i) => a + i.quantity, 0);
     const cleanGuest =
       customerName.trim().slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX) ||
       (orderType === 'delivery' ? 'Delivery Guest' : 'Takeaway Guest');
     const finalEmpId = resolvedEmployeeId.slice(0, 128);
     const finalEmpName = resolvedEmployeeName.slice(0, BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX);
-    const kotPath = `stores/${store.id}/kotQueue/${kotId}`;
+    const kotItemCount = cartSaleItems.reduce((a, i) => a + i.quantity, 0);
 
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'stores', store.id, 'kotQueue', kotId), {
-        ownerId,
+      const txRes = await sendTakeawayDeliveryKotTx({
         storeId: store.id,
-        ticketNumber,
-        tokenNumber: tokenToUse,
-        tableNumber: '',
+        ownerId,
         orderType,
-        ticketKind: draftKotSent ? 'addon' : 'new',
         items: cartSaleItems,
-        itemCount: kotItemCount,
         customerName: cleanGuest,
         employeeId: finalEmpId,
         employeeName: finalEmpName,
-        source: 'counter',
-        status: 'printed',
-        kitchenStatus: 'preparing',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      const { queuedOffline } = await commitFirestoreWrite(() => batch.commit(), {
-        graceMs: 10000,
+        preferredTokenNumber: draftTokenNumber ?? undefined,
+        isAddOn: draftKotSent,
+        fallbackLocalToken: draftTokenNumber ?? nextDailyToken,
+        dateKey: todayDateKey,
       });
 
       const kotPreview: Sale = {
-        id: kotId,
+        id: txRes.kotId,
         ownerId,
         storeId: store.id,
-        invoiceNumber: ticketNumber,
-        dateKey: getTodayDateKey(),
+        invoiceNumber: txRes.ticketNumber,
+        dateKey: todayDateKey,
         items: cartSaleItems,
         itemCount: kotItemCount,
         subtotal: cartSaleItems.reduce((a, i) => a + i.lineTotal, 0),
@@ -1865,7 +1700,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         total: cartSaleItems.reduce((a, i) => a + i.lineTotal, 0),
         totalCost: 0,
         profit: 0,
-        tokenNumber: tokenToUse,
+        tokenNumber: txRes.tokenNumber,
         paymentMethod: 'cash',
         amountTendered: 0,
         changeDue: 0,
@@ -1879,21 +1714,29 @@ export const BillingView: React.FC<BillingViewProps> = ({
         updatedAt: null,
       };
 
-      setDraftTokenNumber(tokenToUse);
+      const wasAddOn = draftKotSent;
+      setDraftTokenNumber(txRes.tokenNumber);
       setDraftKotSent(true);
       showTempNotice(
-        `Kitchen KOT sent for ${
-          orderType === 'delivery' ? 'Delivery' : 'Takeaway'
-        } (${formatDailyToken(tokenToUse)})${queuedOffline ? ' — saved offline!' : '!'}`
+        txRes.queuedOffline
+          ? txRes.warning ||
+              `Kitchen KOT (${formatDailyToken(txRes.tokenNumber)}) saved offline — will sync when online.`
+          : `Kitchen KOT sent for ${
+              orderType === 'delivery' ? 'Delivery' : 'Takeaway'
+            } (${formatDailyToken(txRes.tokenNumber)})!`
       );
-      onPrintJob({ type: 'kot', sale: kotPreview, isAddOn: draftKotSent, kotId });
+      onPrintJob({ type: 'kot', sale: kotPreview, isAddOn: wasAddOn, kotId: txRes.kotId });
     } catch (err) {
-      setCheckoutError(formatFirestoreActionError(err, 'Unable to send Kitchen KOT.'));
-      void diagnosePermissionDeniedReason(err).then((refined) => {
-        if (refined) setCheckoutError(refined);
-      });
+      if (err instanceof TableTransactionError) {
+        setCheckoutError(err.message);
+      } else {
+        setCheckoutError(formatFirestoreActionError(err, 'Unable to send Kitchen KOT.'));
+        void diagnosePermissionDeniedReason(err).then((refined) => {
+          if (refined) setCheckoutError(refined);
+        });
+      }
       try {
-        handleFirestoreError(err, OperationType.CREATE, kotPath);
+        handleFirestoreError(err, OperationType.CREATE, `stores/${store.id}/kotQueue`);
       } catch {
         // Logged & shown
       }
@@ -1904,7 +1747,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   /**
    * Save edits made to an already Occupied Dine-In Table before food is served
-   * (reduce/increase qty, remove/swap items, or cancel table if all items removed)
+   * (transactional stock reconciliation + always creates kitchen visibility KOT revision if items changed)
    */
   const handleSaveTableOrderEdits = async (printRevisedKot: boolean) => {
     if (isRetail || orderType !== 'dine_in' || !activeTableSession || !editingTableOrder) return;
@@ -1920,13 +1763,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
       return;
     }
 
-    // Aggregate net stock delta per productId so variant/note lines sum cleanly
     const stockDeltaByProduct = new Map<string, number>();
     tableOrderDiff.forEach((d) => {
       stockDeltaByProduct.set(d.productId, (stockDeltaByProduct.get(d.productId) ?? 0) + d.delta);
     });
 
-    // Verify sufficient stock for any increased/newly added stock-tracked items
     for (const [pid, netDelta] of stockDeltaByProduct.entries()) {
       if (netDelta > 0) {
         const prod = products.find((p) => p.id === pid);
@@ -1947,150 +1788,50 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const cleanGuest = customerName.trim().slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX);
     const finalEmpId = resolvedEmployeeId.slice(0, 128);
     const finalEmpName = resolvedEmployeeName.slice(0, BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX);
-
-    const changeNotes = tableOrderDiff.map((d) =>
-      d.delta > 0
-        ? `+${d.delta}x ${d.name}`
-        : d.draftQty === 0
-        ? `CANCELLED ${Math.abs(d.delta)}x ${d.name}`
-        : `${d.delta}x ${d.name} (now ${d.draftQty}x)`
-    );
+    const activeKotIds = kotTickets
+      .filter(
+        (t) =>
+          t.tableNumber === tableNum &&
+          t.ticketKind !== 'reprint' &&
+          t.kitchenStatus !== 'served'
+      )
+      .map((t) => t.id);
 
     try {
-      const batch = writeBatch(db);
-      const tableRef = doc(db, 'stores', store.id, 'tables', activeTableSession.id);
-
-      // Reconcile inventory stock for every changed stock-tracked item (grouped by productId)
-      let stockLogIdx = 0;
-      stockDeltaByProduct.forEach((netDelta, pid) => {
-        if (netDelta === 0) return;
-        const prod = products.find((p) => p.id === pid);
-        if (!prod || !isProductStockTracked(prod)) return;
-        const currentStock = Number.isFinite(Number(prod.stock)) ? Number(prod.stock) : 0;
-        const nextStock = Math.max(
-          0,
-          Math.min(10000000, Number((currentStock - netDelta).toFixed(2)))
-        );
-        batch.update(doc(db, 'stores', store.id, 'products', prod.id), {
-          stock: nextStock,
-          updatedAt: serverTimestamp(),
-        });
-
-        const logId = `${generateSafeId('log')}_${stockLogIdx++}`;
-        batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
-          ownerId,
-          storeId: store.id,
-          productId: prod.id,
-          productName: String(prod.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          change: Number((-netDelta).toFixed(2)),
-          previousStock: currentStock,
-          newStock: nextStock,
-          reason: netDelta > 0 ? 'sale' : 'adjustment',
-          note: (isCancellingTable
-            ? `Cancelled Table ${tableNum}${finalEmpName ? ` by ${finalEmpName}` : ''}`
-            : netDelta > 0
-            ? `Table ${tableNum} edit (+${netDelta})${finalEmpName ? ` by ${finalEmpName}` : ''}`
-            : `Table ${tableNum} edit (${netDelta})${finalEmpName ? ` by ${finalEmpName}` : ''}`
-          ).slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
-          createdAt: serverTimestamp(),
-        });
+      const txRes = await editTableOrderTx({
+        storeId: store.id,
+        ownerId,
+        tableId: activeTableSession.id,
+        tableNumber: tableNum,
+        nextItems: editTableItems,
+        customerName: cleanGuest,
+        employeeId: finalEmpId,
+        employeeName: finalEmpName,
+        source: 'counter',
+        printRevisedKot,
+        activeKotIds,
+        legacyTokenHint: activeTableToken,
       });
 
-      const sanitizedItems: SaleItem[] = editTableItems.map((item) =>
-        buildCleanSaleItem({
-          productId: String(item.productId),
-          name: String(item.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-          variantId: item.variantId,
-          variantName: item.variantName,
-          note: item.note,
-          quantity: Math.max(1, Number(item.quantity) || 1),
-          unitPrice: Math.max(0, Number(item.unitPrice) || 0),
-          costPrice: Math.max(0, Number(item.costPrice) || 0),
-          sku: String(item.sku ?? '').slice(0, BLUEPRINT_LIMITS.SKU_MAX),
-          barcode: isRetail ? String(item.barcode ?? '').slice(0, BLUEPRINT_LIMITS.BARCODE_MAX) : '',
-        })
-      );
-
-      const revKotId = printRevisedKot && !isCancellingTable ? generateSafeId('kot') : '';
-      const revTicketNumber = `KOT-REV-T${tableNum}-${String(Date.now()).slice(-4)}`;
-      const sanitizedCount = sanitizedItems.reduce((acc, i) => acc + i.quantity, 0);
-
-      if (isCancellingTable) {
-        batch.delete(tableRef);
-        kotTickets
-          .filter(
-            (t) =>
-              t.tableNumber === tableNum &&
-              t.ticketKind !== 'reprint' &&
-              t.kitchenStatus !== 'served'
-          )
-          .forEach((t) => {
-            batch.update(doc(db, 'stores', store.id, 'kotQueue', t.id), {
-              kitchenStatus: 'served',
-              updatedAt: serverTimestamp(),
-            });
-          });
-      } else {
-        const nextSubtotal = Number(
-          sanitizedItems.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2)
-        );
-        const nextCost = Number(
-          sanitizedItems.reduce((acc, i) => acc + i.costPrice * i.quantity, 0).toFixed(2)
-        );
-
-        batch.update(tableRef, {
-          items: sanitizedItems,
-          itemCount: sanitizedCount,
-          subtotal: nextSubtotal,
-          totalCost: nextCost,
-          customerName: cleanGuest,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          updatedAt: serverTimestamp(),
-        });
-
-        if (revKotId) {
-          batch.set(doc(db, 'stores', store.id, 'kotQueue', revKotId), {
-            ownerId,
-            storeId: store.id,
-            ticketNumber: revTicketNumber,
-            tableNumber: tableNum,
-            orderType: 'dine_in',
-            ticketKind: 'revised',
-            items: sanitizedItems,
-            itemCount: sanitizedCount,
-            changeNotes: changeNotes.slice(0, 50),
-            customerName: cleanGuest,
-            employeeId: finalEmpId,
-            employeeName: finalEmpName,
-            source: 'counter',
-            status: 'printed',
-            kitchenStatus: 'preparing',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-      }
-
-      await commitFirestoreWrite(() => batch.commit());
-
+      const finalCount = txRes.finalItems.reduce((acc, i) => acc + i.quantity, 0);
       const revisedKotPreview: Sale | null =
-        printRevisedKot && !isCancellingTable
+        printRevisedKot && !txRes.isCancelled
           ? {
-              id: revKotId || `kot_rev_${Date.now()}`,
+              id: txRes.revKotId || `kot_rev_${Date.now()}`,
               ownerId,
               storeId: store.id,
-              invoiceNumber: revTicketNumber,
-              dateKey: getTodayDateKey(),
-              items: sanitizedItems,
-              itemCount: sanitizedCount,
-              subtotal: sanitizedItems.reduce((a, i) => a + i.lineTotal, 0),
+              invoiceNumber: txRes.revTicketNumber || `KOT-REV-T${tableNum}-${String(Date.now()).slice(-4)}`,
+              dateKey: todayDateKey,
+              items: txRes.finalItems,
+              itemCount: finalCount,
+              subtotal: txRes.finalItems.reduce((a, i) => a + i.lineTotal, 0),
               discount: 0,
               taxRate: 0,
               taxAmount: 0,
-              total: sanitizedItems.reduce((a, i) => a + i.lineTotal, 0),
+              total: txRes.finalItems.reduce((a, i) => a + i.lineTotal, 0),
               totalCost: 0,
               profit: 0,
+              ...(txRes.tokenNumber ? { tokenNumber: txRes.tokenNumber } : {}),
               paymentMethod: 'cash',
               amountTendered: 0,
               changeDue: 0,
@@ -2108,7 +1849,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
       clearCart(false);
       setMobileCartOpen(false);
       showTempNotice(
-        isCancellingTable
+        txRes.queuedOffline
+          ? txRes.warning || `Table ${tableNum} edit saved locally (offline) — will sync when online.`
+          : txRes.isCancelled
           ? `Table ${tableNum} order cancelled & stock restored — table is now Empty.`
           : `Table ${tableNum} order updated & stock adjusted.`
       );
@@ -2118,23 +1861,27 @@ export const BillingView: React.FC<BillingViewProps> = ({
           type: 'kot',
           sale: revisedKotPreview,
           isRevised: true,
-          changeNotes,
-          kotId: revKotId || undefined,
+          changeNotes: txRes.changeNotes,
+          kotId: txRes.revKotId || undefined,
         });
       }
     } catch (err) {
-      setCheckoutError(formatFirestoreActionError(err, 'Unable to save table order update.'));
-      const changedTrackedProducts: Product[] = [];
-      stockDeltaByProduct.forEach((netDelta, pid) => {
-        if (netDelta === 0) return;
-        const prod = products.find((p) => p.id === pid);
-        if (prod && isProductStockTracked(prod)) changedTrackedProducts.push(prod);
-      });
-      void diagnosePermissionDeniedReason(err, {
-        trackedProducts: changedTrackedProducts,
-      }).then((refined) => {
-        if (refined) setCheckoutError(refined);
-      });
+      if (err instanceof TableTransactionError) {
+        setCheckoutError(err.message);
+      } else {
+        setCheckoutError(formatFirestoreActionError(err, 'Unable to save table order update.'));
+        const changedTrackedProducts: Product[] = [];
+        stockDeltaByProduct.forEach((netDelta, pid) => {
+          if (netDelta === 0) return;
+          const prod = products.find((p) => p.id === pid);
+          if (prod && isProductStockTracked(prod)) changedTrackedProducts.push(prod);
+        });
+        void diagnosePermissionDeniedReason(err, {
+          trackedProducts: changedTrackedProducts,
+        }).then((refined) => {
+          if (refined) setCheckoutError(refined);
+        });
+      }
       try {
         handleFirestoreError(
           err,
@@ -2180,178 +1927,85 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
     const targetSession = tableSessionMap.get(targetTable) ?? null;
     const isMerge = !!targetSession;
-
-    const sanitizeItem = (item: SaleItem): SaleItem =>
-      buildCleanSaleItem({
-        productId: String(item.productId),
-        name: String(item.name || 'Item').slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-        variantId: item.variantId,
-        variantName: item.variantName,
-        note: item.note,
-        quantity: Math.max(1, Number(item.quantity) || 1),
-        unitPrice: Math.max(0, Number(item.unitPrice) || 0),
-        costPrice: Math.max(0, Number(item.costPrice) || 0),
-        sku: String(item.sku ?? '').slice(0, BLUEPRINT_LIMITS.SKU_MAX),
-        barcode: '',
-      });
-
-    const sourceItems = sourceSession.items.map(sanitizeItem);
-    const finalItems = targetSession
-      ? mergeSaleItems(targetSession.items.map(sanitizeItem), sourceItems)
-      : sourceItems;
-
-    if (finalItems.length > BLUEPRINT_LIMITS.SALE_ITEMS_MAX) {
-      setTransferError(
-        `Merged bill exceeds maximum ${BLUEPRINT_LIMITS.SALE_ITEMS_MAX} distinct line items.`
-      );
-      return;
-    }
-
-    const finalCount = finalItems.reduce((acc, i) => acc + i.quantity, 0);
-    const finalSubtotal = Number(finalItems.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2));
-    const finalCost = Number(
-      finalItems.reduce((acc, i) => acc + i.costPrice * i.quantity, 0).toFixed(2)
-    );
-
-    const guestParts = [targetSession?.customerName?.trim(), sourceSession.customerName?.trim()].filter(
-      (v): v is string => !!v
-    );
-    const combinedCustomerName = Array.from(new Set(guestParts))
-      .join(' & ')
-      .slice(0, BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX);
-
-    const finalEmpId = (targetSession?.employeeId || sourceSession.employeeId || '').slice(0, 128);
-    const finalEmpName = (targetSession?.employeeName || sourceSession.employeeName || '').slice(
-      0,
-      BLUEPRINT_LIMITS.EMPLOYEE_NAME_MAX
-    );
-
     const targetTableId = `table_${targetTable.replace(/[^a-zA-Z0-9_\-]/g, '')}`;
     const targetPath = `stores/${store.id}/tables/${targetTableId}`;
+    const activeSourceKotIds = kotTickets
+      .filter(
+        (t) =>
+          t.tableNumber === sourceSession.tableNumber &&
+          t.ticketKind !== 'reprint' &&
+          t.kitchenStatus !== 'served'
+      )
+      .map((t) => t.id);
+
+    const legacyKotToken = kotTickets.find(
+      (t) =>
+        (t.tableNumber === targetTable || t.tableNumber === sourceSession.tableNumber) &&
+        typeof t.tokenNumber === 'number' &&
+        t.tokenNumber >= 1
+    )?.tokenNumber;
 
     setProcessing(true);
     setTransferError(null);
     setCheckoutError(null);
 
     try {
-      const batch = writeBatch(db);
-      const targetRef = doc(db, 'stores', store.id, 'tables', targetTableId);
-
-      if (targetSession) {
-        batch.update(doc(db, 'stores', store.id, 'tables', targetSession.id), {
-          items: finalItems,
-          itemCount: finalCount,
-          subtotal: finalSubtotal,
-          totalCost: finalCost,
-          customerName: combinedCustomerName,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(targetRef, {
-          ownerId,
-          storeId: store.id,
-          tableNumber: targetTable,
-          status: 'occupied',
-          items: finalItems,
-          itemCount: finalCount,
-          subtotal: finalSubtotal,
-          totalCost: finalCost,
-          customerName: combinedCustomerName,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      batch.delete(doc(db, 'stores', store.id, 'tables', sourceSession.id));
-
-      // Keep active kitchen tickets synced with the shifted/merged table number
-      kotTickets
-        .filter(
-          (t) =>
-            t.tableNumber === sourceSession.tableNumber &&
-            t.ticketKind !== 'reprint' &&
-            t.kitchenStatus !== 'served'
-        )
-        .forEach((t) => {
-          batch.update(doc(db, 'stores', store.id, 'kotQueue', t.id), {
-            tableNumber: targetTable,
-            updatedAt: serverTimestamp(),
-          });
-        });
-
-      const shiftChangeNotes = [
-        isMerge
-          ? `MERGED: Table ${sourceSession.tableNumber} + Table ${targetTable} → Table ${targetTable}`
-          : `SHIFTED: Table ${sourceSession.tableNumber} → Table ${targetTable}`,
-      ];
-      const shiftKotId = transferNotifyKot ? generateSafeId('kot') : '';
-      const shiftTicketNumber = `${isMerge ? 'KOT-MRG' : 'KOT-SHF'}-T${targetTable}-${String(
-        Date.now()
-      ).slice(-4)}`;
-
-      if (shiftKotId) {
-        batch.set(doc(db, 'stores', store.id, 'kotQueue', shiftKotId), {
-          ownerId,
-          storeId: store.id,
-          ticketNumber: shiftTicketNumber,
-          tableNumber: targetTable,
-          orderType: 'dine_in',
-          ticketKind: 'revised',
-          items: finalItems,
-          itemCount: finalCount,
-          changeNotes: shiftChangeNotes,
-          customerName: combinedCustomerName,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
-          source: 'counter',
-          status: 'printed',
-          kitchenStatus: 'preparing',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      await commitFirestoreWrite(() => batch.commit());
+      const txRes = await transferOrMergeTableTx({
+        storeId: store.id,
+        ownerId,
+        sourceTableId: sourceSession.id,
+        sourceTableNumber: sourceSession.tableNumber,
+        targetTableNumber: targetTable,
+        expectMerge: isMerge,
+        fallbackEmployeeId: targetSession?.employeeId || sourceSession.employeeId || '',
+        fallbackEmployeeName: targetSession?.employeeName || sourceSession.employeeName || '',
+        source: 'counter',
+        notifyKot: transferNotifyKot,
+        activeSourceKotIds,
+        legacyTokenHint: targetSession?.tokenNumber ?? sourceSession.tokenNumber ?? legacyKotToken,
+      });
 
       setTransferModalOpen(false);
       setTableNumber(targetTable);
-      setCustomerName(combinedCustomerName);
-      setSelectedEmployeeId(finalEmpId);
+      if (!txRes.queuedOffline) {
+        setCustomerName(txRes.combinedCustomerName);
+        setSelectedEmployeeId(txRes.finalEmployeeId);
+      }
 
       showTempNotice(
-        isMerge
+        txRes.queuedOffline
+          ? txRes.warning ||
+              `Table ${sourceSession.tableNumber} → ${targetTable} queued offline — will sync when online.`
+          : txRes.isMerge
           ? `Table ${sourceSession.tableNumber} merged into Table ${targetTable}!`
           : `Table ${sourceSession.tableNumber} shifted to Table ${targetTable}!`
       );
 
-      if (transferNotifyKot) {
+      if (transferNotifyKot && !txRes.queuedOffline) {
         const kotSalePreview: Sale = {
-          id: shiftKotId || `kot_shift_${Date.now()}`,
+          id: txRes.shiftKotId || `kot_shift_${Date.now()}`,
           ownerId,
           storeId: store.id,
-          invoiceNumber: shiftTicketNumber,
-          dateKey: getTodayDateKey(),
-          items: finalItems,
-          itemCount: finalCount,
-          subtotal: finalSubtotal,
+          invoiceNumber: txRes.shiftTicketNumber,
+          dateKey: todayDateKey,
+          items: txRes.finalItems,
+          itemCount: txRes.finalItemCount,
+          subtotal: txRes.finalSubtotal,
           discount: 0,
           taxRate: 0,
           taxAmount: 0,
-          total: finalSubtotal,
+          total: txRes.finalSubtotal,
           totalCost: 0,
           profit: 0,
+          ...(txRes.tokenNumber ? { tokenNumber: txRes.tokenNumber } : {}),
           paymentMethod: 'cash',
           amountTendered: 0,
           changeDue: 0,
           orderType: 'dine_in',
           tableNumber: targetTable,
-          customerName: combinedCustomerName,
-          employeeId: finalEmpId,
-          employeeName: finalEmpName,
+          customerName: txRes.combinedCustomerName,
+          employeeId: txRes.finalEmployeeId,
+          employeeName: txRes.finalEmployeeName,
           status: 'completed',
           createdAt: null,
           updatedAt: null,
@@ -2360,20 +2014,24 @@ export const BillingView: React.FC<BillingViewProps> = ({
           type: 'kot',
           sale: kotSalePreview,
           isRevised: true,
-          changeNotes: shiftChangeNotes,
-          kotId: shiftKotId || undefined,
+          changeNotes: txRes.shiftChangeNotes,
+          kotId: txRes.shiftKotId || undefined,
         });
       }
     } catch (err) {
-      setTransferError(
-        formatFirestoreActionError(
-          err,
-          `Could not ${isMerge ? 'merge' : 'transfer'} table.`
-        )
-      );
-      void diagnosePermissionDeniedReason(err).then((refined) => {
-        if (refined) setTransferError(refined);
-      });
+      if (err instanceof TableTransactionError) {
+        setTransferError(err.message);
+      } else {
+        setTransferError(
+          formatFirestoreActionError(
+            err,
+            `Could not ${isMerge ? 'merge' : 'transfer'} table.`
+          )
+        );
+        void diagnosePermissionDeniedReason(err).then((refined) => {
+          if (refined) setTransferError(refined);
+        });
+      }
       try {
         handleFirestoreError(err, isMerge ? OperationType.UPDATE : OperationType.CREATE, targetPath);
       } catch {

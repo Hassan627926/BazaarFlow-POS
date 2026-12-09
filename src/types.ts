@@ -293,6 +293,8 @@ export interface TableSession {
   customerName: string;
   employeeId?: string;
   employeeName?: string;
+  tokenNumber?: number;
+  version?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

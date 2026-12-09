@@ -350,6 +350,8 @@
         "customerName": { "type": "string", "maxLength": 80 },
         "employeeId": { "type": "string", "maxLength": 128 },
         "employeeName": { "type": "string", "maxLength": 80 },
+        "tokenNumber": { "type": "number" },
+        "version": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -920,7 +922,7 @@
     },
     "DailyCounter": {
       "title": "DailyCounter",
-      "description": "Server-managed atomic daily token counter per restaurant store (Admin SDK only).",
+      "description": "Atomic daily token counter per restaurant store shared by POS clients (transactional create=1 / increment=+1) and Admin SDK settlement.",
       "type": "object",
       "properties": {
         "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },

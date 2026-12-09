@@ -381,7 +381,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'ownerId', 'storeId', 'tableNumber', 'status', 'items',
           'itemCount', 'subtotal', 'totalCost', 'customerName',
-          'employeeId', 'employeeName', 'createdAt', 'updatedAt'
+          'employeeId', 'employeeName', 'tokenNumber', 'version',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
         isValidId(data.storeId) &&
@@ -395,7 +396,24 @@ service cloud.firestore {
         data.customerName is string && data.customerName.size() <= 80 &&
         (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128)) &&
         (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
+        (!('tokenNumber' in data) || (data.tokenNumber is number && data.tokenNumber >= 1 && data.tokenNumber <= 99999)) &&
+        (!('version' in data) || (data.version is number && data.version >= 1 && data.version <= 10000000)) &&
         data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDailyCounter(data, storeId, dateKey) {
+      return data.keys().hasAll(['storeId', 'dateKey', 'lastToken', 'updatedAt']) &&
+        data.keys().hasOnly(['storeId', 'dateKey', 'lastToken', 'updatedAt']) &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.dateKey is string &&
+        data.dateKey == dateKey &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.lastToken is int &&
+        data.lastToken >= 1 &&
+        data.lastToken <= 99999 &&
         data.updatedAt is timestamp;
     }
 
@@ -1353,6 +1371,7 @@ service cloud.firestore {
               incoming().ownerId == storeOwnerId(storeId) &&
               (
                 incoming().reason == 'sale' ||
+                (isRestaurantStore(storeId) && incoming().reason == 'adjustment') ||
                 (incoming().reason == 'void_restore' && counterCanVoidBills(storeId))
               )
             )
@@ -1402,11 +1421,12 @@ service cloud.firestore {
           storeHasActiveSubscription(storeId) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
             ((isActiveWaiter(storeId) || isActiveCounterStaff(storeId)) && isRestaurantStore(storeId))
-          ) && (
-            // Action: Update Occupied Table Items / Assigned Staff
+          ) &&
+          (!('tokenNumber' in existing()) || !('tokenNumber' in incoming()) || incoming().tokenNumber == existing().tokenNumber) && (
+            // Action: Update Occupied Table Items / Assigned Staff / Token / Version
             incoming().diff(existing()).affectedKeys().hasOnly([
               'items', 'itemCount', 'subtotal', 'totalCost', 'customerName',
-              'employeeId', 'employeeName', 'updatedAt'
+              'employeeId', 'employeeName', 'tokenNumber', 'version', 'updatedAt'
             ])
           );
 
@@ -1962,9 +1982,50 @@ service cloud.firestore {
       }
 
       // ── /stores/{storeId}/counters/{dateKey} ────────────────────────────────
-      // Server-managed atomic daily token counters (Admin SDK only)
+      // Shared atomic daily token counters (transactional POS clients & Admin SDK)
       match /counters/{dateKey} {
-        allow read, write: if false;
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(dateKey) && (
+            isStoreOwner(storeId) ||
+            isActiveCounterStaff(storeId) ||
+            (isActiveWaiter(storeId) && isRestaurantStore(storeId))
+          );
+
+        allow list: if isAuthenticatedUser() &&
+          existing().storeId == storeId && (
+            isStoreOwner(storeId) ||
+            isActiveCounterStaff(storeId) ||
+            (isActiveWaiter(storeId) && isRestaurantStore(storeId))
+          );
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(dateKey) &&
+          isValidDailyCounter(incoming(), storeId, dateKey) &&
+          incoming().lastToken == 1 &&
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
+            isStoreOwner(storeId) ||
+            isActiveCounterStaff(storeId) ||
+            (isActiveWaiter(storeId) && isRestaurantStore(storeId))
+          );
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(dateKey) &&
+          isValidDailyCounter(incoming(), storeId, dateKey) &&
+          incoming().storeId == existing().storeId &&
+          incoming().dateKey == existing().dateKey &&
+          incoming().lastToken == existing().lastToken + 1 &&
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
+            isStoreOwner(storeId) ||
+            isActiveCounterStaff(storeId) ||
+            (isActiveWaiter(storeId) && isRestaurantStore(storeId))
+          );
+
+        allow delete: if false;
       }
 
       // ── /stores/{storeId}/walletTransactions/{txnRef} ──────────────────────
