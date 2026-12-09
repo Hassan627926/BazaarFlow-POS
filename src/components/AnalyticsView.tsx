@@ -21,6 +21,7 @@ import type {
   StoreConfig,
 } from '../types';
 import {
+  computeTopProductsAnalytics,
   exportDailySummaryCSV,
   exportInventoryCSV,
   exportSalesLedgerCSV,
@@ -216,26 +217,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return days;
   }, [completedRangeSales, rangeDays]);
 
-  const topProducts = useMemo(() => {
-    const map = new Map<string, { name: string; qty: number; revenue: number; profit: number }>();
-    for (const sale of completedRangeSales) {
-      for (const item of sale.items) {
-        const cur = map.get(item.productId) ?? {
-          name: item.name,
-          qty: 0,
-          revenue: 0,
-          profit: 0,
-        };
-        cur.qty += item.quantity;
-        cur.revenue += item.lineTotal;
-        cur.profit += item.lineTotal - item.costPrice * item.quantity;
-        map.set(item.productId, cur);
-      }
-    }
-    return Array.from(map.values())
-      .sort((a, b) => b.revenue - a.revenue)
-      .slice(0, 8);
-  }, [completedRangeSales]);
+  const topProducts = useMemo(
+    () => computeTopProductsAnalytics(completedRangeSales, 8),
+    [completedRangeSales]
+  );
 
   const lowStockItems = useMemo(
     () => products.filter((p) => isProductStockTracked(p) && p.stock <= p.minStock).slice(0, 6),

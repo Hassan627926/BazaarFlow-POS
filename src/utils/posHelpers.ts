@@ -95,6 +95,72 @@ export function getSaleCreditAmount(
   return Math.max(0, Number((safeTotal - paid).toFixed(2)));
 }
 
+/**
+ * Computes net product profit for a bill:
+ *   netProfit = Number((subtotal - discount - totalCost).toFixed(2))
+ * Explicitly excludes pass-through/non-item fees (deliveryFee, serviceChargeAmount, taxAmount).
+ */
+export function calculateSaleNetProfit(params: {
+  subtotal: number;
+  discount: number;
+  totalCost: number;
+}): number {
+  const safeSub = Number.isFinite(Number(params.subtotal)) ? Math.max(0, Number(params.subtotal)) : 0;
+  const safeDisc = Number.isFinite(Number(params.discount)) ? Math.max(0, Number(params.discount)) : 0;
+  const safeCost = Number.isFinite(Number(params.totalCost)) ? Math.max(0, Number(params.totalCost)) : 0;
+  const raw = Number((safeSub - safeDisc - safeCost).toFixed(2));
+  return Math.max(-100_000_000, Math.min(100_000_000, raw));
+}
+
+export interface TopProductAnalyticsRow {
+  name: string;
+  qty: number;
+  revenue: number;
+  profit: number;
+}
+
+/**
+ * Aggregates Top Selling Products while pro-rating each bill's order-level discount
+ * proportionally across its line items so revenue and profit stay accurate.
+ */
+export function computeTopProductsAnalytics(
+  completedSales: Sale[],
+  limit = 8
+): TopProductAnalyticsRow[] {
+  const map = new Map<string, TopProductAnalyticsRow>();
+  for (const sale of completedSales) {
+    if (sale.status !== 'completed') continue;
+    const subtotal = Number.isFinite(sale.subtotal) ? sale.subtotal : 0;
+    const discount = Number.isFinite(sale.discount) ? sale.discount : 0;
+    const discountRatio =
+      subtotal > 0 ? Math.max(0, subtotal - discount) / subtotal : 1;
+
+    for (const item of sale.items) {
+      const cur = map.get(item.productId) ?? {
+        name: item.name,
+        qty: 0,
+        revenue: 0,
+        profit: 0,
+      };
+      const itemNet = item.lineTotal * discountRatio;
+      const itemCost = item.costPrice * item.quantity;
+      cur.qty += item.quantity;
+      cur.revenue += itemNet;
+      cur.profit += itemNet - itemCost;
+      map.set(item.productId, cur);
+    }
+  }
+  return Array.from(map.values())
+    .map((row) => ({
+      name: row.name,
+      qty: Number(row.qty.toFixed(2)),
+      revenue: Number(row.revenue.toFixed(2)),
+      profit: Number(row.profit.toFixed(2)),
+    }))
+    .sort((a, b) => b.revenue - a.revenue)
+    .slice(0, limit);
+}
+
 export function getSaleTenderBreakdown(
   sale: Pick<
     Sale,

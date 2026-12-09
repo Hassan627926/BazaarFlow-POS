@@ -79,6 +79,7 @@ import { submitSaleWithOutboxFallback } from '../utils/offlineOutbox';
 import { getEnabledWalletProviders } from '../utils/walletClient';
 import { DigitalWalletModal, type ConfirmedDigitalPayment } from './DigitalWalletModal';
 import {
+  calculateSaleNetProfit,
   computeSplitPaymentSettlement,
   formatDailyToken,
   formatDishNameWithVariant,
@@ -1482,7 +1483,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       taxAmount,
       total: grandTotal,
       totalCost: Number(totalCost.toFixed(2)),
-      profit: Number((subtotal - discount - totalCost).toFixed(2)),
+      profit: calculateSaleNetProfit({ subtotal, discount, totalCost }),
       ...(activeOrderToken ? { tokenNumber: activeOrderToken } : {}),
       paymentMethod: 'cash',
       amountTendered: 0,
@@ -2220,11 +2221,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const safeGrandTotal = clampMoney(grandTotal);
     const safeTotalCost = clampMoney(totalCost);
     // Net Profit excludes tax, deliveryFee, and serviceChargeAmount
-    const netProfit = clampMoney(
-      safeSubtotal - safeDiscount - safeTotalCost,
-      -100_000_000,
-      100_000_000
-    );
+    const netProfit = calculateSaleNetProfit({
+      subtotal: safeSubtotal,
+      discount: safeDiscount,
+      totalCost: safeTotalCost,
+    });
     const salePath = `stores/${store.id}/sales/${saleId}`;
     const finalEmpId = (resolvedEmployeeId || activeTableSession?.employeeId || '').slice(0, 128);
     const finalEmpName = (resolvedEmployeeName || activeTableSession?.employeeName || '').slice(

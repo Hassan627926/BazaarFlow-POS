@@ -287,7 +287,9 @@ service cloud.firestore {
           'creditBalanceAdded', 'creditInitialMethod', 'amountTendered', 'changeDue',
           'orderType', 'tableNumber', 'customerId', 'customerName', 'customerPhone',
           'customerAddress', 'employeeId', 'employeeName', 'settledBy', 'status',
+          'voidReason', 'voidedByUid', 'voidedByName', 'voidedAt',
           'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment', 'fbrError', 'fbrReportedAt',
+          'fbrVoidStatus', 'fbrVoidError',
           'digitalProvider', 'digitalTxnRef', 'digitalPaymentStatus', 'digitalPayerMobile', 'digitalPaidAt',
           'clientSaleId', 'syncSource',
           'createdAt', 'updatedAt'
@@ -333,12 +335,18 @@ service cloud.firestore {
         (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
         (!('settledBy' in data) || data.settledBy in ['counter', 'waiter_mobile']) &&
         data.status in ['completed', 'voided'] &&
+        (!('voidReason' in data) || (data.voidReason is string && data.voidReason.size() >= 3 && data.voidReason.size() <= 200)) &&
+        (!('voidedByUid' in data) || isValidId(data.voidedByUid)) &&
+        (!('voidedByName' in data) || (data.voidedByName is string && data.voidedByName.size() <= 80)) &&
+        (!('voidedAt' in data) || data.voidedAt is timestamp) &&
         (!('fbrStatus' in data) || data.fbrStatus in ['not_required', 'pending', 'verified', 'failed']) &&
         (!('fbrInvoiceNumber' in data) || (data.fbrInvoiceNumber is string && data.fbrInvoiceNumber.size() <= 64)) &&
         (!('fbrQrData' in data) || (data.fbrQrData is string && data.fbrQrData.size() <= 512)) &&
         (!('fbrEnvironment' in data) || data.fbrEnvironment in ['sandbox', 'production']) &&
         (!('fbrError' in data) || (data.fbrError is string && data.fbrError.size() <= 200)) &&
         (!('fbrReportedAt' in data) || (data.fbrReportedAt is string && data.fbrReportedAt.size() <= 64)) &&
+        (!('fbrVoidStatus' in data) || data.fbrVoidStatus in ['not_required', 'pending', 'verified', 'failed']) &&
+        (!('fbrVoidError' in data) || (data.fbrVoidError is string && data.fbrVoidError.size() <= 200)) &&
         (!('digitalProvider' in data) || data.digitalProvider in ['jazzcash', 'easypaisa', 'bank_qr']) &&
         (!('digitalTxnRef' in data) || (data.digitalTxnRef is string && data.digitalTxnRef.size() <= 64)) &&
         (!('digitalPaymentStatus' in data) || data.digitalPaymentStatus in ['pending', 'paid', 'failed']) &&
@@ -369,6 +377,33 @@ service cloud.firestore {
         data.newStock is number && data.newStock >= 0 && data.newStock <= 10000000 &&
         data.reason in ['restock', 'sale', 'void_restore', 'damage', 'adjustment'] &&
         data.note is string && data.note.size() <= 160 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'action', 'targetCollection', 'targetId',
+          'reason', 'actorUid', 'actorName', 'before', 'after', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'action', 'targetCollection', 'targetId',
+          'invoiceNumber', 'reason', 'actorUid', 'actorName',
+          'before', 'after', 'note', 'createdAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.action in ['sale_void'] &&
+        data.targetCollection in ['sales'] &&
+        isValidId(data.targetId) &&
+        (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 40)) &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 200 &&
+        isValidId(data.actorUid) &&
+        data.actorUid == request.auth.uid &&
+        data.actorName is string && data.actorName.size() <= 80 &&
+        data.before is map &&
+        data.after is map &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 400)) &&
         data.createdAt is timestamp;
     }
 
@@ -1294,21 +1329,28 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           storeHasActiveSubscription(storeId) && (
-            // Action 1: Terminal State Locking: 'completed' -> 'voided'
+            // Action 1: Terminal State Locking: 'completed' -> 'voided' with mandatory reason & actor stamp
             (
               existing().status == 'completed' &&
               incoming().status == 'voided' &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
+              'voidReason' in incoming() &&
+              incoming().voidReason.size() >= 3 &&
+              incoming().voidedByUid == request.auth.uid &&
+              incoming().voidedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'voidReason', 'voidedByUid', 'voidedByName', 'voidedAt',
+                'fbrVoidStatus', 'fbrVoidError', 'updatedAt'
+              ]) && (
                 (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
                 (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanVoidBills(storeId))
               )
             ) ||
-            // Action 2: FBR Fiscalization metadata sync (financials remain strictly immutable)
+            // Action 2: FBR Fiscalization & Void Credit Note retry metadata sync (financials remain strictly immutable)
             (
               incoming().status == existing().status &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'fbrStatus', 'fbrInvoiceNumber', 'fbrQrData', 'fbrEnvironment',
-                'fbrError', 'fbrReportedAt', 'updatedAt'
+                'fbrError', 'fbrReportedAt', 'fbrVoidStatus', 'fbrVoidError', 'updatedAt'
               ]) && (
                 (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
                 (existing().storeId == storeId && isActiveCounterStaff(storeId)) ||
@@ -1374,6 +1416,35 @@ service cloud.firestore {
                 (isRestaurantStore(storeId) && incoming().reason == 'adjustment') ||
                 (incoming().reason == 'void_restore' && counterCanVoidBills(storeId))
               )
+            )
+          );
+
+        allow update, delete: if false;
+      }
+
+      // ── /stores/{storeId}/auditLogs/{logId} ───────────────────────────────
+      // Immutable audit trail (owner reads; owner or authorized void cashier creates; update/delete blocked)
+      match /auditLogs/{logId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(logId) &&
+          existing().ownerId == request.auth.uid &&
+          isStoreOwner(storeId);
+
+        allow list: if isAuthenticatedUser() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(logId) &&
+          isValidAuditLog(incoming(), storeId) &&
+          incoming().createdAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
+            (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanVoidBills(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
             )
           );
 
@@ -1508,6 +1579,19 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'name', 'phone', 'address', 'notes', 'updatedAt'
               ])
+            ) ||
+            // Tier 3 (Authorized Void Counter Staff): Non-negative Udhaar credit reversal on bill void ONLY
+            (
+              existing().storeId == storeId &&
+              isActiveCounterStaff(storeId) &&
+              counterCanVoidBills(storeId) &&
+              incoming().creditBalance >= 0 &&
+              incoming().creditBalance <= existing().creditBalance &&
+              incoming().totalCreditIssued >= 0 &&
+              incoming().totalCreditIssued <= existing().totalCreditIssued &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'creditBalance', 'totalCreditIssued', 'updatedAt'
+              ])
             )
           );
 
@@ -1544,6 +1628,12 @@ service cloud.firestore {
             (
               isActiveCounterStaff(storeId) &&
               counterCanManageCustomers(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            ) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanVoidBills(storeId) &&
+              incoming().type == 'adjustment' &&
               incoming().ownerId == storeOwnerId(storeId)
             )
           );

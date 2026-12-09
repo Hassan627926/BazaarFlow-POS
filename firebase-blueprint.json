@@ -264,12 +264,18 @@
         "employeeName": { "type": "string", "maxLength": 80 },
         "settledBy": { "type": "string", "enum": ["counter", "waiter_mobile"] },
         "status": { "type": "string", "enum": ["completed", "voided"] },
+        "voidReason": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "voidedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "voidedByName": { "type": "string", "maxLength": 80 },
+        "voidedAt": { "type": "string", "format": "date-time" },
         "fbrStatus": { "type": "string", "enum": ["not_required", "pending", "verified", "failed"] },
         "fbrInvoiceNumber": { "type": "string", "maxLength": 64 },
         "fbrQrData": { "type": "string", "maxLength": 512 },
         "fbrEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
         "fbrError": { "type": "string", "maxLength": 200 },
         "fbrReportedAt": { "type": "string", "maxLength": 64 },
+        "fbrVoidStatus": { "type": "string", "enum": ["not_required", "pending", "verified", "failed"] },
+        "fbrVoidError": { "type": "string", "maxLength": 200 },
         "digitalProvider": { "type": "string", "enum": ["jazzcash", "easypaisa", "bank_qr"] },
         "digitalTxnRef": { "type": "string", "maxLength": 64 },
         "digitalPaymentStatus": { "type": "string", "enum": ["pending", "paid", "failed"] },
@@ -986,6 +992,39 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["txnRef", "storeId", "provider", "environment", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security and billing void audit trail readable by store owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["sale_void"] },
+        "targetCollection": { "type": "string", "enum": ["sales"] },
+        "targetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "maxLength": 40 },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "maxLength": 80 },
+        "before": { "type": "object" },
+        "after": { "type": "object" },
+        "note": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "action",
+        "targetCollection",
+        "targetId",
+        "reason",
+        "actorUid",
+        "actorName",
+        "before",
+        "after",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -1004,6 +1043,10 @@
     "/stores/{storeId}/stockLogs/{logId}": {
       "schema": { "$ref": "#/entities/StockLog" },
       "description": "Append-only stock movement audit logs scoped to a specific store."
+    },
+    "/stores/{storeId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only immutable billing void audit trail scoped to a specific store."
     },
     "/stores/{storeId}/tables/{tableId}": {
       "schema": { "$ref": "#/entities/TableSession" },
@@ -1067,7 +1110,7 @@
     },
     "/stores/{storeId}/counters/{dateKey}": {
       "schema": { "$ref": "#/entities/DailyCounter" },
-      "description": "Server-managed atomic daily token counter documents (Admin SDK only; direct client read/write blocked)."
+      "description": "Atomic daily token counter per restaurant store shared by POS clients (transactional create=1 / increment=+1) and Admin SDK settlement."
     },
     "/stores/{storeId}/walletTransactions/{txnRef}": {
       "schema": { "$ref": "#/entities/WalletTransaction" },

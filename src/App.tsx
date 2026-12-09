@@ -3945,6 +3945,13 @@ function POSWorkspace() {
                       employees={employees}
                       customers={customers}
                       ownerId={workspaceOwnerId}
+                      actorName={
+                        lockedCounterEmployee?.name ||
+                        activeCounterGrant?.employeeName ||
+                        user.displayName ||
+                        user.email ||
+                        undefined
+                      }
                       queryScope={resolveStoreQueryScope({
                         storeId: workspaceStore.id,
                         ownerId: user.uid,

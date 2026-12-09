@@ -123,6 +123,9 @@ export const BLUEPRINT_LIMITS = {
   DIGITAL_TXN_REF_MAX: 64,
   DIGITAL_MOBILE_MAX: 24,
   DIGITAL_PAID_AT_MAX: 64,
+  VOID_REASON_MAX: 200,
+  AUDIT_ACTOR_NAME_MAX: 80,
+  AUDIT_NOTE_MAX: 400,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
   ID_REGEX: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -249,12 +252,18 @@ export interface Sale {
   employeeName?: string;
   settledBy?: 'counter' | 'waiter_mobile';
   status: SaleStatus;
+  voidReason?: string;
+  voidedByUid?: string;
+  voidedByName?: string;
+  voidedAt?: Timestamp | null;
   fbrStatus?: FbrSyncStatus;
   fbrInvoiceNumber?: string;
   fbrQrData?: string;
   fbrEnvironment?: FbrEnvironment;
   fbrError?: string;
   fbrReportedAt?: string;
+  fbrVoidStatus?: FbrSyncStatus;
+  fbrVoidError?: string;
   digitalProvider?: DigitalWalletProvider;
   digitalTxnRef?: string;
   digitalPaymentStatus?: DigitalPaymentStatus;
@@ -264,6 +273,25 @@ export interface Sale {
   syncSource?: 'server' | 'offline_outbox';
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+}
+
+export type AuditAction = 'sale_void';
+
+export interface AuditLog {
+  id: string;
+  ownerId: string;
+  storeId: string;
+  action: AuditAction;
+  targetCollection: 'sales';
+  targetId: string;
+  invoiceNumber?: string;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  note?: string;
+  createdAt?: Timestamp | null;
 }
 
 export interface StockLog {

@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
   Eye,
   Loader2,
@@ -8,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   X,
 } from 'lucide-react';
 import {
@@ -15,9 +17,9 @@ import {
   doc,
   type QueryDocumentSnapshot,
   serverTimestamp,
-  writeBatch,
+  updateDoc,
 } from 'firebase/firestore';
-import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, commitFirestoreWrite, db } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
   type Customer,
@@ -34,16 +36,19 @@ import {
   reportSaleToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
 import {
+  executeSaleVoidTx,
+  SaleVoidError,
+  VOID_REASON_PRESETS,
+} from '../utils/saleVoidTransaction';
+import {
   exportSalesLedgerCSV,
   formatDailyToken,
   formatDateTime,
   formatMoney,
   formatSalePaymentLabel,
-  generateSafeId,
   getSaleCreditAmount,
   getSaleTenderBreakdown,
   getTodayDateKey,
-  isProductStockTracked,
 } from '../utils/posHelpers';
 import {
   fetchSalesPage,
@@ -61,6 +66,7 @@ interface SalesHistoryViewProps {
   employees: Employee[];
   customers?: Customer[];
   ownerId: string;
+  actorName?: string;
   queryScope?: StoreQueryScope;
   allowVoid?: boolean;
   hideProfit?: boolean;
@@ -70,10 +76,11 @@ interface SalesHistoryViewProps {
 export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   store,
   sales,
-  products,
+  products: _products,
   employees,
   customers = [],
   ownerId,
+  actorName,
   queryScope,
   allowVoid = true,
   hideProfit = false,
@@ -87,7 +94,17 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [voidingId, setVoidingId] = useState<string | null>(null);
+  const voidingIdsRef = useRef<Set<string>>(new Set());
+  const [voidModalSale, setVoidModalSale] = useState<Sale | null>(null);
+  const [voidReasonInput, setVoidReasonInput] = useState('');
+  const [voidModalError, setVoidModalError] = useState<string | null>(null);
+  const [voidFeedback, setVoidFeedback] = useState<{
+    type: 'error' | 'success';
+    message: string;
+    retrySaleId?: string;
+  } | null>(null);
   const [retryingFbrId, setRetryingFbrId] = useState<string | null>(null);
+  const [retryingFbrVoidId, setRetryingFbrVoidId] = useState<string | null>(null);
   const fbrEnabled = isStoreFbrReady(store);
 
   // Server-paginated "All History" state
@@ -107,7 +124,14 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   const [customLoadingMore, setCustomLoadingMore] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
 
-  useBackHandler(selectedSale !== null, () => setSelectedSale(null), 82);
+  useBackHandler(
+    voidModalSale !== null,
+    () => {
+      if (!voidingId) setVoidModalSale(null);
+    },
+    84
+  );
+  useBackHandler(selectedSale !== null && voidModalSale === null, () => setSelectedSale(null), 82);
 
   const todayKey = getTodayDateKey();
   const effectiveScope = useMemo(
@@ -280,124 +304,266 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
     try {
       const patch = await reportSaleToFbrAndSyncFirestore({ store, sale });
       patchLocalSale(sale.id, patch);
+    } catch (err) {
+      console.error('FBR sync retry failed:', err);
+      setVoidFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to sync bill to FBR right now.',
+      });
     } finally {
       setRetryingFbrId(null);
     }
   };
 
-  const handleVoidSale = async (sale: Sale) => {
-    if (sale.status === 'voided') return;
-    setVoidingId(sale.id);
-    const path = `stores/${store.id}/sales/${sale.id}`;
+  const syncFbrVoidCreditNote = async (voidedSale: Sale): Promise<boolean> => {
+    if (!fbrEnabled || voidedSale.fbrStatus !== 'verified' || !voidedSale.fbrInvoiceNumber) {
+      return true;
+    }
+
+    let nextStatus: 'verified' | 'failed' = 'failed';
+    let nextError = '';
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'stores', store.id, 'sales', sale.id), {
-        status: 'voided',
-        updatedAt: serverTimestamp(),
+      const res = await reportInvoiceToFbrBackend({
+        store,
+        sale: { ...voidedSale, status: 'voided' },
       });
-
-      const productMap = new Map(products.map((p) => [p.id, p]));
-      for (const item of sale.items) {
-        const prod = productMap.get(item.productId);
-        if (prod && isProductStockTracked(prod)) {
-          const restoredStock = Number((prod.stock + item.quantity).toFixed(2));
-          batch.update(doc(db, 'stores', store.id, 'products', prod.id), {
-            stock: restoredStock,
-            updatedAt: serverTimestamp(),
-          });
-
-          const logId = generateSafeId('log');
-          batch.set(doc(db, 'stores', store.id, 'stockLogs', logId), {
-            ownerId,
-            storeId: store.id,
-            productId: prod.id,
-            productName: prod.name.slice(0, BLUEPRINT_LIMITS.PRODUCT_NAME_MAX),
-            change: item.quantity,
-            previousStock: prod.stock,
-            newStock: restoredStock,
-            reason: 'void_restore',
-            note: `Voided ${sale.invoiceNumber}`.slice(0, BLUEPRINT_LIMITS.STOCK_NOTE_MAX),
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
-
-      if (sale.paymentMethod === 'credit') {
-        const creditAdded = getSaleCreditAmount(sale);
-        const cleanDigits = (sale.customerPhone ?? '').replace(/\D/g, '').slice(0, 24);
-        const matchedCustomer =
-          (sale.customerId ? customers.find((c) => c.id === sale.customerId) : undefined) ??
-          (cleanDigits.length >= 4
-            ? customers.find((c) => c.phoneDigits === cleanDigits)
-            : undefined);
-
-        if (matchedCustomer && creditAdded > 0) {
-          const prevBal = Number((matchedCustomer.creditBalance ?? 0).toFixed(2));
-          const reversal = Math.min(prevBal, creditAdded);
-          const nextBal = Math.max(0, Number((prevBal - reversal).toFixed(2)));
-          const nextIssued = Math.max(
-            0,
-            Number(((matchedCustomer.totalCreditIssued ?? 0) - creditAdded).toFixed(2))
-          );
-
-          batch.update(doc(db, 'stores', store.id, 'customers', matchedCustomer.id), {
-            creditBalance: nextBal,
-            totalCreditIssued: nextIssued,
-            updatedAt: serverTimestamp(),
-          });
-
-          if (reversal > 0) {
-            const ledgerId = generateSafeId('cl');
-            batch.set(doc(db, 'stores', store.id, 'customerLedger', ledgerId), {
-              ownerId,
-              storeId: store.id,
-              customerId: matchedCustomer.id,
-              customerName: (matchedCustomer.name || sale.customerName || 'Customer').slice(
-                0,
-                BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX
-              ),
-              customerPhone: (
-                matchedCustomer.phone ||
-                sale.customerPhone ||
-                matchedCustomer.phoneDigits ||
-                '0000'
-              ).slice(0, BLUEPRINT_LIMITS.PHONE_MAX),
-              dateKey: getTodayDateKey(),
-              type: 'adjustment',
-              amount: reversal,
-              balanceAfter: nextBal,
-              saleId: sale.id,
-              invoiceNumber: sale.invoiceNumber,
-              note: `Voided credit bill ${sale.invoiceNumber}`.slice(
-                0,
-                BLUEPRINT_LIMITS.LEDGER_NOTE_MAX
-              ),
-              ...(sale.employeeId ? { employeeId: sale.employeeId } : {}),
-              ...(sale.employeeName ? { employeeName: sale.employeeName } : {}),
-              createdAt: serverTimestamp(),
-            });
-          }
-        }
-      }
-
-      await commitFirestoreWrite(() => batch.commit());
-      patchLocalSale(sale.id, { status: 'voided' });
-      if (fbrEnabled && sale.fbrStatus === 'verified' && sale.fbrInvoiceNumber) {
-        // Report FBR Credit Note (InvoiceType: 3) non-blockingly when a fiscalized bill is voided
-        void reportInvoiceToFbrBackend({
-          store,
-          sale: { ...sale, status: 'voided' },
-        }).catch(() => {});
+      if (res.ok) {
+        nextStatus = 'verified';
+        nextError = '';
+      } else {
+        nextStatus = 'failed';
+        nextError = (
+          res.error || 'FBR Credit Note (InvoiceType 3) failed. Click Retry FBR Credit Note.'
+        ).slice(0, BLUEPRINT_LIMITS.FBR_ERROR_MAX);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      console.error('FBR Credit Note failed for voided sale:', voidedSale.id, err);
+      nextStatus = 'failed';
+      nextError = (
+        err instanceof Error ? err.message : 'Unable to send FBR Credit Note right now.'
+      ).slice(0, BLUEPRINT_LIMITS.FBR_ERROR_MAX);
+    }
+
+    patchLocalSale(voidedSale.id, {
+      fbrVoidStatus: nextStatus,
+      fbrVoidError: nextError,
+    });
+
+    try {
+      await commitFirestoreWrite(
+        () =>
+          updateDoc(doc(db, 'stores', store.id, 'sales', voidedSale.id), {
+            fbrVoidStatus: nextStatus,
+            fbrVoidError: nextError,
+            updatedAt: serverTimestamp(),
+          }),
+        { graceMs: 6000, suppressGlobalSyncError: true }
+      );
+    } catch (persistErr) {
+      console.error('Unable to persist fbrVoidStatus on sale:', persistErr);
+    }
+
+    if (nextStatus === 'failed') {
+      setVoidFeedback({
+        type: 'error',
+        message: `Bill ${voidedSale.invoiceNumber} was voided, but FBR Credit Note failed: ${nextError}`,
+        retrySaleId: voidedSale.id,
+      });
+      return false;
+    }
+
+    return true;
+  };
+
+  const handleRetryFbrVoid = async (sale: Sale) => {
+    if (!fbrEnabled || sale.status !== 'voided' || sale.fbrStatus !== 'verified' || !sale.fbrInvoiceNumber) {
+      return;
+    }
+    setRetryingFbrVoidId(sale.id);
+    setVoidFeedback(null);
+    try {
+      const ok = await syncFbrVoidCreditNote(sale);
+      if (ok) {
+        setVoidFeedback({
+          type: 'success',
+          message: `FBR Credit Note verified for voided invoice ${sale.invoiceNumber}.`,
+        });
+      }
     } finally {
+      setRetryingFbrVoidId(null);
+    }
+  };
+
+  const openVoidModal = (sale: Sale) => {
+    if (!allowVoid || sale.status === 'voided' || voidingIdsRef.current.has(sale.id)) return;
+    setVoidModalError(null);
+    setVoidReasonInput('');
+    setVoidModalSale(sale);
+  };
+
+  const handleConfirmVoidSale = async () => {
+    const targetSale = voidModalSale;
+    if (!targetSale || !allowVoid) return;
+    if (voidingIdsRef.current.has(targetSale.id)) return;
+
+    const cleanReason = voidReasonInput.trim();
+    if (cleanReason.length < 3) {
+      setVoidModalError('Please enter or select a void reason (minimum 3 characters).');
+      return;
+    }
+
+    voidingIdsRef.current.add(targetSale.id);
+    setVoidingId(targetSale.id);
+    setVoidModalError(null);
+    setVoidFeedback(null);
+
+    try {
+      const cleanDigits = (targetSale.customerPhone ?? '').replace(/\D/g, '').slice(0, 24);
+      const matchedCustomer =
+        (targetSale.customerId ? customers.find((c) => c.id === targetSale.customerId) : undefined) ??
+        (cleanDigits.length >= 4
+          ? customers.find((c) => c.phoneDigits === cleanDigits)
+          : undefined);
+
+      const currentUid = auth.currentUser?.uid || ownerId;
+      const resolvedActorName =
+        (
+          actorName ||
+          auth.currentUser?.displayName ||
+          auth.currentUser?.email ||
+          (currentUid === ownerId ? 'Store Owner' : 'Authorized Staff')
+        ).slice(0, BLUEPRINT_LIMITS.AUDIT_ACTOR_NAME_MAX);
+
+      const result = await executeSaleVoidTx({
+        storeId: store.id,
+        ownerId,
+        saleId: targetSale.id,
+        reason: cleanReason,
+        actorUid: currentUid,
+        actorName: resolvedActorName,
+        fbrEnabled,
+        matchedCustomerIdHint: matchedCustomer?.id,
+      });
+
+      patchLocalSale(targetSale.id, {
+        status: 'voided',
+        voidReason: result.voidReason,
+        voidedByUid: result.voidedByUid,
+        voidedByName: result.voidedByName,
+        fbrVoidStatus: result.fbrVoidStatus,
+        fbrVoidError: '',
+      });
+
+      setVoidModalSale(null);
+      setVoidReasonInput('');
+
+      const creditNoteSuffix =
+        result.unreversedCreditNote > 0
+          ? ` (Note: ${formatMoney(result.unreversedCreditNote, store.currency)} Udhaar had already been paid prior to void.)`
+          : '';
+
+      if (result.needsFbrVoid) {
+        const fbrOk = await syncFbrVoidCreditNote(result.freshSale);
+        if (fbrOk) {
+          setVoidFeedback({
+            type: 'success',
+            message: `Invoice ${result.invoiceNumber} voided, stock restored, and FBR Credit Note verified.${creditNoteSuffix}`,
+          });
+        }
+      } else {
+        setVoidFeedback({
+          type: 'success',
+          message: `Invoice ${result.invoiceNumber} voided, stock restored, and audit trail saved.${creditNoteSuffix}`,
+        });
+      }
+    } catch (err) {
+      console.error('Void transaction failed for sale', targetSale.id, err);
+      if (err instanceof SaleVoidError && err.code === 'ALREADY_VOIDED') {
+        patchLocalSale(targetSale.id, { status: 'voided' });
+        setVoidModalSale(null);
+        setVoidFeedback({
+          type: 'error',
+          message: `Invoice ${targetSale.invoiceNumber} was already voided on another terminal.`,
+        });
+        return;
+      }
+
+      const rawMsg =
+        err instanceof Error ? err.message : 'Unable to void this bill right now. Please try again.';
+      const friendlyMsg = rawMsg.toLowerCase().includes('permission')
+        ? 'Missing permissions to void this bill or log audit trail. Ensure latest Firestore rules are published.'
+        : rawMsg;
+
+      setVoidModalError(friendlyMsg);
+      setVoidFeedback({
+        type: 'error',
+        message: friendlyMsg,
+      });
+    } finally {
+      voidingIdsRef.current.delete(targetSale.id);
       setVoidingId(null);
     }
   };
 
   return (
     <div className="space-y-5">
+      {voidFeedback && (
+        <div
+          role="alert"
+          className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            voidFeedback.type === 'error'
+              ? 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200'
+              : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {voidFeedback.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            )}
+            <span className="break-words">{voidFeedback.message}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {voidFeedback.retrySaleId &&
+              (() => {
+                const retryTarget = activeSalesPool.find((s) => s.id === voidFeedback.retrySaleId);
+                if (
+                  !retryTarget ||
+                  retryTarget.status !== 'voided' ||
+                  retryTarget.fbrStatus !== 'verified' ||
+                  retryTarget.fbrVoidStatus === 'verified'
+                ) {
+                  return null;
+                }
+                return (
+                  <button
+                    type="button"
+                    disabled={retryingFbrVoidId === retryTarget.id}
+                    onClick={() => void handleRetryFbrVoid(retryTarget)}
+                    className="inline-flex items-center gap-1 rounded-md border border-red-300 dark:border-red-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-red-700 dark:text-red-300 cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${
+                        retryingFbrVoidId === retryTarget.id ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>Retry FBR Credit Note</span>
+                  </button>
+                );
+              })()}
+            <button
+              type="button"
+              onClick={() => setVoidFeedback(null)}
+              aria-label="Dismiss notification"
+              className="rounded-md p-1 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Filter Summary Header */}
       <div className={`grid grid-cols-1 ${hideProfit ? 'sm:grid-cols-2' : 'sm:grid-cols-3'} gap-4`}>
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
@@ -654,6 +820,11 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                       >
                         {sale.status === 'voided' ? 'Voided' : 'Completed'}
                       </span>
+                      {sale.status === 'voided' && sale.voidReason && (
+                        <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
+                          {sale.voidReason}
+                        </div>
+                      )}
                       {(sale.fbrInvoiceNumber || (fbrEnabled && sale.status === 'completed')) && (
                         <div className="mt-0.5 text-[10px] font-mono">
                           {sale.fbrInvoiceNumber ? (
@@ -669,6 +840,26 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                           )}
                         </div>
                       )}
+                      {sale.status === 'voided' &&
+                        sale.fbrStatus === 'verified' &&
+                        sale.fbrVoidStatus &&
+                        sale.fbrVoidStatus !== 'not_required' && (
+                          <div className="mt-0.5 text-[10px] font-mono">
+                            {sale.fbrVoidStatus === 'verified' ? (
+                              <span className="text-teal-700 dark:text-teal-300">
+                                FBR Credit Note: OK
+                              </span>
+                            ) : sale.fbrVoidStatus === 'failed' ? (
+                              <span className="text-red-600 dark:text-red-400 font-semibold">
+                                FBR Credit Note Failed
+                              </span>
+                            ) : (
+                              <span className="text-amber-700 dark:text-amber-400">
+                                FBR Credit Note Pending
+                              </span>
+                            )}
+                          </div>
+                        )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                       {formatMoney(sale.total, store.currency)}
@@ -691,6 +882,30 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                                 }`}
                               />
                               <span>{retryingFbrId === sale.id ? 'Syncing' : 'Sync FBR'}</span>
+                            </button>
+                          )}
+                        {fbrEnabled &&
+                          sale.status === 'voided' &&
+                          sale.fbrStatus === 'verified' &&
+                          Boolean(sale.fbrInvoiceNumber) &&
+                          (sale.fbrVoidStatus === 'failed' || sale.fbrVoidStatus === 'pending') && (
+                            <button
+                              type="button"
+                              disabled={retryingFbrVoidId === sale.id}
+                              onClick={() => void handleRetryFbrVoid(sale)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-2 py-1 text-[11px] font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                              title="Retry FBR Credit Note (InvoiceType 3)"
+                            >
+                              <RefreshCw
+                                className={`w-3 h-3 ${
+                                  retryingFbrVoidId === sale.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                              <span>
+                                {retryingFbrVoidId === sale.id
+                                  ? 'Retrying...'
+                                  : 'Retry FBR Credit Note'}
+                              </span>
                             </button>
                           )}
                         <button
@@ -1025,6 +1240,26 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                       {selectedSale.fbrError || 'Pending FBR synchronization'}
                     </div>
                   )}
+                  {selectedSale.status === 'voided' &&
+                    selectedSale.fbrStatus === 'verified' &&
+                    selectedSale.fbrVoidStatus &&
+                    selectedSale.fbrVoidStatus !== 'not_required' && (
+                      <div
+                        className={`text-[11px] font-medium ${
+                          selectedSale.fbrVoidStatus === 'verified'
+                            ? 'text-teal-700 dark:text-teal-300'
+                            : selectedSale.fbrVoidStatus === 'failed'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {selectedSale.fbrVoidStatus === 'verified'
+                          ? 'FBR Void Credit Note (InvoiceType 3) Verified'
+                          : selectedSale.fbrVoidStatus === 'failed'
+                          ? selectedSale.fbrVoidError || 'FBR Void Credit Note Failed'
+                          : 'FBR Void Credit Note Pending'}
+                      </div>
+                    )}
                 </div>
                 {fbrEnabled &&
                   selectedSale.status === 'completed' &&
@@ -1043,16 +1278,59 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                       <span>{retryingFbrId === selectedSale.id ? 'Syncing...' : 'Sync to FBR'}</span>
                     </button>
                   )}
+                {fbrEnabled &&
+                  selectedSale.status === 'voided' &&
+                  selectedSale.fbrStatus === 'verified' &&
+                  Boolean(selectedSale.fbrInvoiceNumber) &&
+                  (selectedSale.fbrVoidStatus === 'failed' ||
+                    selectedSale.fbrVoidStatus === 'pending') && (
+                    <button
+                      type="button"
+                      disabled={retryingFbrVoidId === selectedSale.id}
+                      onClick={() => void handleRetryFbrVoid(selectedSale)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          retryingFbrVoidId === selectedSale.id ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>
+                        {retryingFbrVoidId === selectedSale.id
+                          ? 'Retrying...'
+                          : 'Retry FBR Credit Note'}
+                      </span>
+                    </button>
+                  )}
               </div>
             )}
+
+            {selectedSale.status === 'voided' &&
+              (selectedSale.voidReason || selectedSale.voidedByName) && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 p-3 text-xs space-y-1 text-red-900 dark:text-red-200">
+                  {selectedSale.voidReason && (
+                    <div>
+                      <span className="font-semibold">Void Reason:</span> {selectedSale.voidReason}
+                    </div>
+                  )}
+                  {selectedSale.voidedByName && (
+                    <div className="text-[11px] opacity-85">
+                      Voided by {selectedSale.voidedByName}
+                      {selectedSale.voidedAt ? ` · ${formatDateTime(selectedSale.voidedAt)}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               {selectedSale.status === 'completed' ? (
                 allowVoid ? (
                   <button
                     type="button"
-                    disabled={voidingId === selectedSale.id}
-                    onClick={() => void handleVoidSale(selectedSale)}
+                    disabled={
+                      voidingId === selectedSale.id || voidingIdsRef.current.has(selectedSale.id)
+                    }
+                    onClick={() => openVoidModal(selectedSale)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
@@ -1090,6 +1368,132 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                   <span>Reprint Bill</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mandatory Reason Void Confirmation Modal */}
+      {voidModalSale && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/70 p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xl my-auto space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 text-red-700 dark:text-red-400">
+                <ShieldAlert className="w-5 h-5 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Confirm Void · {voidModalSale.invoiceNumber}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Total {formatMoney(voidModalSale.total, store.currency)} · Atomically restores
+                    stock & logs audit entry
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={voidingId === voidModalSale.id}
+                onClick={() => setVoidModalSale(null)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {voidModalSale.paymentMethod === 'credit' && (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 p-2.5 text-[11px] text-amber-800 dark:text-amber-200">
+                Udhaar bill ({formatMoney(getSaleCreditAmount(voidModalSale), store.currency)} due):
+                customer Udhaar balance will be safely reversed (never negative) with an adjustment
+                entry.
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                Select or enter Void Reason <span className="text-red-600">*</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {VOID_REASON_PRESETS.map((preset) => {
+                  const selected = voidReasonInput.trim() === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setVoidReasonInput(preset);
+                        setVoidModalError(null);
+                      }}
+                      className={`rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium cursor-pointer transition-colors ${
+                        selected
+                          ? 'border-red-500 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <textarea
+                rows={3}
+                value={voidReasonInput}
+                maxLength={BLUEPRINT_LIMITS.VOID_REASON_MAX}
+                onChange={(e) => {
+                  setVoidReasonInput(e.target.value);
+                  if (voidModalError) setVoidModalError(null);
+                }}
+                placeholder="Enter custom void reason (minimum 3 characters)..."
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-red-500/40"
+              />
+              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  {voidReasonInput.trim().length < 3
+                    ? 'Minimum 3 characters required'
+                    : 'Reason ready'}
+                </span>
+                <span className="font-mono">
+                  {voidReasonInput.trim().length}/{BLUEPRINT_LIMITS.VOID_REASON_MAX}
+                </span>
+              </div>
+            </div>
+
+            {voidModalError && (
+              <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                {voidModalError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={voidingId === voidModalSale.id}
+                onClick={() => setVoidModalSale(null)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  voidingId === voidModalSale.id || voidReasonInput.trim().length < 3
+                }
+                onClick={() => void handleConfirmVoidSale()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {voidingId === voidModalSale.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {voidingId === voidModalSale.id ? 'Voiding Bill...' : 'Confirm Void Bill'}
+                </span>
+              </button>
             </div>
           </div>
         </div>
