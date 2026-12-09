@@ -8,18 +8,40 @@ type DocMap = Record<string, Record<string, unknown>>;
 
 const mockDocs: DocMap = {};
 
+function resolveSentinels(val: unknown): unknown {
+  if (val === null || val === undefined) return val;
+  if (Array.isArray(val)) return val.map(resolveSentinels);
+  if (typeof val === 'object') {
+    const ctorName = (val as { constructor?: { name?: string } }).constructor?.name;
+    if (ctorName === 'ServerTimestampTransform' || ctorName === 'FieldValue') {
+      return new Date();
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = resolveSentinels(v);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
 function createMockFirestore(docs: DocMap): Firestore {
-  const makeDocRef = (path: string) => ({
+  const makeDocRef = (docPath: string) => ({
+    path: docPath,
+    id: docPath.split('/').pop() ?? '',
     async get() {
-      const data = docs[path];
+      const data = docs[docPath];
       return {
         exists: Boolean(data),
-        id: path.split('/').pop() ?? '',
+        id: docPath.split('/').pop() ?? '',
+        ref: makeDocRef(docPath),
         data: () => (data ? { ...data } : undefined),
       };
     },
     collection(subName: string) {
-      return makeCollectionRef(`${path}/${subName}`);
+      return makeCollectionRef(`${docPath}/${subName}`);
     },
   });
 
@@ -32,6 +54,55 @@ function createMockFirestore(docs: DocMap): Firestore {
   return {
     collection(name: string) {
       return makeCollectionRef(name);
+    },
+    async runTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+      const stagedWrites: Array<
+        | { type: 'set'; path: string; data: Record<string, unknown>; merge?: boolean }
+        | { type: 'update'; path: string; data: Record<string, unknown> }
+        | { type: 'delete'; path: string }
+      > = [];
+
+      const tx = {
+        async get(target: { get: () => Promise<unknown> }) {
+          return target.get();
+        },
+        set(ref: { path: string }, data: Record<string, unknown>, opts?: { merge?: boolean }) {
+          stagedWrites.push({
+            type: 'set',
+            path: ref.path,
+            data: resolveSentinels(data) as Record<string, unknown>,
+            merge: opts?.merge,
+          });
+        },
+        update(ref: { path: string }, data: Record<string, unknown>) {
+          stagedWrites.push({
+            type: 'update',
+            path: ref.path,
+            data: resolveSentinels(data) as Record<string, unknown>,
+          });
+        },
+        delete(ref: { path: string }) {
+          stagedWrites.push({ type: 'delete', path: ref.path });
+        },
+      };
+
+      const result = await fn(tx);
+
+      for (const op of stagedWrites) {
+        if (op.type === 'delete') {
+          delete docs[op.path];
+        } else if (op.type === 'set') {
+          if (op.merge && docs[op.path]) {
+            docs[op.path] = { ...docs[op.path], ...op.data };
+          } else {
+            docs[op.path] = { ...op.data };
+          }
+        } else if (op.type === 'update') {
+          docs[op.path] = { ...(docs[op.path] ?? {}), ...op.data };
+        }
+      }
+
+      return result;
     },
   } as unknown as Firestore;
 }
@@ -228,6 +299,25 @@ function seedBaseFixtures() {
     active: true,
     waiterEmail: 'waiter2@bazaarflow.pk',
     canSettleBills: false,
+  };
+
+  mockDocs['walletTxnIndex/JC-261209010101-TEST'] = {
+    txnRef: 'JC-261209010101-TEST',
+    storeId: 'store_a',
+    provider: 'jazzcash',
+    environment: 'sandbox',
+  };
+  mockDocs['stores/store_a/walletTransactions/JC-261209010101-TEST'] = {
+    txnRef: 'JC-261209010101-TEST',
+    provider: 'jazzcash',
+    environment: 'sandbox',
+    mode: 'sandbox_simulated',
+    storeId: 'store_a',
+    storeName: 'Store A Restaurant',
+    amount: 500,
+    currency: 'PKR',
+    status: 'pending',
+    qrData: 'bazaarflow-pay://jazzcash?ref=JC-261209010101-TEST',
   };
 }
 

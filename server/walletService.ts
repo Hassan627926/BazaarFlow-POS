@@ -1,4 +1,11 @@
 import crypto from 'node:crypto';
+import {
+  FieldValue,
+  type DocumentReference,
+  type DocumentSnapshot,
+  type Firestore,
+} from 'firebase-admin/firestore';
+import { getAdminDb } from './firebaseAdmin.ts';
 
 export type WalletProvider = 'jazzcash' | 'easypaisa';
 export type WalletEnvironment = 'sandbox' | 'production';
@@ -26,10 +33,13 @@ export interface WalletInitiateInput {
   accountNumber?: string;
   payerMobile?: string;
   invoiceHint?: string;
+  saleId?: string;
+  createdByUid?: string;
 }
 
 export interface WalletInitiateResult {
   ok: boolean;
+  httpStatus?: number;
   provider: WalletProvider;
   environment: WalletEnvironment;
   mode: WalletGatewayMode;
@@ -40,6 +50,7 @@ export interface WalletInitiateResult {
   accountNumber: string;
   payerMobile?: string;
   paidAt?: string;
+  saleId?: string;
   message?: string;
   error?: string;
 }
@@ -57,6 +68,7 @@ export interface WalletVerifyInput {
 export interface WalletVerifyResult {
   ok: boolean;
   httpStatus?: number;
+  idempotent?: boolean;
   provider: WalletProvider;
   environment: WalletEnvironment;
   mode: WalletGatewayMode;
@@ -64,26 +76,19 @@ export interface WalletVerifyResult {
   status: WalletPaymentStatus;
   payerMobile?: string;
   paidAt?: string;
+  saleId?: string;
   message?: string;
   error?: string;
 }
 
-interface WalletSessionRecord {
-  txnRef: string;
-  provider: WalletProvider;
-  environment: WalletEnvironment;
-  mode: WalletGatewayMode;
-  storeId: string;
-  storeName: string;
-  amount: number;
-  currency: string;
-  tillOrStoreId: string;
-  accountNumber: string;
-  payerMobile?: string;
-  status: WalletPaymentStatus;
-  qrData: string;
-  createdAt: string;
-  paidAt?: string;
+export interface WalletCallbackResult {
+  httpStatus: number;
+  ok: boolean;
+  idempotent?: boolean;
+  txnRef?: string;
+  status?: WalletPaymentStatus;
+  saleId?: string;
+  error?: string;
 }
 
 const DEFAULT_ALLOWED_WALLET_HOSTS = [
@@ -94,17 +99,13 @@ const DEFAULT_ALLOWED_WALLET_HOSTS = [
   'easypay.easypaisa.com.pk',
 ];
 
-const MAX_WALLET_SESSIONS = 500;
-const walletSessions = new Map<string, WalletSessionRecord>();
-
-function saveSession(record: WalletSessionRecord): void {
-  if (walletSessions.size >= MAX_WALLET_SESSIONS && !walletSessions.has(record.txnRef)) {
-    const oldestKey = walletSessions.keys().next().value;
-    if (oldestKey) {
-      walletSessions.delete(oldestKey);
-    }
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  if (rec.code === 7 || rec.code === 'PERMISSION_DENIED' || rec.code === 'permission-denied') {
+    return true;
   }
-  walletSessions.set(record.txnRef, record);
+  return typeof rec.message === 'string' && /PERMISSION_DENIED/i.test(rec.message);
 }
 
 function isPrivateOrBlockedHostname(hostname: string): boolean {
@@ -329,8 +330,126 @@ function buildMerchantQrPayload(params: {
   return `bazaarflow-pay://${params.provider}?${query.toString()}`;
 }
 
+function parseCallbackAmountPkr(payload: Record<string, unknown>): {
+  valid: boolean;
+  amountPkr?: number;
+  rawLabel: string;
+} {
+  if (
+    payload.pp_Amount !== undefined &&
+    payload.pp_Amount !== null &&
+    String(payload.pp_Amount).trim() !== ''
+  ) {
+    const rawStr = String(payload.pp_Amount).trim();
+    const paisa = Number(rawStr);
+    if (!Number.isFinite(paisa) || paisa <= 0) {
+      return { valid: false, rawLabel: rawStr };
+    }
+    return {
+      valid: true,
+      amountPkr: Number((paisa / 100).toFixed(2)),
+      rawLabel: `${rawStr} paisa`,
+    };
+  }
+
+  const rawPkr = payload.transactionAmount ?? payload.amount;
+  if (rawPkr !== undefined && rawPkr !== null && String(rawPkr).trim() !== '') {
+    const rawStr = String(rawPkr).trim();
+    const pkr = Number(rawStr);
+    if (!Number.isFinite(pkr) || pkr <= 0) {
+      return { valid: false, rawLabel: rawStr };
+    }
+    return {
+      valid: true,
+      amountPkr: Number(pkr.toFixed(2)),
+      rawLabel: `${rawStr} PKR`,
+    };
+  }
+
+  return { valid: false, rawLabel: 'missing' };
+}
+
+async function persistWalletSessionToFirestore(params: {
+  db: Firestore;
+  txnRef: string;
+  provider: WalletProvider;
+  environment: WalletEnvironment;
+  mode: WalletGatewayMode;
+  storeId: string;
+  storeName: string;
+  saleId?: string;
+  amount: number;
+  currency: string;
+  tillOrStoreId: string;
+  accountNumber: string;
+  payerMobile?: string;
+  invoiceHint?: string;
+  status: WalletPaymentStatus;
+  qrData: string;
+  createdByUid?: string;
+  paidAt?: string;
+}): Promise<void> {
+  const { db } = params;
+  const storeRef = db.collection('stores').doc(params.storeId);
+  const txnDocRef = storeRef.collection('walletTransactions').doc(params.txnRef);
+  const indexDocRef = db.collection('walletTxnIndex').doc(params.txnRef);
+  const saleRef = params.saleId ? storeRef.collection('sales').doc(params.saleId) : null;
+
+  await db.runTransaction(async (tx) => {
+    let saleSnap: DocumentSnapshot | null = null;
+    if (saleRef && params.status === 'paid') {
+      saleSnap = await tx.get(saleRef);
+    }
+
+    const txnRecord: Record<string, unknown> = {
+      txnRef: params.txnRef,
+      provider: params.provider,
+      environment: params.environment,
+      mode: params.mode,
+      storeId: params.storeId,
+      storeName: params.storeName.slice(0, 80),
+      ...(params.saleId ? { saleId: params.saleId } : {}),
+      amount: Number(params.amount.toFixed(2)),
+      currency: (params.currency || 'PKR').slice(0, 10),
+      tillOrStoreId: params.tillOrStoreId.slice(0, 40),
+      accountNumber: params.accountNumber.slice(0, 32),
+      ...(params.payerMobile ? { payerMobile: params.payerMobile.slice(0, 24) } : {}),
+      ...(params.invoiceHint ? { invoiceHint: params.invoiceHint.slice(0, 40) } : {}),
+      status: params.status,
+      qrData: params.qrData.slice(0, 512),
+      ...(params.createdByUid ? { createdByUid: params.createdByUid } : {}),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+      ...(params.paidAt ? { paidAt: params.paidAt } : {}),
+    };
+
+    const indexRecord: Record<string, unknown> = {
+      txnRef: params.txnRef,
+      storeId: params.storeId,
+      provider: params.provider,
+      environment: params.environment,
+      createdAt: FieldValue.serverTimestamp(),
+    };
+
+    tx.set(txnDocRef, txnRecord);
+    tx.set(indexDocRef, indexRecord);
+
+    if (saleRef && saleSnap?.exists && params.status === 'paid') {
+      tx.update(saleRef, {
+        digitalProvider: params.provider,
+        digitalTxnRef: params.txnRef,
+        digitalPaymentStatus: 'paid',
+        ...(params.paidAt ? { digitalPaidAt: params.paidAt } : {}),
+        ...(params.payerMobile ? { digitalPayerMobile: params.payerMobile.slice(0, 24) } : {}),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+  });
+}
+
 export async function initiateWalletPayment(
-  input: WalletInitiateInput
+  input: WalletInitiateInput,
+  dbOverride?: Firestore
 ): Promise<WalletInitiateResult> {
   const txnRef = generateTxnRef(input.provider);
   const tillOrStoreId = (input.tillOrStoreId || '').trim().slice(0, 40);
@@ -342,6 +461,7 @@ export async function initiateWalletPayment(
   if (cfg.rawUrl && urlCheck && !urlCheck.ok) {
     return {
       ok: false,
+      httpStatus: 400,
       provider: input.provider,
       environment: input.environment,
       mode: 'live_gateway',
@@ -351,6 +471,25 @@ export async function initiateWalletPayment(
       tillOrStoreId,
       accountNumber,
       error: urlCheck.error,
+    };
+  }
+
+  let db: Firestore;
+  try {
+    db = dbOverride ?? getAdminDb();
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 503,
+      provider: input.provider,
+      environment: input.environment,
+      mode: input.environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual',
+      txnRef,
+      status: 'failed',
+      qrData: '',
+      tillOrStoreId,
+      accountNumber,
+      error: 'Server database is temporarily unavailable.',
     };
   }
 
@@ -420,6 +559,7 @@ export async function initiateWalletPayment(
       if (!resp.ok) {
         return {
           ok: false,
+          httpStatus: 502,
           provider: input.provider,
           environment: input.environment,
           mode: 'live_gateway',
@@ -449,44 +589,66 @@ export async function initiateWalletPayment(
         parsed.status === 'paid';
       const paidAt = immediatePaid ? new Date().toISOString() : undefined;
       const status: WalletPaymentStatus = immediatePaid ? 'paid' : 'pending';
+      const resolvedTillId = tillOrStoreId || cfg.merchantOrStoreId;
 
-      saveSession({
+      await persistWalletSessionToFirestore({
+        db,
         txnRef,
         provider: input.provider,
         environment: input.environment,
         mode: 'live_gateway',
         storeId: input.storeId,
         storeName: input.storeName,
+        saleId: input.saleId,
         amount: input.amount,
         currency: input.currency,
-        tillOrStoreId: tillOrStoreId || cfg.merchantOrStoreId,
+        tillOrStoreId: resolvedTillId,
         accountNumber,
         payerMobile: payerMobile || undefined,
+        invoiceHint: input.invoiceHint || undefined,
         status,
         qrData: remoteQr,
-        createdAt: new Date().toISOString(),
+        createdByUid: input.createdByUid,
         paidAt,
       });
 
       return {
         ok: true,
+        httpStatus: 200,
         provider: input.provider,
         environment: input.environment,
         mode: 'live_gateway',
         txnRef,
         status,
         qrData: remoteQr,
-        tillOrStoreId: tillOrStoreId || cfg.merchantOrStoreId,
+        tillOrStoreId: resolvedTillId,
         accountNumber,
         payerMobile: payerMobile || undefined,
         paidAt,
+        ...(input.saleId ? { saleId: input.saleId } : {}),
         message: immediatePaid
           ? 'Payment confirmed by wallet gateway.'
           : 'Payment request sent to gateway. Waiting for customer approval.',
       };
     } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        return {
+          ok: false,
+          httpStatus: 503,
+          provider: input.provider,
+          environment: input.environment,
+          mode: 'live_gateway',
+          txnRef,
+          status: 'failed',
+          qrData: fallbackQr,
+          tillOrStoreId: tillOrStoreId || cfg.merchantOrStoreId,
+          accountNumber,
+          error: 'Server database write authorization is missing IAM access (roles/datastore.user).',
+        };
+      }
       return {
         ok: false,
+        httpStatus: 502,
         provider: input.provider,
         environment: input.environment,
         mode: 'live_gateway',
@@ -504,129 +666,41 @@ export async function initiateWalletPayment(
   const mode: WalletGatewayMode =
     input.environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual';
 
-  saveSession({
-    txnRef,
-    provider: input.provider,
-    environment: input.environment,
-    mode,
-    storeId: input.storeId,
-    storeName: input.storeName,
-    amount: input.amount,
-    currency: input.currency,
-    tillOrStoreId,
-    accountNumber,
-    payerMobile: payerMobile || undefined,
-    status: 'pending',
-    qrData: fallbackQr,
-    createdAt: new Date().toISOString(),
-  });
-
-  return {
-    ok: true,
-    provider: input.provider,
-    environment: input.environment,
-    mode,
-    txnRef,
-    status: 'pending',
-    qrData: fallbackQr,
-    tillOrStoreId,
-    accountNumber,
-    payerMobile: payerMobile || undefined,
-    message:
-      mode === 'sandbox_simulated'
-        ? 'Sandbox QR & transaction reference generated. Use Simulate Paid to test completion.'
-        : 'Counter Till QR ready. Ask customer to pay and confirm SMS/App receipt.',
-  };
-}
-
-export function verifyWalletPayment(input: WalletVerifyInput): WalletVerifyResult {
-  const existing = walletSessions.get(input.txnRef);
-  const fallbackMode: WalletGatewayMode =
-    input.environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual';
-
-  // Return uniform 403 whether txnRef is missing or belongs to another store (prevents txnRef enumeration)
-  if (!existing || existing.storeId !== input.storeId) {
-    return {
-      ok: false,
-      httpStatus: 403,
+  try {
+    await persistWalletSessionToFirestore({
+      db,
+      txnRef,
       provider: input.provider,
       environment: input.environment,
-      mode: fallbackMode,
-      txnRef: input.txnRef,
+      mode,
+      storeId: input.storeId,
+      storeName: input.storeName,
+      saleId: input.saleId,
+      amount: input.amount,
+      currency: input.currency,
+      tillOrStoreId,
+      accountNumber,
+      payerMobile: payerMobile || undefined,
+      invoiceHint: input.invoiceHint || undefined,
       status: 'pending',
-      error: 'You are not authorized to access or verify this wallet transaction.',
-    };
-  }
-
-  if (existing.provider !== input.provider) {
+      qrData: fallbackQr,
+      createdByUid: input.createdByUid,
+    });
+  } catch (err) {
     return {
       ok: false,
-      httpStatus: 400,
-      provider: input.provider,
-      environment: input.environment,
-      mode: existing.mode,
-      txnRef: input.txnRef,
-      status: existing.status,
-      error: 'Payment provider does not match this transaction reference.',
-    };
-  }
-
-  const mode: WalletGatewayMode = existing.mode ?? fallbackMode;
-
-  if (
-    (input.action === 'simulate_paid' || input.action === 'simulate_failed') &&
-    input.environment !== 'sandbox'
-  ) {
-    return {
-      ok: false,
-      httpStatus: 400,
+      httpStatus: 503,
       provider: input.provider,
       environment: input.environment,
       mode,
-      txnRef: input.txnRef,
-      status: existing.status,
-      error: 'Sandbox simulation actions are not permitted in Production mode.',
-    };
-  }
-
-  if (input.action === 'simulate_paid' || input.action === 'confirm_manual') {
-    const paidAt = new Date().toISOString();
-    const payerMobile =
-      (input.payerMobile || existing.payerMobile || '').trim().slice(0, 24) || undefined;
-    existing.status = 'paid';
-    existing.paidAt = paidAt;
-    if (payerMobile) existing.payerMobile = payerMobile;
-    saveSession(existing);
-
-    return {
-      ok: true,
-      httpStatus: 200,
-      provider: input.provider,
-      environment: input.environment,
-      mode,
-      txnRef: input.txnRef,
-      status: 'paid',
-      payerMobile,
-      paidAt,
-      message:
-        input.action === 'simulate_paid'
-          ? 'Sandbox wallet payment marked as PAID.'
-          : 'Counter SMS / App payment confirmed.',
-    };
-  }
-
-  if (input.action === 'simulate_failed') {
-    existing.status = 'failed';
-    saveSession(existing);
-    return {
-      ok: true,
-      httpStatus: 200,
-      provider: input.provider,
-      environment: input.environment,
-      mode,
-      txnRef: input.txnRef,
+      txnRef,
       status: 'failed',
-      message: 'Sandbox payment marked as FAILED.',
+      qrData: '',
+      tillOrStoreId,
+      accountNumber,
+      error: isPermissionDeniedError(err)
+        ? 'Server database write authorization is missing IAM access (roles/datastore.user).'
+        : 'Failed to persist wallet transaction in Firestore.',
     };
   }
 
@@ -636,30 +710,301 @@ export function verifyWalletPayment(input: WalletVerifyInput): WalletVerifyResul
     provider: input.provider,
     environment: input.environment,
     mode,
-    txnRef: input.txnRef,
-    status: existing.status,
-    payerMobile: existing.payerMobile,
-    paidAt: existing.paidAt,
+    txnRef,
+    status: 'pending',
+    qrData: fallbackQr,
+    tillOrStoreId,
+    accountNumber,
+    payerMobile: payerMobile || undefined,
+    ...(input.saleId ? { saleId: input.saleId } : {}),
     message:
-      existing.status === 'paid'
-        ? 'Payment verified.'
-        : existing.status === 'failed'
-        ? 'Payment failed or declined.'
-        : 'Still waiting for customer payment confirmation.',
+      mode === 'sandbox_simulated'
+        ? 'Sandbox QR & transaction reference generated. Use Simulate Paid to test completion.'
+        : 'Counter Till QR ready. Ask customer to pay and confirm SMS/App receipt.',
   };
 }
 
-export function handleWalletCallback(params: {
-  provider: WalletProvider;
-  payload: Record<string, unknown>;
-  signatureHeader?: string;
-}): {
-  httpStatus: number;
-  ok: boolean;
-  txnRef?: string;
-  status?: WalletPaymentStatus;
-  error?: string;
-} {
+export async function verifyWalletPayment(
+  input: WalletVerifyInput,
+  dbOverride?: Firestore
+): Promise<WalletVerifyResult> {
+  const fallbackMode: WalletGatewayMode =
+    input.environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual';
+
+  let db: Firestore;
+  try {
+    db = dbOverride ?? getAdminDb();
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 503,
+      provider: input.provider,
+      environment: input.environment,
+      mode: fallbackMode,
+      txnRef: input.txnRef,
+      status: 'pending',
+      error: 'Server database is temporarily unavailable.',
+    };
+  }
+
+  const indexRef = db.collection('walletTxnIndex').doc(input.txnRef);
+  const storeRef = db.collection('stores').doc(input.storeId);
+  const txnDocRef = storeRef.collection('walletTransactions').doc(input.txnRef);
+
+  try {
+    return await db.runTransaction(async (tx) => {
+      const [indexSnap, txnSnap] = await Promise.all([tx.get(indexRef), tx.get(txnDocRef)]);
+      const indexData = indexSnap.exists
+        ? ((indexSnap.data() ?? {}) as Record<string, unknown>)
+        : null;
+      const txnData = txnSnap.exists
+        ? ((txnSnap.data() ?? {}) as Record<string, unknown>)
+        : null;
+
+      // Return uniform 403 whether txnRef is missing or belongs to another store (prevents txnRef enumeration)
+      if (
+        !indexData ||
+        indexData.storeId !== input.storeId ||
+        !txnData ||
+        txnData.storeId !== input.storeId
+      ) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          provider: input.provider,
+          environment: input.environment,
+          mode: fallbackMode,
+          txnRef: input.txnRef,
+          status: 'pending' as const,
+          error: 'You are not authorized to access or verify this wallet transaction.',
+        };
+      }
+
+      const storedMode =
+        txnData.mode === 'live_gateway' ||
+        txnData.mode === 'merchant_qr_manual' ||
+        txnData.mode === 'sandbox_simulated'
+          ? txnData.mode
+          : fallbackMode;
+      const storedStatus: WalletPaymentStatus =
+        txnData.status === 'paid' || txnData.status === 'failed' ? txnData.status : 'pending';
+      const storedEnv: WalletEnvironment =
+        txnData.environment === 'production' ? 'production' : 'sandbox';
+      const storedSaleId =
+        typeof txnData.saleId === 'string' && txnData.saleId.trim() ? txnData.saleId.trim() : undefined;
+      const storedMobile =
+        typeof txnData.payerMobile === 'string' && txnData.payerMobile.trim()
+          ? txnData.payerMobile.trim()
+          : undefined;
+      const storedPaidAt =
+        typeof txnData.paidAt === 'string' && txnData.paidAt.trim()
+          ? txnData.paidAt.trim()
+          : undefined;
+
+      if (txnData.provider !== input.provider) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          provider: input.provider,
+          environment: storedEnv,
+          mode: storedMode,
+          txnRef: input.txnRef,
+          status: storedStatus,
+          error: 'Payment provider does not match this transaction reference.',
+        };
+      }
+
+      // Hard block: NEVER allow simulate_paid / simulate_failed in production mode
+      if (
+        (input.action === 'simulate_paid' || input.action === 'simulate_failed') &&
+        (input.environment !== 'sandbox' || storedEnv !== 'sandbox')
+      ) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          provider: input.provider,
+          environment: storedEnv,
+          mode: storedMode,
+          txnRef: input.txnRef,
+          status: storedStatus,
+          error: 'Sandbox simulation actions are not permitted in Production mode.',
+        };
+      }
+
+      let saleRef: DocumentReference | null = null;
+      let saleSnap: DocumentSnapshot | null = null;
+      if (
+        storedSaleId &&
+        (input.action === 'simulate_paid' ||
+          input.action === 'confirm_manual' ||
+          input.action === 'simulate_failed')
+      ) {
+        saleRef = storeRef.collection('sales').doc(storedSaleId);
+        saleSnap = await tx.get(saleRef);
+      }
+
+      if (input.action === 'simulate_paid' || input.action === 'confirm_manual') {
+        // Idempotent if already paid
+        if (storedStatus === 'paid') {
+          return {
+            ok: true,
+            httpStatus: 200,
+            idempotent: true,
+            provider: input.provider,
+            environment: storedEnv,
+            mode: storedMode,
+            txnRef: input.txnRef,
+            status: 'paid' as const,
+            payerMobile: storedMobile,
+            paidAt: storedPaidAt,
+            ...(storedSaleId ? { saleId: storedSaleId } : {}),
+            message: 'Payment already confirmed.',
+          };
+        }
+
+        const paidAt = new Date().toISOString();
+        const payerMobile =
+          (input.payerMobile || storedMobile || '').trim().slice(0, 24) || undefined;
+
+        tx.update(txnDocRef, {
+          status: 'paid',
+          paidAt,
+          ...(payerMobile ? { payerMobile } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        if (saleRef && saleSnap?.exists) {
+          tx.update(saleRef, {
+            digitalProvider: input.provider,
+            digitalTxnRef: input.txnRef,
+            digitalPaymentStatus: 'paid',
+            digitalPaidAt: paidAt,
+            ...(payerMobile ? { digitalPayerMobile: payerMobile } : {}),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        return {
+          ok: true,
+          httpStatus: 200,
+          idempotent: false,
+          provider: input.provider,
+          environment: storedEnv,
+          mode: storedMode,
+          txnRef: input.txnRef,
+          status: 'paid' as const,
+          payerMobile,
+          paidAt,
+          ...(storedSaleId ? { saleId: storedSaleId } : {}),
+          message:
+            input.action === 'simulate_paid'
+              ? 'Sandbox wallet payment marked as PAID.'
+              : 'Counter SMS / App payment confirmed.',
+        };
+      }
+
+      if (input.action === 'simulate_failed') {
+        if (storedStatus === 'paid') {
+          return {
+            ok: false,
+            httpStatus: 409,
+            provider: input.provider,
+            environment: storedEnv,
+            mode: storedMode,
+            txnRef: input.txnRef,
+            status: 'paid' as const,
+            payerMobile: storedMobile,
+            paidAt: storedPaidAt,
+            error: 'Cannot mark an already paid transaction as failed.',
+          };
+        }
+        if (storedStatus === 'failed') {
+          return {
+            ok: true,
+            httpStatus: 200,
+            idempotent: true,
+            provider: input.provider,
+            environment: storedEnv,
+            mode: storedMode,
+            txnRef: input.txnRef,
+            status: 'failed' as const,
+            ...(storedSaleId ? { saleId: storedSaleId } : {}),
+            message: 'Sandbox payment already marked as FAILED.',
+          };
+        }
+
+        tx.update(txnDocRef, {
+          status: 'failed',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        if (saleRef && saleSnap?.exists) {
+          tx.update(saleRef, {
+            digitalProvider: input.provider,
+            digitalTxnRef: input.txnRef,
+            digitalPaymentStatus: 'failed',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        return {
+          ok: true,
+          httpStatus: 200,
+          idempotent: false,
+          provider: input.provider,
+          environment: storedEnv,
+          mode: storedMode,
+          txnRef: input.txnRef,
+          status: 'failed' as const,
+          ...(storedSaleId ? { saleId: storedSaleId } : {}),
+          message: 'Sandbox payment marked as FAILED.',
+        };
+      }
+
+      // action === 'check'
+      return {
+        ok: true,
+        httpStatus: 200,
+        provider: input.provider,
+        environment: storedEnv,
+        mode: storedMode,
+        txnRef: input.txnRef,
+        status: storedStatus,
+        payerMobile: storedMobile,
+        paidAt: storedPaidAt,
+        ...(storedSaleId ? { saleId: storedSaleId } : {}),
+        message:
+          storedStatus === 'paid'
+            ? 'Payment verified.'
+            : storedStatus === 'failed'
+            ? 'Payment failed or declined.'
+            : 'Still waiting for customer payment confirmation.',
+      };
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      httpStatus: 503,
+      provider: input.provider,
+      environment: input.environment,
+      mode: fallbackMode,
+      txnRef: input.txnRef,
+      status: 'pending',
+      error: isPermissionDeniedError(err)
+        ? 'Server database read/write authorization is missing IAM access (roles/datastore.user).'
+        : 'Unable to verify wallet transaction right now.',
+    };
+  }
+}
+
+export async function handleWalletCallback(
+  params: {
+    provider: WalletProvider;
+    payload: Record<string, unknown>;
+    signatureHeader?: string;
+  },
+  dbOverride?: Firestore
+): Promise<WalletCallbackResult> {
   const secret =
     params.provider === 'jazzcash'
       ? (process.env.JAZZCASH_INTEGRITY_SALT || '').trim()
@@ -708,19 +1053,170 @@ export function handleWalletCallback(params: {
     params.payload.responseCode === '0000' ||
     params.payload.status === 'paid';
   const nextStatus: WalletPaymentStatus = paid ? 'paid' : 'failed';
-  const paidAt = paid ? new Date().toISOString() : undefined;
+  const rawGatewayCode = String(
+    params.payload.pp_ResponseCode ||
+      params.payload.responseCode ||
+      params.payload.status ||
+      nextStatus
+  )
+    .trim()
+    .slice(0, 40);
+  const callbackMobile = String(
+    params.payload.pp_MobileNumber ||
+      params.payload.mobileAccountNo ||
+      params.payload.payerMobile ||
+      ''
+  )
+    .trim()
+    .slice(0, 24);
+  const parsedAmount = parseCallbackAmountPkr(params.payload);
 
-  const existing = walletSessions.get(txnRef);
-  if (existing) {
-    existing.status = nextStatus;
-    if (paidAt) existing.paidAt = paidAt;
-    saveSession(existing);
+  let db: Firestore;
+  try {
+    db = dbOverride ?? getAdminDb();
+  } catch {
+    return {
+      httpStatus: 503,
+      ok: false,
+      txnRef,
+      error: 'Server database is temporarily unavailable.',
+    };
   }
 
-  return {
-    httpStatus: 200,
-    ok: true,
-    txnRef,
-    status: nextStatus,
-  };
+  try {
+    return await db.runTransaction(async (tx) => {
+      // Phase 1: Reads
+      const indexSnap = await tx.get(db.collection('walletTxnIndex').doc(txnRef));
+      if (!indexSnap.exists) {
+        return {
+          httpStatus: 404,
+          ok: false,
+          txnRef,
+          error: 'Wallet transaction reference not found.',
+        };
+      }
+
+      const indexData = (indexSnap.data() ?? {}) as Record<string, unknown>;
+      const storeId = typeof indexData.storeId === 'string' ? indexData.storeId.trim() : '';
+      if (!storeId) {
+        return {
+          httpStatus: 404,
+          ok: false,
+          txnRef,
+          error: 'Wallet transaction store mapping is missing.',
+        };
+      }
+
+      const storeRef = db.collection('stores').doc(storeId);
+      const txnDocRef = storeRef.collection('walletTransactions').doc(txnRef);
+      const txnSnap = await tx.get(txnDocRef);
+      if (!txnSnap.exists) {
+        return {
+          httpStatus: 404,
+          ok: false,
+          txnRef,
+          error: 'Wallet transaction record not found.',
+        };
+      }
+
+      const txnData = (txnSnap.data() ?? {}) as Record<string, unknown>;
+      if (txnData.provider !== params.provider) {
+        return {
+          httpStatus: 400,
+          ok: false,
+          txnRef,
+          error: 'Callback provider does not match stored transaction provider.',
+        };
+      }
+
+      const storedSaleId =
+        typeof txnData.saleId === 'string' && txnData.saleId.trim()
+          ? txnData.saleId.trim()
+          : undefined;
+      const saleRef = storedSaleId ? storeRef.collection('sales').doc(storedSaleId) : null;
+      const saleSnap = saleRef ? await tx.get(saleRef) : null;
+
+      // Verify callback amount matches stored txn.amount (reject tampered amounts with 400 + audit flag)
+      const expectedAmount = Number(txnData.amount);
+      if (
+        !parsedAmount.valid ||
+        parsedAmount.amountPkr === undefined ||
+        !Number.isFinite(expectedAmount) ||
+        Math.abs(parsedAmount.amountPkr - expectedAmount) > 0.01
+      ) {
+        const mismatchDetails = `Expected ${
+          Number.isFinite(expectedAmount) ? expectedAmount.toFixed(2) : 'unknown'
+        } ${String(txnData.currency || 'PKR')}, callback sent ${parsedAmount.rawLabel}`.slice(
+          0,
+          200
+        );
+        tx.update(txnDocRef, {
+          amountMismatchWarning: true,
+          mismatchDetails,
+          lastGatewayCode: rawGatewayCode,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return {
+          httpStatus: 400,
+          ok: false,
+          txnRef,
+          error: 'Callback amount does not match expected transaction amount.',
+        };
+      }
+
+      const existingStatus: WalletPaymentStatus =
+        txnData.status === 'paid' || txnData.status === 'failed' ? txnData.status : 'pending';
+
+      // Duplicate / already finalized callback -> strict idempotent no-op 200
+      if (existingStatus === 'paid' || existingStatus === nextStatus) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          idempotent: true,
+          txnRef,
+          status: existingStatus,
+          ...(storedSaleId ? { saleId: storedSaleId } : {}),
+        };
+      }
+
+      const paidAt = paid ? new Date().toISOString() : undefined;
+
+      tx.update(txnDocRef, {
+        status: nextStatus,
+        ...(paidAt ? { paidAt } : {}),
+        ...(callbackMobile ? { payerMobile: callbackMobile } : {}),
+        lastGatewayCode: rawGatewayCode,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      if (saleRef && saleSnap?.exists) {
+        tx.update(saleRef, {
+          digitalProvider: params.provider,
+          digitalTxnRef: txnRef,
+          digitalPaymentStatus: nextStatus,
+          ...(paidAt ? { digitalPaidAt: paidAt } : {}),
+          ...(callbackMobile ? { digitalPayerMobile: callbackMobile } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      return {
+        httpStatus: 200,
+        ok: true,
+        idempotent: false,
+        txnRef,
+        status: nextStatus,
+        ...(storedSaleId ? { saleId: storedSaleId } : {}),
+      };
+    });
+  } catch (err) {
+    return {
+      httpStatus: 503,
+      ok: false,
+      txnRef,
+      error: isPermissionDeniedError(err)
+        ? 'Server database write authorization is missing IAM access (roles/datastore.user).'
+        : 'Failed to process wallet webhook callback.',
+    };
+  }
 }

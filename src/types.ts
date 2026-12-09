@@ -16,6 +16,32 @@ export type FbrSyncStatus = 'not_required' | 'pending' | 'verified' | 'failed';
 export type DigitalWalletProvider = 'jazzcash' | 'easypaisa' | 'bank_qr';
 export type WalletEnvironment = 'sandbox' | 'production';
 export type DigitalPaymentStatus = 'pending' | 'paid' | 'failed';
+export type WalletGatewayMode = 'sandbox_simulated' | 'merchant_qr_manual' | 'live_gateway';
+
+export interface WalletTransaction {
+  txnRef: string;
+  provider: 'jazzcash' | 'easypaisa';
+  environment: WalletEnvironment;
+  mode: WalletGatewayMode;
+  storeId: string;
+  storeName: string;
+  saleId?: string;
+  amount: number;
+  currency: string;
+  tillOrStoreId: string;
+  accountNumber: string;
+  payerMobile?: string;
+  invoiceHint?: string;
+  status: DigitalPaymentStatus;
+  qrData: string;
+  createdByUid?: string;
+  amountMismatchWarning?: boolean;
+  mismatchDetails?: string;
+  lastGatewayCode?: string;
+  createdAt?: Timestamp | string | null;
+  updatedAt?: Timestamp | string | null;
+  paidAt?: Timestamp | string | null;
+}
 
 export type PlanTier =
   | 'trial'

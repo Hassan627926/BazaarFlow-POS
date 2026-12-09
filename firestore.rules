@@ -1966,6 +1966,27 @@ service cloud.firestore {
       match /counters/{dateKey} {
         allow read, write: if false;
       }
+
+      // ── /stores/{storeId}/walletTransactions/{txnRef} ──────────────────────
+      // Persistent digital wallet payment sessions (strictly server-written via Admin SDK)
+      match /walletTransactions/{txnRef} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(txnRef) && (
+            isStoreOwner(storeId) ||
+            isActiveCounterStaff(storeId) ||
+            isActiveWaiter(storeId)
+          );
+
+        allow list: if false;
+        allow write: if false;
+      }
+    }
+
+    // ── /walletTxnIndex/{txnRef} ──────────────────────────────────────────────
+    // Global server-only lookup index mapping txnRef -> storeId for gateway webhooks
+    match /walletTxnIndex/{txnRef} {
+      allow read, write: if false;
     }
   }
 }

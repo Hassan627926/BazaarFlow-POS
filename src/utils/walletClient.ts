@@ -4,6 +4,7 @@ import type {
   DigitalWalletProvider,
   StoreConfig,
   WalletEnvironment,
+  WalletGatewayMode,
 } from '../types';
 
 export type WalletGatewayProvider = 'jazzcash' | 'easypaisa';
@@ -11,7 +12,7 @@ export type WalletGatewayProvider = 'jazzcash' | 'easypaisa';
 export interface WalletTestConnectionResponse {
   ok: boolean;
   environment?: WalletEnvironment;
-  mode?: 'sandbox_simulated' | 'merchant_qr_manual' | 'live_gateway';
+  mode?: WalletGatewayMode;
   message?: string;
   error?: string;
 }
@@ -20,7 +21,7 @@ export interface WalletInitiateResponse {
   ok: boolean;
   provider: WalletGatewayProvider;
   environment: WalletEnvironment;
-  mode: 'sandbox_simulated' | 'merchant_qr_manual' | 'live_gateway';
+  mode: WalletGatewayMode;
   txnRef: string;
   status: DigitalPaymentStatus;
   qrData: string;
@@ -28,19 +29,22 @@ export interface WalletInitiateResponse {
   accountNumber: string;
   payerMobile?: string;
   paidAt?: string;
+  saleId?: string;
   message?: string;
   error?: string;
 }
 
 export interface WalletVerifyResponse {
   ok: boolean;
+  idempotent?: boolean;
   provider: WalletGatewayProvider;
   environment: WalletEnvironment;
-  mode: 'sandbox_simulated' | 'merchant_qr_manual' | 'live_gateway';
+  mode: WalletGatewayMode;
   txnRef: string;
   status: DigitalPaymentStatus;
   payerMobile?: string;
   paidAt?: string;
+  saleId?: string;
   message?: string;
   error?: string;
 }
@@ -108,6 +112,7 @@ export async function initiateDigitalPayment(params: {
   amount: number;
   payerMobile?: string;
   invoiceHint?: string;
+  saleId?: string;
 }): Promise<WalletInitiateResponse> {
   const headers = await getBearerHeaders();
   const environment = getStoreWalletEnvironment(params.store);
@@ -134,6 +139,7 @@ export async function initiateDigitalPayment(params: {
       accountNumber,
       payerMobile: (params.payerMobile ?? '').trim(),
       invoiceHint: params.invoiceHint ?? '',
+      ...(params.saleId ? { saleId: params.saleId } : {}),
     }),
   });
   return (await res.json()) as WalletInitiateResponse;

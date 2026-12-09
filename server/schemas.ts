@@ -134,6 +134,7 @@ export const WalletInitiateSchema = z.object({
   accountNumber: z.string().trim().max(32).optional().default(''),
   payerMobile: z.string().trim().max(24).optional().default(''),
   invoiceHint: z.string().trim().max(40).optional().default(''),
+  saleId: IdSchema.optional(),
 });
 
 export const WalletVerifySchema = z.object({

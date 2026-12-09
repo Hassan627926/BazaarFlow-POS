@@ -929,6 +929,61 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["storeId", "dateKey", "lastToken", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Server-persisted JazzCash or Easypaisa payment session and webhook audit state.",
+      "type": "object",
+      "properties": {
+        "txnRef": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["jazzcash", "easypaisa"] },
+        "environment": { "type": "string", "enum": ["sandbox", "production"] },
+        "mode": { "type": "string", "enum": ["sandbox_simulated", "merchant_qr_manual", "live_gateway"] },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 80 },
+        "saleId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "tillOrStoreId": { "type": "string", "maxLength": 40 },
+        "accountNumber": { "type": "string", "maxLength": 32 },
+        "payerMobile": { "type": "string", "maxLength": 24 },
+        "invoiceHint": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "paid", "failed"] },
+        "qrData": { "type": "string", "maxLength": 512 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "amountMismatchWarning": { "type": "boolean" },
+        "mismatchDetails": { "type": "string", "maxLength": 200 },
+        "lastGatewayCode": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "paidAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "txnRef",
+        "provider",
+        "environment",
+        "mode",
+        "storeId",
+        "amount",
+        "currency",
+        "status",
+        "qrData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WalletTxnIndex": {
+      "title": "WalletTxnIndex",
+      "description": "Server-only lookup index mapping wallet txnRef to storeId for gateway webhooks.",
+      "type": "object",
+      "properties": {
+        "txnRef": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["jazzcash", "easypaisa"] },
+        "environment": { "type": "string", "enum": ["sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["txnRef", "storeId", "provider", "environment", "createdAt"]
     }
   },
   "firestore": {
@@ -1011,6 +1066,14 @@
     "/stores/{storeId}/counters/{dateKey}": {
       "schema": { "$ref": "#/entities/DailyCounter" },
       "description": "Server-managed atomic daily token counter documents (Admin SDK only; direct client read/write blocked)."
+    },
+    "/stores/{storeId}/walletTransactions/{txnRef}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Server-persisted digital wallet transaction sessions synced to DigitalWalletModal via real-time get."
+    },
+    "/walletTxnIndex/{txnRef}": {
+      "schema": { "$ref": "#/entities/WalletTxnIndex" },
+      "description": "Global server-only lookup index for gateway webhooks (direct client read/write blocked)."
     }
   }
 }

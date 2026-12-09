@@ -345,9 +345,11 @@ export function createApiRouter(): Router {
         accountNumber: payload.accountNumber,
         payerMobile: payload.payerMobile,
         invoiceHint: payload.invoiceHint,
+        saleId: payload.saleId,
+        createdByUid: req.auth?.uid,
       });
 
-      res.status(result.ok ? 200 : 502).json(result);
+      res.status(result.httpStatus ?? (result.ok ? 200 : 502)).json(result);
     }
   );
 
@@ -378,7 +380,7 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const result = verifyWalletPayment({
+      const result = await verifyWalletPayment({
         storeId: payload.storeId,
         provider: payload.provider,
         environment: payload.environment,
@@ -397,7 +399,7 @@ export function createApiRouter(): Router {
   router.post(
     '/payments/callback/:provider',
     webhookCallbackLimiter,
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       const provider = asWalletProvider(req.params.provider);
       if (!provider) {
         res.status(404).json({ ok: false, error: 'Unknown payment provider.' });
@@ -411,7 +413,7 @@ export function createApiRouter(): Router {
       }
 
       const sigHeader = req.header('x-wallet-signature') || req.header('x-signature') || '';
-      const outcome = handleWalletCallback({
+      const outcome = await handleWalletCallback({
         provider,
         payload: body,
         signatureHeader: sigHeader,
@@ -419,9 +421,11 @@ export function createApiRouter(): Router {
 
       res.status(outcome.httpStatus).json({
         ok: outcome.ok,
-        txnRef: outcome.txnRef,
-        status: outcome.status,
-        error: outcome.error,
+        ...(outcome.idempotent !== undefined ? { idempotent: outcome.idempotent } : {}),
+        ...(outcome.txnRef ? { txnRef: outcome.txnRef } : {}),
+        ...(outcome.status ? { status: outcome.status } : {}),
+        ...(outcome.saleId ? { saleId: outcome.saleId } : {}),
+        ...(outcome.error ? { error: outcome.error } : {}),
       });
     }
   );

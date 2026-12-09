@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
   CheckCircle2,
   Loader2,
@@ -9,6 +10,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { db } from '../firebase';
 import type { DigitalPaymentStatus, StoreConfig } from '../types';
 import { generateQrDataUrl } from '../utils/fbrClient';
 import { useBackHandler } from '../hooks/useBackNavigation';
@@ -37,6 +39,7 @@ interface DigitalWalletModalProps {
   amount: number;
   initialMobile?: string;
   invoiceHint?: string;
+  saleId?: string;
   onClose: () => void;
   onConfirmed: (result: ConfirmedDigitalPayment) => void;
 }
@@ -48,6 +51,7 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
   amount,
   initialMobile = '',
   invoiceHint = '',
+  saleId,
   onClose,
   onConfirmed,
 }) => {
@@ -59,6 +63,18 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const confirmedTxnRef = useRef<string | null>(null);
+  const onConfirmedRef = useRef(onConfirmed);
+  const payerMobileRef = useRef(payerMobile);
+
+  useEffect(() => {
+    onConfirmedRef.current = onConfirmed;
+  }, [onConfirmed]);
+
+  useEffect(() => {
+    payerMobileRef.current = payerMobile;
+  }, [payerMobile]);
 
   useBackHandler(open, onClose, 92);
 
@@ -73,11 +89,18 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
       ? (store.jazzcashAccountNumber ?? '').trim()
       : (store.easypaisaAccountNumber ?? '').trim();
 
+  const emitConfirmedOnce = (payload: ConfirmedDigitalPayment) => {
+    if (confirmedTxnRef.current === payload.txnRef) return;
+    confirmedTxnRef.current = payload.txnRef;
+    onConfirmedRef.current(payload);
+  };
+
   const runInitiate = async (mobileOverride?: string) => {
     setInitiating(true);
     setError(null);
     setMessage(null);
     setStatus('pending');
+    confirmedTxnRef.current = null;
     try {
       const res = await initiateDigitalPayment({
         store,
@@ -85,6 +108,7 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
         amount,
         payerMobile: mobileOverride ?? payerMobile,
         invoiceHint,
+        saleId,
       });
       if (!res.ok) {
         setError(res.error || `Unable to initiate ${providerLabel} payment.`);
@@ -102,7 +126,7 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
         setQrDataUrl('');
       }
       if (res.status === 'paid') {
-        onConfirmed({
+        emitConfirmedOnce({
           provider,
           txnRef: res.txnRef,
           status: 'paid',
@@ -128,12 +152,59 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
       setError(null);
       setMessage(null);
       setStatus('pending');
+      confirmedTxnRef.current = null;
       return;
     }
     setPayerMobile(initialMobile);
     void runInitiate(initialMobile);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, provider, amount]);
+
+  // Real-time Firestore listener so gateway webhook callbacks auto-confirm the modal without polling spam
+  useEffect(() => {
+    if (!open || !session?.txnRef) return;
+    const txnRef = session.txnRef;
+    const txnDocRef = doc(db, 'stores', store.id, 'walletTransactions', txnRef);
+    const unsub = onSnapshot(
+      txnDocRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as {
+          status?: DigitalPaymentStatus;
+          payerMobile?: string;
+          paidAt?: string;
+          amountMismatchWarning?: boolean;
+          mismatchDetails?: string;
+        };
+        if (data.amountMismatchWarning) {
+          setError(
+            data.mismatchDetails
+              ? `Payment amount mismatch detected: ${data.mismatchDetails}`
+              : 'Gateway callback reported an amount mismatch. Please verify payment manually.'
+          );
+        }
+        if (data.status === 'paid') {
+          setStatus('paid');
+          setMessage('Payment confirmed via live wallet notification.');
+          emitConfirmedOnce({
+            provider,
+            txnRef,
+            status: 'paid',
+            payerMobile: data.payerMobile || payerMobileRef.current.trim() || undefined,
+            paidAt: data.paidAt || new Date().toISOString(),
+          });
+        } else if (data.status === 'failed') {
+          setStatus('failed');
+          setMessage('Customer wallet payment failed or was declined.');
+        }
+      },
+      () => {
+        // Fallback manual check & confirm controls remain available if listener disconnects
+      }
+    );
+
+    return () => unsub();
+  }, [open, store.id, session?.txnRef, provider]);
 
   if (!open) return null;
 
@@ -159,7 +230,7 @@ export const DigitalWalletModal: React.FC<DigitalWalletModalProps> = ({
       setStatus(res.status);
       setMessage(res.message || null);
       if (res.status === 'paid') {
-        onConfirmed({
+        emitConfirmedOnce({
           provider,
           txnRef: res.txnRef,
           status: 'paid',
