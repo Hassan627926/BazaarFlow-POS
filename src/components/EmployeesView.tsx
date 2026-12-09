@@ -25,6 +25,7 @@ import {
 import {
   collection,
   doc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -159,7 +160,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       setWaiterMemberUidSet(new Set());
       return;
     }
-    const q = query(collection(db, 'waiterAccess'), where('ownerId', '==', ownerId));
+    const q = query(collection(db, 'waiterAccess'), where('ownerId', '==', ownerId), limit(150));
     const unsubAccess = onSnapshot(
       q,
       (snap) => {
@@ -179,7 +180,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
     const membersQuery = query(
       collection(db, 'stores', store.id, 'waiterMembers'),
-      where('ownerId', '==', ownerId)
+      where('ownerId', '==', ownerId),
+      limit(150)
     );
     const unsubMembers = onSnapshot(
       membersQuery,
@@ -206,7 +208,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       setCounterMemberUidSet(new Set());
       return;
     }
-    const q = query(collection(db, 'counterAccess'), where('ownerId', '==', ownerId));
+    const q = query(collection(db, 'counterAccess'), where('ownerId', '==', ownerId), limit(150));
     const unsubAccess = onSnapshot(
       q,
       (snap) => {
@@ -226,7 +228,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
 
     const membersQuery = query(
       collection(db, 'stores', store.id, 'counterMembers'),
-      where('ownerId', '==', ownerId)
+      where('ownerId', '==', ownerId),
+      limit(150)
     );
     const unsubMembers = onSnapshot(
       membersQuery,

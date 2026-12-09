@@ -34,7 +34,9 @@ import {
   collection,
   doc,
   getDoc,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -112,6 +114,13 @@ import {
 } from './utils/subscription';
 import { initOfflineOutboxSync, subscribeOutboxSynced } from './utils/offlineOutbox';
 import { isStoreFbrReady, reportSaleToFbrAndSyncFirestore } from './utils/fbrClient';
+import {
+  getTimestampMillis,
+  LIVE_WINDOW_LIMITS,
+  mergeSalesRecords,
+  resolveStoreQueryScope,
+  subscribeWithIndexFallback,
+} from './utils/firestoreQueries';
 
 const AuthScreen = lazy(() =>
   import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen }))
@@ -590,7 +599,11 @@ function POSWorkspace() {
       });
     }
 
-    const storesQuery = query(collection(db, 'stores'), where('ownerId', '==', user.uid));
+    const storesQuery = query(
+      collection(db, 'stores'),
+      where('ownerId', '==', user.uid),
+      limit(LIVE_WINDOW_LIMITS.STORES)
+    );
     const unsub = onSnapshot(
       storesQuery,
       (snap) => {
@@ -648,7 +661,8 @@ function POSWorkspace() {
 
     const grantsQuery = query(
       collection(db, 'waiterAccess'),
-      where('waiterEmail', '==', emailLower)
+      where('waiterEmail', '==', emailLower),
+      limit(LIVE_WINDOW_LIMITS.ACCESS_GRANTS)
     );
     const unsub = onSnapshot(
       grantsQuery,
@@ -691,7 +705,8 @@ function POSWorkspace() {
 
     const grantsQuery = query(
       collection(db, 'counterAccess'),
-      where('counterEmail', '==', emailLower)
+      where('counterEmail', '==', emailLower),
+      limit(LIVE_WINDOW_LIMITS.ACCESS_GRANTS)
     );
     const unsub = onSnapshot(
       grantsQuery,
@@ -937,7 +952,11 @@ function POSWorkspace() {
     );
 
     const unsubProducts = onSnapshot(
-      query(collection(db, productsPath), where('storeId', '==', storeId)),
+      query(
+        collection(db, productsPath),
+        where('storeId', '==', storeId),
+        limit(LIVE_WINDOW_LIMITS.PRODUCTS)
+      ),
       (snap) => {
         if (snap.metadata.fromCache && snap.empty && cachedWProducts && cachedWProducts.length > 0) {
           return;
@@ -965,7 +984,11 @@ function POSWorkspace() {
     );
 
     const unsubTables = onSnapshot(
-      query(collection(db, tablesPath), where('storeId', '==', storeId)),
+      query(
+        collection(db, tablesPath),
+        where('storeId', '==', storeId),
+        limit(LIVE_WINDOW_LIMITS.TABLES)
+      ),
       (snap) => {
         reportCollectionPendingWrites(
           'waiter_tables',
@@ -986,17 +1009,31 @@ function POSWorkspace() {
       }
     );
 
-    const unsubKotQueue = onSnapshot(
-      query(collection(db, kotQueuePath), where('storeId', '==', storeId)),
-      (snap) => {
+    const unsubKotQueue = subscribeWithIndexFallback({
+      label: 'waiter kotQueue',
+      primaryQuery: query(
+        collection(db, kotQueuePath),
+        where('storeId', '==', storeId),
+        orderBy('createdAt', 'desc'),
+        limit(LIVE_WINDOW_LIMITS.KOT_QUEUE)
+      ),
+      fallbackQuery: query(
+        collection(db, kotQueuePath),
+        where('storeId', '==', storeId),
+        limit(150)
+      ),
+      onNext: (snap) => {
         reportCollectionPendingWrites(
           'waiter_kot',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
         );
-        const list: KotTicket[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
-        }));
+        const list: KotTicket[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
+          }))
+          .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt))
+          .slice(0, LIVE_WINDOW_LIMITS.KOT_QUEUE);
         setWaiterKotTickets(list);
         window.setTimeout(() => writeWarmCache(`${wPrefix}_kotQueue`, list), 0);
 
@@ -1025,10 +1062,10 @@ function POSWorkspace() {
           }
         }
       },
-      () => {
+      onError: () => {
         setWaiterKotTickets([]);
-      }
-    );
+      },
+    });
 
     return () => {
       reportCollectionPendingWrites('waiter_products', 0);
@@ -1187,8 +1224,13 @@ function POSWorkspace() {
   );
 
   const [subEvalNowTick, setSubEvalNowTick] = useState<number>(() => Date.now());
+  const [liveTodayKey, setLiveTodayKey] = useState<string>(() => getTodayDateKey());
   useEffect(() => {
-    const refreshTick = () => setSubEvalNowTick(Date.now());
+    const refreshTick = () => {
+      setSubEvalNowTick(Date.now());
+      const currentKey = getTodayDateKey();
+      setLiveTodayKey((prev) => (prev === currentKey ? prev : currentKey));
+    };
     const timer = window.setInterval(refreshTick, 60_000);
     const onVisibility = () => {
       if (!document.hidden) refreshTick();
@@ -1312,7 +1354,7 @@ function POSWorkspace() {
 
     const productsPath = `stores/${workspaceStoreId}/products`;
     const unsubProducts = onSnapshot(
-      query(collection(db, productsPath), queryConstraint),
+      query(collection(db, productsPath), queryConstraint, limit(LIVE_WINDOW_LIMITS.PRODUCTS)),
       (snap) => {
         if (snap.metadata.fromCache && snap.empty && cachedProducts && cachedProducts.length > 0) {
           return;
@@ -1341,7 +1383,11 @@ function POSWorkspace() {
       if (cachedEmployees) setEmployees(cachedEmployees);
       const employeesPath = `stores/${workspaceStoreId}/employees`;
       unsubEmployees = onSnapshot(
-        query(collection(db, employeesPath), where('ownerId', '==', user.uid)),
+        query(
+          collection(db, employeesPath),
+          where('ownerId', '==', user.uid),
+          limit(LIVE_WINDOW_LIMITS.EMPLOYEES)
+        ),
         (snap) => {
           if (snap.metadata.fromCache && snap.empty && cachedEmployees && cachedEmployees.length > 0) {
             return;
@@ -1399,65 +1445,124 @@ function POSWorkspace() {
       setSales(cachedRecentSales);
     }
 
-    let unsubSales: (() => void) | null = null;
+    let unsubTodaySales: (() => void) | null = null;
+    let unsubRecentSales: (() => void) | null = null;
     let delayTimer: number | null = null;
     let disposed = false;
+
+    let todaySalesSlice: Sale[] = [];
+    let recentSalesSlice: Sale[] = [];
+    let todayPendingCount = 0;
+    let recentPendingCount = 0;
+    let todayEmitted = false;
+    let recentEmitted = false;
+
+    const flushMergedSales = () => {
+      reportCollectionPendingWrites('sales', Math.max(todayPendingCount, recentPendingCount));
+      const merged = mergeSalesRecords(recentSalesSlice, todaySalesSlice);
+      setSales(merged);
+      window.setTimeout(() => writeWarmCache(`${cachePrefix}_recentSales`, merged.slice(0, 60)), 0);
+
+      // Live Bell & Alert on Counter Laptop whenever a Waiter clears a Table Bill from Mobile
+      const waiterBills = merged.filter(
+        (s) => s.settledBy === 'waiter_mobile' && s.status === 'completed'
+      );
+      if (!salesHydratedRef.current) {
+        if (todayEmitted && recentEmitted) {
+          waiterBills.forEach((s) => seenWaiterBillIdsRef.current.add(s.id));
+          salesHydratedRef.current = true;
+        }
+      } else {
+        const newlyCleared: Sale[] = [];
+        for (const s of waiterBills) {
+          if (!seenWaiterBillIdsRef.current.has(s.id)) {
+            seenWaiterBillIdsRef.current.add(s.id);
+            newlyCleared.push(s);
+          }
+        }
+        if (newlyCleared.length > 0) {
+          setRecentWaiterBills((prev) => [...newlyCleared, ...prev].slice(0, 10));
+          if (kotSoundEnabledRef.current) {
+            void playBillClearedChime();
+          }
+        }
+      }
+    };
 
     const attachSalesListener = () => {
       if (disposed) return;
       const salesPath = `stores/${workspaceStoreId}/sales`;
-      unsubSales = onSnapshot(
-        query(collection(db, salesPath), queryConstraint),
-        (snap) => {
+
+      // Window A: ALL of today's sales stay live (for daily token sequence & active cash shift)
+      unsubTodaySales = subscribeWithIndexFallback({
+        label: 'sales (today)',
+        primaryQuery: query(
+          collection(db, salesPath),
+          queryConstraint,
+          where('dateKey', '==', liveTodayKey),
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.SALES_TODAY)
+        ),
+        fallbackQuery: query(
+          collection(db, salesPath),
+          queryConstraint,
+          limit(LIVE_WINDOW_LIMITS.SALES_TODAY)
+        ),
+        onNext: (snap) => {
           if (
             snap.metadata.fromCache &&
             snap.empty &&
             cachedRecentSales &&
             cachedRecentSales.length > 0
           ) {
+            todayEmitted = true;
             return;
           }
-          reportCollectionPendingWrites(
-            'sales',
-            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
-          );
-          const list: Sale[] = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Sale, 'id'>),
-          }));
-          list.sort((a, b) => {
-            const tA = a.createdAt?.toMillis?.() ?? 0;
-            const tB = b.createdAt?.toMillis?.() ?? 0;
-            return tB - tA;
-          });
-          setSales(list);
-          window.setTimeout(() => writeWarmCache(`${cachePrefix}_recentSales`, list.slice(0, 60)), 0);
-
-          // Live Bell & Alert on Counter Laptop whenever a Waiter clears a Table Bill from Mobile
-          const waiterBills = list.filter(
-            (s) => s.settledBy === 'waiter_mobile' && s.status === 'completed'
-          );
-          if (!salesHydratedRef.current) {
-            waiterBills.forEach((s) => seenWaiterBillIdsRef.current.add(s.id));
-            salesHydratedRef.current = true;
-          } else {
-            const newlyCleared: Sale[] = [];
-            for (const s of waiterBills) {
-              if (!seenWaiterBillIdsRef.current.has(s.id)) {
-                seenWaiterBillIdsRef.current.add(s.id);
-                newlyCleared.push(s);
-              }
-            }
-            if (newlyCleared.length > 0) {
-              setRecentWaiterBills((prev) => [...newlyCleared, ...prev].slice(0, 10));
-              if (kotSoundEnabledRef.current) {
-                void playBillClearedChime();
-              }
-            }
-          }
+          todayPendingCount = snap.docs.filter((d) => d.metadata.hasPendingWrites).length;
+          todaySalesSlice = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Sale, 'id'>),
+            }))
+            .filter((s) => s.dateKey === liveTodayKey);
+          todayEmitted = true;
+          flushMergedSales();
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, salesPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, salesPath),
+      });
+
+      // Window B: Most recent 60 bills across days (covers overnight shifts & recent history)
+      unsubRecentSales = subscribeWithIndexFallback({
+        label: 'sales (recent)',
+        primaryQuery: query(
+          collection(db, salesPath),
+          queryConstraint,
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.SALES_RECENT)
+        ),
+        fallbackQuery: query(collection(db, salesPath), queryConstraint, limit(250)),
+        onNext: (snap) => {
+          if (
+            snap.metadata.fromCache &&
+            snap.empty &&
+            cachedRecentSales &&
+            cachedRecentSales.length > 0
+          ) {
+            recentEmitted = true;
+            return;
+          }
+          recentPendingCount = snap.docs.filter((d) => d.metadata.hasPendingWrites).length;
+          recentSalesSlice = mergeSalesRecords(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Sale, 'id'>),
+            }))
+          ).slice(0, LIVE_WINDOW_LIMITS.SALES_RECENT);
+          recentEmitted = true;
+          flushMergedSales();
+        },
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, salesPath),
+      });
     };
 
     if (salesNeededImmediately) {
@@ -1470,9 +1575,18 @@ function POSWorkspace() {
       disposed = true;
       if (delayTimer !== null) window.clearTimeout(delayTimer);
       reportCollectionPendingWrites('sales', 0);
-      unsubSales?.();
+      unsubTodaySales?.();
+      unsubRecentSales?.();
     };
-  }, [user, workspaceStoreId, isStandaloneWaiterMode, isStandaloneCounterMode, counterQueryReady, salesNeededImmediately]);
+  }, [
+    user,
+    workspaceStoreId,
+    isStandaloneWaiterMode,
+    isStandaloneCounterMode,
+    counterQueryReady,
+    salesNeededImmediately,
+    liveTodayKey,
+  ]);
 
   // Subscribe to tables, kotQueue & counter printQueue ONLY when active store is a restaurant
   useEffect(() => {
@@ -1517,7 +1631,7 @@ function POSWorkspace() {
     const kotQueuePath = `stores/${workspaceStoreId}/kotQueue`;
 
     const unsubTables = onSnapshot(
-      query(collection(db, tablesPath), queryConstraint),
+      query(collection(db, tablesPath), queryConstraint, limit(LIVE_WINDOW_LIMITS.TABLES)),
       (snap) => {
         reportCollectionPendingWrites(
           'tables',
@@ -1534,17 +1648,27 @@ function POSWorkspace() {
       (err) => reportSnapshotError(err, OperationType.LIST, tablesPath)
     );
 
-    const unsubKotQueue = onSnapshot(
-      query(collection(db, kotQueuePath), queryConstraint),
-      (snap) => {
+    const unsubKotQueue = subscribeWithIndexFallback({
+      label: 'kotQueue',
+      primaryQuery: query(
+        collection(db, kotQueuePath),
+        queryConstraint,
+        orderBy('createdAt', 'desc'),
+        limit(LIVE_WINDOW_LIMITS.KOT_QUEUE)
+      ),
+      fallbackQuery: query(collection(db, kotQueuePath), queryConstraint, limit(150)),
+      onNext: (snap) => {
         reportCollectionPendingWrites(
           'kotQueue',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
         );
-        const list: KotTicket[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
-        }));
+        const list: KotTicket[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<KotTicket, 'id'>),
+          }))
+          .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt))
+          .slice(0, LIVE_WINDOW_LIMITS.KOT_QUEUE);
         setKotTickets(list);
         window.setTimeout(() => writeWarmCache(`${cachePrefix}_kotQueue`, list), 0);
 
@@ -1587,26 +1711,36 @@ function POSWorkspace() {
           }
         }
       },
-      (err) => reportSnapshotError(err, OperationType.LIST, kotQueuePath)
-    );
+      onError: (err) => reportSnapshotError(err, OperationType.LIST, kotQueuePath),
+    });
 
     const printQueuePath = `stores/${workspaceStoreId}/printQueue`;
     counterPrintHydratedRef.current = false;
     seenPendingCounterPrintIdsRef.current.clear();
     autoDispatchedCounterPrintIdsRef.current.clear();
 
-    const unsubPrintQueue = onSnapshot(
-      query(collection(db, printQueuePath), queryConstraint),
-      (snap) => {
+    const unsubPrintQueue = subscribeWithIndexFallback({
+      label: 'printQueue',
+      primaryQuery: query(
+        collection(db, printQueuePath),
+        queryConstraint,
+        orderBy('createdAt', 'desc'),
+        limit(LIVE_WINDOW_LIMITS.PRINT_QUEUE)
+      ),
+      fallbackQuery: query(collection(db, printQueuePath), queryConstraint, limit(100)),
+      onNext: (snap) => {
         setPrintQueueError(null);
         reportCollectionPendingWrites(
           'printQueue',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
         );
-        const list: CounterPrintJob[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CounterPrintJob, 'id'>),
-        }));
+        const list: CounterPrintJob[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CounterPrintJob, 'id'>),
+          }))
+          .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt))
+          .slice(0, LIVE_WINDOW_LIMITS.PRINT_QUEUE);
         setCounterPrintJobs(list);
 
         const pendingReqs = list.filter((p) => p.status === 'pending');
@@ -1626,7 +1760,7 @@ function POSWorkspace() {
           }
         }
       },
-      (err) => {
+      onError: (err) => {
         setCounterPrintJobs([]);
         const msg = err instanceof Error ? err.message : String(err ?? '');
         setPrintQueueError(
@@ -1634,8 +1768,8 @@ function POSWorkspace() {
             ? 'Counter Print Queue permission denied — publish the updated firestore.rules in Firebase Console → Firestore Database → Rules so waiter counter print requests reach this POS.'
             : msg || 'Unable to listen for waiter counter print requests.'
         );
-      }
-    );
+      },
+    });
 
     return () => {
       reportCollectionPendingWrites('tables', 0);
@@ -1671,9 +1805,20 @@ function POSWorkspace() {
     const attachCustomersListener = () => {
       if (disposed) return;
       const customersPath = `stores/${workspaceStoreId}/customers`;
-      unsubCustomers = onSnapshot(
-        query(collection(db, customersPath), queryConstraint),
-        (snap) => {
+      unsubCustomers = subscribeWithIndexFallback({
+        label: 'customers',
+        primaryQuery: query(
+          collection(db, customersPath),
+          queryConstraint,
+          orderBy('updatedAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.CUSTOMERS)
+        ),
+        fallbackQuery: query(
+          collection(db, customersPath),
+          queryConstraint,
+          limit(LIVE_WINDOW_LIMITS.CUSTOMERS)
+        ),
+        onNext: (snap) => {
           if (
             snap.metadata.fromCache &&
             snap.empty &&
@@ -1694,8 +1839,8 @@ function POSWorkspace() {
           setCustomers(list);
           window.setTimeout(() => writeWarmCache(`${cachePrefix}_customers`, list.slice(0, 150)), 0);
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, customersPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, customersPath),
+      });
     };
 
     if (customersNeededImmediately) {
@@ -1744,9 +1889,16 @@ function POSWorkspace() {
     const attachLedgerListener = () => {
       if (disposed) return;
       const ledgerPath = `stores/${workspaceStoreId}/customerLedger`;
-      unsubLedger = onSnapshot(
-        query(collection(db, ledgerPath), queryConstraint),
-        (snap) => {
+      unsubLedger = subscribeWithIndexFallback({
+        label: 'customerLedger',
+        primaryQuery: query(
+          collection(db, ledgerPath),
+          queryConstraint,
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.CUSTOMER_LEDGER)
+        ),
+        fallbackQuery: query(collection(db, ledgerPath), queryConstraint, limit(300)),
+        onNext: (snap) => {
           if (snap.metadata.fromCache && snap.empty && cachedLedger && cachedLedger.length > 0) {
             return;
           }
@@ -1754,23 +1906,21 @@ function POSWorkspace() {
             'customerLedger',
             snap.docs.filter((d) => d.metadata.hasPendingWrites).length
           );
-          const list: CustomerLedgerEntry[] = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CustomerLedgerEntry, 'id'>),
-          }));
-          list.sort((a, b) => {
-            const tA = a.createdAt?.toMillis?.() ?? 0;
-            const tB = b.createdAt?.toMillis?.() ?? 0;
-            return tB - tA;
-          });
+          const list: CustomerLedgerEntry[] = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CustomerLedgerEntry, 'id'>),
+            }))
+            .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt))
+            .slice(0, LIVE_WINDOW_LIMITS.CUSTOMER_LEDGER);
           setCustomerLedger(list);
           window.setTimeout(
             () => writeWarmCache(`${cachePrefix}_customerLedger`, list.slice(0, 120)),
             0
           );
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, ledgerPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, ledgerPath),
+      });
     };
 
     if (ledgerNeededImmediately) {
@@ -1809,26 +1959,31 @@ function POSWorkspace() {
     }
 
     const logsPath = `stores/${workspaceStoreId}/stockLogs`;
-    const unsubLogs = onSnapshot(
-      query(collection(db, logsPath), where('ownerId', '==', user.uid)),
-      (snap) => {
+    const unsubLogs = subscribeWithIndexFallback({
+      label: 'stockLogs',
+      primaryQuery: query(
+        collection(db, logsPath),
+        where('ownerId', '==', user.uid),
+        orderBy('createdAt', 'desc'),
+        limit(LIVE_WINDOW_LIMITS.STOCK_LOGS)
+      ),
+      fallbackQuery: query(collection(db, logsPath), where('ownerId', '==', user.uid), limit(300)),
+      onNext: (snap) => {
         reportCollectionPendingWrites(
           'stockLogs',
           snap.docs.filter((d) => d.metadata.hasPendingWrites).length
         );
-        const list: StockLog[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data({ serverTimestamps: 'estimate' }) as Omit<StockLog, 'id'>),
-        }));
-        list.sort((a, b) => {
-          const tA = a.createdAt?.toMillis?.() ?? 0;
-          const tB = b.createdAt?.toMillis?.() ?? 0;
-          return tB - tA;
-        });
+        const list: StockLog[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<StockLog, 'id'>),
+          }))
+          .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt))
+          .slice(0, LIVE_WINDOW_LIMITS.STOCK_LOGS);
         setStockLogs(list);
       },
-      (err) => reportSnapshotError(err, OperationType.LIST, logsPath)
-    );
+      onError: (err) => reportSnapshotError(err, OperationType.LIST, logsPath),
+    });
 
     return () => {
       reportCollectionPendingWrites('stockLogs', 0);
@@ -1874,9 +2029,17 @@ function POSWorkspace() {
       const expensesPath = `stores/${workspaceStoreId}/expenses`;
       const shiftsPath = `stores/${workspaceStoreId}/cashShifts`;
 
-      unsubExpenses = onSnapshot(
-        query(collection(db, expensesPath), queryConstraint),
-        (snap) => {
+      unsubExpenses = subscribeWithIndexFallback({
+        label: 'expenses',
+        primaryQuery: query(
+          collection(db, expensesPath),
+          queryConstraint,
+          orderBy('dateKey', 'desc'),
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.EXPENSES)
+        ),
+        fallbackQuery: query(collection(db, expensesPath), queryConstraint, limit(300)),
+        onNext: (snap) => {
           if (
             snap.metadata.fromCache &&
             snap.empty &&
@@ -1889,25 +2052,32 @@ function POSWorkspace() {
             'expenses',
             snap.docs.filter((d) => d.metadata.hasPendingWrites).length
           );
-          const list: Expense[] = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Expense, 'id'>),
-          }));
-          list.sort((a, b) => {
-            if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
-            const tA = a.createdAt?.toMillis?.() ?? 0;
-            const tB = b.createdAt?.toMillis?.() ?? 0;
-            return tB - tA;
-          });
+          const list: Expense[] = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<Expense, 'id'>),
+            }))
+            .sort((a, b) => {
+              if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+              return getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt);
+            })
+            .slice(0, LIVE_WINDOW_LIMITS.EXPENSES);
           setExpenses(list);
           window.setTimeout(() => writeWarmCache(`${cachePrefix}_expenses`, list.slice(0, 80)), 0);
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, expensesPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, expensesPath),
+      });
 
-      unsubShifts = onSnapshot(
-        query(collection(db, shiftsPath), queryConstraint),
-        (snap) => {
+      unsubShifts = subscribeWithIndexFallback({
+        label: 'cashShifts',
+        primaryQuery: query(
+          collection(db, shiftsPath),
+          queryConstraint,
+          orderBy('openedAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.CASH_SHIFTS)
+        ),
+        fallbackQuery: query(collection(db, shiftsPath), queryConstraint, limit(100)),
+        onNext: (snap) => {
           if (
             snap.metadata.fromCache &&
             snap.empty &&
@@ -1920,21 +2090,23 @@ function POSWorkspace() {
             'cashShifts',
             snap.docs.filter((d) => d.metadata.hasPendingWrites).length
           );
-          const list: CashShift[] = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CashShift, 'id'>),
-          }));
-          list.sort((a, b) => {
-            if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
-            const tA = a.openedAt?.toMillis?.() ?? a.createdAt?.toMillis?.() ?? 0;
-            const tB = b.openedAt?.toMillis?.() ?? b.createdAt?.toMillis?.() ?? 0;
-            return tB - tA;
-          });
+          const list: CashShift[] = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<CashShift, 'id'>),
+            }))
+            .sort((a, b) => {
+              if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
+              const tA = a.openedAt?.toMillis?.() ?? a.createdAt?.toMillis?.() ?? 0;
+              const tB = b.openedAt?.toMillis?.() ?? b.createdAt?.toMillis?.() ?? 0;
+              return tB - tA;
+            })
+            .slice(0, LIVE_WINDOW_LIMITS.CASH_SHIFTS);
           setCashShifts(list);
           window.setTimeout(() => writeWarmCache(`${cachePrefix}_cashShifts`, list.slice(0, 40)), 0);
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, shiftsPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, shiftsPath),
+      });
     };
 
     if (cashExpensesNeededImmediately) {
@@ -1996,7 +2168,11 @@ function POSWorkspace() {
       const paymentsPath = `stores/${workspaceStoreId}/supplierPayments`;
 
       unsubSuppliers = onSnapshot(
-        query(collection(db, suppliersPath), where('ownerId', '==', user.uid)),
+        query(
+          collection(db, suppliersPath),
+          where('ownerId', '==', user.uid),
+          limit(LIVE_WINDOW_LIMITS.SUPPLIERS)
+        ),
         (snap) => {
           if (
             snap.metadata.fromCache &&
@@ -2024,9 +2200,21 @@ function POSWorkspace() {
         (err) => reportSnapshotError(err, OperationType.LIST, suppliersPath)
       );
 
-      unsubBills = onSnapshot(
-        query(collection(db, billsPath), where('ownerId', '==', user.uid)),
-        (snap) => {
+      unsubBills = subscribeWithIndexFallback({
+        label: 'purchaseBills',
+        primaryQuery: query(
+          collection(db, billsPath),
+          where('ownerId', '==', user.uid),
+          orderBy('dateKey', 'desc'),
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.PURCHASE_BILLS)
+        ),
+        fallbackQuery: query(
+          collection(db, billsPath),
+          where('ownerId', '==', user.uid),
+          limit(250)
+        ),
+        onNext: (snap) => {
           if (
             snap.metadata.fromCache &&
             snap.empty &&
@@ -2039,28 +2227,40 @@ function POSWorkspace() {
             'purchaseBills',
             snap.docs.filter((d) => d.metadata.hasPendingWrites).length
           );
-          const list: PurchaseBill[] = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<PurchaseBill, 'id'>),
-          }));
-          list.sort((a, b) => {
-            if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
-            const tA = a.createdAt?.toMillis?.() ?? 0;
-            const tB = b.createdAt?.toMillis?.() ?? 0;
-            return tB - tA;
-          });
+          const list: PurchaseBill[] = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<PurchaseBill, 'id'>),
+            }))
+            .sort((a, b) => {
+              if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+              return getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt);
+            })
+            .slice(0, LIVE_WINDOW_LIMITS.PURCHASE_BILLS);
           setPurchaseBills(list);
           window.setTimeout(
             () => writeWarmCache(`${cachePrefix}_purchaseBills`, list.slice(0, 100)),
             0
           );
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, billsPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, billsPath),
+      });
 
-      unsubPayments = onSnapshot(
-        query(collection(db, paymentsPath), where('ownerId', '==', user.uid)),
-        (snap) => {
+      unsubPayments = subscribeWithIndexFallback({
+        label: 'supplierPayments',
+        primaryQuery: query(
+          collection(db, paymentsPath),
+          where('ownerId', '==', user.uid),
+          orderBy('dateKey', 'desc'),
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.SUPPLIER_PAYMENTS)
+        ),
+        fallbackQuery: query(
+          collection(db, paymentsPath),
+          where('ownerId', '==', user.uid),
+          limit(250)
+        ),
+        onNext: (snap) => {
           if (
             snap.metadata.fromCache &&
             snap.empty &&
@@ -2073,24 +2273,24 @@ function POSWorkspace() {
             'supplierPayments',
             snap.docs.filter((d) => d.metadata.hasPendingWrites).length
           );
-          const list: SupplierPayment[] = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<SupplierPayment, 'id'>),
-          }));
-          list.sort((a, b) => {
-            if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
-            const tA = a.createdAt?.toMillis?.() ?? 0;
-            const tB = b.createdAt?.toMillis?.() ?? 0;
-            return tB - tA;
-          });
+          const list: SupplierPayment[] = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<SupplierPayment, 'id'>),
+            }))
+            .sort((a, b) => {
+              if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+              return getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt);
+            })
+            .slice(0, LIVE_WINDOW_LIMITS.SUPPLIER_PAYMENTS);
           setSupplierPayments(list);
           window.setTimeout(
             () => writeWarmCache(`${cachePrefix}_supplierPayments`, list.slice(0, 120)),
             0
           );
         },
-        (err) => reportSnapshotError(err, OperationType.LIST, paymentsPath)
-      );
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, paymentsPath),
+      });
     };
 
     if (suppliersNeededImmediately) {
@@ -3745,6 +3945,11 @@ function POSWorkspace() {
                       employees={employees}
                       customers={customers}
                       ownerId={workspaceOwnerId}
+                      queryScope={resolveStoreQueryScope({
+                        storeId: workspaceStore.id,
+                        ownerId: user.uid,
+                        isStandaloneCounterMode,
+                      })}
                       allowVoid={!isStandaloneCounterMode || Boolean(activeCounterGrant?.canVoidBills)}
                       hideProfit={isStandaloneCounterMode}
                       onPrintJob={setPrintJob}
@@ -3759,6 +3964,11 @@ function POSWorkspace() {
                         employees={employees}
                         lockedEmployee={lockedCounterEmployee}
                         ownerId={workspaceOwnerId}
+                        queryScope={resolveStoreQueryScope({
+                          storeId: workspaceStore.id,
+                          ownerId: user.uid,
+                          isStandaloneCounterMode,
+                        })}
                         onPrintJob={setPrintJob}
                       />
                     )}
@@ -3810,6 +4020,11 @@ function POSWorkspace() {
                       employees={employees}
                       expenses={expenses}
                       customerLedger={customerLedger}
+                      queryScope={resolveStoreQueryScope({
+                        storeId: workspaceStore.id,
+                        ownerId: user.uid,
+                        isStandaloneCounterMode: false,
+                      })}
                       onPrintJob={setPrintJob}
                     />
                   )}

@@ -3,12 +3,16 @@ import { AlertTriangle, Ban, CalendarPlus, Check, Copy, Edit3, Play, Search, Shi
 import {
   collection,
   doc,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   Timestamp,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import { LIVE_WINDOW_LIMITS } from '../utils/firestoreQueries';
 import { auth, db } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
@@ -82,7 +86,11 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ currentUserEmail
     setLoading(true);
     setLoadError(null);
     const unsub = onSnapshot(
-      collection(db, 'stores'),
+      query(
+        collection(db, 'stores'),
+        orderBy('updatedAt', 'desc'),
+        limit(LIVE_WINDOW_LIMITS.SUPER_ADMIN_STORES)
+      ),
       (snap) => {
         const list: StoreConfig[] = snap.docs.map((d) => ({
           id: d.id,

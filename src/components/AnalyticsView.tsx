@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Calendar, Download, FileSpreadsheet, Printer } from 'lucide-react';
+import { AlertTriangle, Calendar, Download, FileSpreadsheet, Loader2, Printer } from 'lucide-react';
 import type {
   CustomerLedgerEntry,
   Employee,
@@ -30,6 +30,15 @@ import {
   getTodayDateKey,
   isProductStockTracked,
 } from '../utils/posHelpers';
+import {
+  fetchAnalyticsRangeData,
+  getDateRangeStartKey,
+  mergeCreatedAtRecords,
+  mergeDateKeyRecords,
+  mergeSalesRecords,
+  resolveStoreQueryScope,
+  type StoreQueryScope,
+} from '../utils/firestoreQueries';
 
 interface AnalyticsViewProps {
   store: StoreConfig;
@@ -38,6 +47,7 @@ interface AnalyticsViewProps {
   employees: Employee[];
   expenses?: Expense[];
   customerLedger?: CustomerLedgerEntry[];
+  queryScope?: StoreQueryScope;
   onPrintJob: (job: PrintJob) => void;
 }
 
@@ -48,20 +58,88 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   employees,
   expenses = [],
   customerLedger = [],
+  queryScope,
   onPrintJob,
 }) => {
   const [reportDate, setReportDate] = useState(getTodayDateKey());
   const [rangeDays, setRangeDays] = useState<7 | 30>(7);
 
+  const [remoteSales, setRemoteSales] = useState<Sale[]>([]);
+  const [remoteExpenses, setRemoteExpenses] = useState<Expense[]>([]);
+  const [remoteLedger, setRemoteLedger] = useState<CustomerLedgerEntry[]>([]);
+  const [rangeLoading, setRangeLoading] = useState(false);
+  const [rangeError, setRangeError] = useState<string | null>(null);
+  const [truncatedSales, setTruncatedSales] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const todayKey = getTodayDateKey();
+  const effectiveScope = useMemo(
+    () => queryScope ?? resolveStoreQueryScope({ storeId: store.id, ownerId: store.ownerId }),
+    [queryScope, store.id, store.ownerId]
+  );
+
+  const startDateKey = useMemo(() => getDateRangeStartKey(rangeDays), [rangeDays]);
+
+  useEffect(() => {
+    let active = true;
+    setRangeLoading(true);
+    setRangeError(null);
+    void fetchAnalyticsRangeData({
+      storeId: store.id,
+      scope: effectiveScope,
+      startDateKey,
+      endDateKey: todayKey,
+      reportDateKey: reportDate,
+    })
+      .then((result) => {
+        if (!active) return;
+        setRemoteSales(result.sales);
+        setRemoteExpenses(result.expenses);
+        setRemoteLedger(result.customerLedger);
+        setTruncatedSales(result.truncatedSales);
+      })
+      .catch((err) => {
+        if (!active) return;
+        const msg =
+          err instanceof Error ? err.message : 'Unable to fetch analytics history from server.';
+        setRangeError(msg);
+      })
+      .finally(() => {
+        if (active) setRangeLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [store.id, effectiveScope, startDateKey, todayKey, reportDate, reloadTick]);
+
+  const mergedSales = useMemo(
+    () => mergeSalesRecords(remoteSales, sales),
+    [remoteSales, sales]
+  );
+  const mergedExpenses = useMemo(
+    () => mergeDateKeyRecords(remoteExpenses, expenses),
+    [remoteExpenses, expenses]
+  );
+  const mergedLedger = useMemo(
+    () => mergeCreatedAtRecords(remoteLedger, customerLedger),
+    [remoteLedger, customerLedger]
+  );
+
   const completedSales = useMemo(
-    () => sales.filter((s) => s.status === 'completed'),
-    [sales]
+    () => mergedSales.filter((s) => s.status === 'completed'),
+    [mergedSales]
+  );
+
+  const completedRangeSales = useMemo(
+    () =>
+      completedSales.filter((s) => s.dateKey >= startDateKey && s.dateKey <= todayKey),
+    [completedSales, startDateKey, todayKey]
   );
 
   const dayStats = useMemo(() => {
     const dayCompleted = completedSales.filter((s) => s.dateKey === reportDate);
-    const dayVoided = sales.filter((s) => s.dateKey === reportDate && s.status === 'voided');
-    const dayExpenses = expenses.filter((e) => e.dateKey === reportDate);
+    const dayVoided = mergedSales.filter((s) => s.dateKey === reportDate && s.status === 'voided');
+    const dayExpenses = mergedExpenses.filter((e) => e.dateKey === reportDate);
 
     const revenue = dayCompleted.reduce((a, s) => a + s.total, 0);
     const profit = dayCompleted.reduce((a, s) => a + s.profit, 0);
@@ -76,7 +154,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     const margin = revenue > 0 ? (profit / revenue) * 100 : 0;
 
     const udhaarIssued = dayCompleted.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
-    const udhaarRecovery = customerLedger
+    const udhaarRecovery = mergedLedger
       .filter((entry) => entry.dateKey === reportDate && entry.type === 'payment')
       .reduce((acc, entry) => acc + entry.amount, 0);
 
@@ -117,7 +195,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       udhaarRecovery: Number(udhaarRecovery.toFixed(2)),
       paymentChart,
     };
-  }, [completedSales, sales, expenses, customerLedger, reportDate]);
+  }, [completedSales, mergedSales, mergedExpenses, mergedLedger, reportDate]);
 
   const trendData = useMemo(() => {
     const days: { dateKey: string; label: string; revenue: number; profit: number }[] = [];
@@ -127,7 +205,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       d.setDate(now.getDate() - i);
       const key = getTodayDateKey(d);
       const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      const matching = completedSales.filter((s) => s.dateKey === key);
+      const matching = completedRangeSales.filter((s) => s.dateKey === key);
       days.push({
         dateKey: key,
         label,
@@ -136,11 +214,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       });
     }
     return days;
-  }, [completedSales, rangeDays]);
+  }, [completedRangeSales, rangeDays]);
 
   const topProducts = useMemo(() => {
     const map = new Map<string, { name: string; qty: number; revenue: number; profit: number }>();
-    for (const sale of completedSales) {
+    for (const sale of completedRangeSales) {
       for (const item of sale.items) {
         const cur = map.get(item.productId) ?? {
           name: item.name,
@@ -157,7 +235,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return Array.from(map.values())
       .sort((a, b) => b.revenue - a.revenue)
       .slice(0, 8);
-  }, [completedSales]);
+  }, [completedRangeSales]);
 
   const lowStockItems = useMemo(
     () => products.filter((p) => isProductStockTracked(p) && p.stock <= p.minStock).slice(0, 6),
@@ -181,7 +259,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       });
     });
 
-    const daySales = sales.filter((s) => s.dateKey === reportDate);
+    const daySales = mergedSales.filter((s) => s.dateKey === reportDate);
     for (const s of daySales) {
       if (!s.employeeId && !s.employeeName) continue;
       const key = s.employeeId || `name_${s.employeeName}`;
@@ -206,7 +284,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return Array.from(map.values())
       .filter((r) => r.orders > 0 || r.voided > 0 || employees.length > 0)
       .sort((a, b) => b.revenue - a.revenue || b.voided - a.voided);
-  }, [employees, sales, reportDate]);
+  }, [employees, mergedSales, reportDate]);
 
   return (
     <div className="space-y-5">
@@ -224,13 +302,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             onChange={(e) => setReportDate(e.target.value)}
             className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
           />
+          {rangeLoading && (
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-3.5 h-3.5 animate-spin brand-text" />
+              <span>Loading {rangeDays}D data...</span>
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => exportDailySummaryCSV(store, reportDate, sales, expenses)}
-            className="inline-flex items-center gap-2 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+            disabled={rangeLoading}
+            onClick={() => exportDailySummaryCSV(store, reportDate, mergedSales, mergedExpenses)}
+            className="inline-flex items-center gap-2 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-60 cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4" />
             <span>Export Daily Summary CSV</span>
@@ -238,16 +323,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
           <button
             type="button"
+            disabled={rangeLoading}
             onClick={() =>
               onPrintJob({
                 type: 'daily_report',
                 dateKey: reportDate,
-                sales,
+                sales: mergedSales,
                 products,
-                expenses,
+                expenses: mergedExpenses,
               })
             }
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap disabled:opacity-60 cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Print Z-Report</span>
@@ -255,11 +341,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
           <button
             type="button"
-            onClick={() => exportSalesLedgerCSV(store, sales)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            disabled={rangeLoading}
+            onClick={() => exportSalesLedgerCSV(store, mergedSales)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-60 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>All Sales CSV</span>
+            <span>{rangeDays}D Sales CSV</span>
           </button>
 
           <button
@@ -272,6 +359,28 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {rangeError && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{rangeError} (Showing cached/live recent data)</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReloadTick((t) => t + 1)}
+            className="rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-3 py-1 text-[11px] font-semibold cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {truncatedSales && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 py-2 text-xs text-slate-600 dark:text-slate-300">
+          Showing the latest 2,000 bills in this {rangeDays}-day analytics window.
+        </div>
+      )}
 
       {/* 5-Column Owner KPI Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
@@ -445,10 +554,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {/* Bottom Tables: Top Sellers & Low Stock */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Top Selling Items (All-Time)
+              Top Selling Items (Last {rangeDays} Days)
             </h3>
+            {rangeLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">

@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Banknote,
   BookOpen,
   CreditCard,
   Download,
   Edit3,
+  Loader2,
   MessageCircle,
   Plus,
   Printer,
@@ -32,6 +33,12 @@ import {
   generateSafeId,
   getTodayDateKey,
 } from '../utils/posHelpers';
+import {
+  fetchCustomerKhataHistory,
+  mergeCreatedAtRecords,
+  resolveStoreQueryScope,
+  type StoreQueryScope,
+} from '../utils/firestoreQueries';
 import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface CustomerUdhaarViewProps {
@@ -40,6 +47,7 @@ interface CustomerUdhaarViewProps {
   customerLedger: CustomerLedgerEntry[];
   employees: Employee[];
   ownerId: string;
+  queryScope?: StoreQueryScope;
   lockedEmployee?: LockedEmployeeInfo | null;
   onPrintJob: (job: PrintJob) => void;
 }
@@ -64,10 +72,15 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
   customerLedger,
   employees,
   ownerId,
+  queryScope,
   lockedEmployee = null,
   onPrintJob,
 }) => {
   const todayKey = getTodayDateKey();
+  const effectiveScope = useMemo(
+    () => queryScope ?? resolveStoreQueryScope({ storeId: store.id, ownerId }),
+    [queryScope, store.id, ownerId]
+  );
   const activeEmployees = useMemo(() => employees.filter((e) => e.active), [employees]);
 
   const [search, setSearch] = useState('');
@@ -98,6 +111,8 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
 
   // Customer Khata / Ledger Modal + Optional Manual Charge
   const [ledgerCustomerId, setLedgerCustomerId] = useState<string | null>(null);
+  const [remoteCustomerLedger, setRemoteCustomerLedger] = useState<CustomerLedgerEntry[]>([]);
+  const [remoteLedgerLoading, setRemoteLedgerLoading] = useState(false);
   const [chargeOpen, setChargeOpen] = useState(false);
   const [chargeAmountInput, setChargeAmountInput] = useState('');
   const [chargeDateKey, setChargeDateKey] = useState(todayKey);
@@ -111,6 +126,33 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
     setLedgerCustomerId(null);
     setChargeOpen(false);
   }, 83);
+
+  useEffect(() => {
+    if (!ledgerCustomerId) {
+      setRemoteCustomerLedger([]);
+      setRemoteLedgerLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRemoteLedgerLoading(true);
+    void fetchCustomerKhataHistory({
+      storeId: store.id,
+      scope: effectiveScope,
+      customerId: ledgerCustomerId,
+    })
+      .then((entries) => {
+        if (!cancelled) setRemoteCustomerLedger(entries);
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteCustomerLedger([]);
+      })
+      .finally(() => {
+        if (!cancelled) setRemoteLedgerLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ledgerCustomerId, store.id, effectiveScope]);
 
   const ledgerCustomer = useMemo(
     () => customers.find((c) => c.id === ledgerCustomerId) ?? null,
@@ -187,15 +229,14 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
 
   const selectedCustomerLedger = useMemo(() => {
     if (!ledgerCustomer) return [];
-    return customerLedger
-      .filter((e) => e.customerId === ledgerCustomer.id)
-      .sort((a, b) => {
-        const tA = a.createdAt?.toMillis?.() ?? 0;
-        const tB = b.createdAt?.toMillis?.() ?? 0;
-        if (tB !== tA) return tB - tA;
-        return b.dateKey.localeCompare(a.dateKey);
-      });
-  }, [customerLedger, ledgerCustomer]);
+    const liveMatching = customerLedger.filter((e) => e.customerId === ledgerCustomer.id);
+    return mergeCreatedAtRecords(remoteCustomerLedger, liveMatching).sort((a, b) => {
+      const tA = a.createdAt?.toMillis?.() ?? 0;
+      const tB = b.createdAt?.toMillis?.() ?? 0;
+      if (tB !== tA) return tB - tA;
+      return b.dateKey.localeCompare(a.dateKey);
+    });
+  }, [customerLedger, remoteCustomerLedger, ledgerCustomer]);
 
   // ── Add / Edit Customer Handlers ───────────────────────────────────────────
   const openAddCustomerModal = () => {
@@ -1256,6 +1297,12 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
 
             {/* Ledger Timeline Table */}
             <div className="max-h-[48vh] overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+              {remoteLedgerLoading && (
+                <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <Loader2 className="w-3 h-3 animate-spin brand-text" />
+                  <span>Loading full Khata history...</span>
+                </div>
+              )}
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                   <tr>
@@ -1270,7 +1317,9 @@ export const CustomerUdhaarView: React.FC<CustomerUdhaarViewProps> = ({
                   {selectedCustomerLedger.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-8 text-center text-slate-500 dark:text-slate-400">
-                        No Udhaar transactions recorded for this customer yet.
+                        {remoteLedgerLoading
+                          ? 'Loading Khata transactions...'
+                          : 'No Udhaar transactions recorded for this customer yet.'}
                       </td>
                     </tr>
                   ) : (

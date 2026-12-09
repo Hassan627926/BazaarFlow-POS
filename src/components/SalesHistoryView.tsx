@@ -1,6 +1,22 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Eye, Printer, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Download,
+  Eye,
+  Loader2,
+  Printer,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  X,
+} from 'lucide-react';
+import {
+  type DocumentData,
+  doc,
+  type QueryDocumentSnapshot,
+  serverTimestamp,
+  writeBatch,
+} from 'firebase/firestore';
 import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BLUEPRINT_LIMITS,
@@ -29,6 +45,13 @@ import {
   getTodayDateKey,
   isProductStockTracked,
 } from '../utils/posHelpers';
+import {
+  fetchSalesPage,
+  LIVE_WINDOW_LIMITS,
+  mergeSalesRecords,
+  resolveStoreQueryScope,
+  type StoreQueryScope,
+} from '../utils/firestoreQueries';
 import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface SalesHistoryViewProps {
@@ -38,6 +61,7 @@ interface SalesHistoryViewProps {
   employees: Employee[];
   customers?: Customer[];
   ownerId: string;
+  queryScope?: StoreQueryScope;
   allowVoid?: boolean;
   hideProfit?: boolean;
   onPrintJob: (job: PrintJob) => void;
@@ -50,6 +74,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   employees,
   customers = [],
   ownerId,
+  queryScope,
   allowVoid = true,
   hideProfit = false,
   onPrintJob,
@@ -65,24 +90,154 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   const [retryingFbrId, setRetryingFbrId] = useState<string | null>(null);
   const fbrEnabled = isStoreFbrReady(store);
 
+  // Server-paginated "All History" state
+  const [allHistorySales, setAllHistorySales] = useState<Sale[]>([]);
+  const [allCursor, setAllCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [allHasMore, setAllHasMore] = useState(false);
+  const [allLoadedOnce, setAllLoadedOnce] = useState(false);
+  const [allLoading, setAllLoading] = useState(false);
+  const [allLoadingMore, setAllLoadingMore] = useState(false);
+  const [allError, setAllError] = useState<string | null>(null);
+
+  // On-demand "Custom Date" query state
+  const [customDateSales, setCustomDateSales] = useState<Sale[]>([]);
+  const [customCursor, setCustomCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [customHasMore, setCustomHasMore] = useState(false);
+  const [customLoading, setCustomLoading] = useState(false);
+  const [customLoadingMore, setCustomLoadingMore] = useState(false);
+  const [customError, setCustomError] = useState<string | null>(null);
+
   useBackHandler(selectedSale !== null, () => setSelectedSale(null), 82);
 
   const todayKey = getTodayDateKey();
+  const effectiveScope = useMemo(
+    () => queryScope ?? resolveStoreQueryScope({ storeId: store.id, ownerId }),
+    [queryScope, store.id, ownerId]
+  );
+
+  // Reset pagination caches if store or scope changes
+  useEffect(() => {
+    setAllHistorySales([]);
+    setAllCursor(null);
+    setAllHasMore(false);
+    setAllLoadedOnce(false);
+    setAllError(null);
+    setCustomDateSales([]);
+    setCustomCursor(null);
+    setCustomHasMore(false);
+    setCustomError(null);
+  }, [store.id, effectiveScope.field, effectiveScope.value]);
+
+  const loadAllHistoryPage = useCallback(
+    async (reset: boolean) => {
+      if (reset) {
+        setAllLoading(true);
+        setAllError(null);
+      } else {
+        if (!allCursor || allLoadingMore) return;
+        setAllLoadingMore(true);
+        setAllError(null);
+      }
+      try {
+        const res = await fetchSalesPage({
+          storeId: store.id,
+          scope: effectiveScope,
+          pageSize: LIVE_WINDOW_LIMITS.SALES_PAGE_SIZE,
+          cursor: reset ? null : allCursor,
+        });
+        setAllHistorySales((prev) =>
+          reset ? res.items : mergeSalesRecords(prev, res.items)
+        );
+        setAllCursor(res.lastDoc);
+        setAllHasMore(res.hasMore);
+        setAllLoadedOnce(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to load older bills from server.';
+        setAllError(msg);
+      } finally {
+        setAllLoading(false);
+        setAllLoadingMore(false);
+      }
+    },
+    [store.id, effectiveScope, allCursor, allLoadingMore]
+  );
+
+  useEffect(() => {
+    if (dateFilter === 'all' && !allLoadedOnce && !allLoading) {
+      void loadAllHistoryPage(true);
+    }
+  }, [dateFilter, allLoadedOnce, allLoading, loadAllHistoryPage]);
+
+  const loadCustomDatePage = useCallback(
+    async (targetDate: string, reset: boolean) => {
+      if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(targetDate) || targetDate === todayKey) {
+        setCustomDateSales([]);
+        setCustomCursor(null);
+        setCustomHasMore(false);
+        setCustomError(null);
+        return;
+      }
+      if (reset) {
+        setCustomLoading(true);
+        setCustomError(null);
+      } else {
+        if (!customCursor || customLoadingMore) return;
+        setCustomLoadingMore(true);
+        setCustomError(null);
+      }
+      try {
+        const res = await fetchSalesPage({
+          storeId: store.id,
+          scope: effectiveScope,
+          pageSize: LIVE_WINDOW_LIMITS.SALES_CUSTOM_DATE_LIMIT,
+          cursor: reset ? null : customCursor,
+          dateKey: targetDate,
+        });
+        setCustomDateSales((prev) =>
+          reset ? res.items : mergeSalesRecords(prev, res.items)
+        );
+        setCustomCursor(res.lastDoc);
+        setCustomHasMore(res.hasMore);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : `Unable to load sales for ${targetDate}.`;
+        setCustomError(msg);
+      } finally {
+        setCustomLoading(false);
+        setCustomLoadingMore(false);
+      }
+    },
+    [store.id, effectiveScope, todayKey, customCursor, customLoadingMore]
+  );
+
+  useEffect(() => {
+    if (dateFilter === 'custom') {
+      void loadCustomDatePage(customDate, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dateFilter, customDate, store.id, effectiveScope.field, effectiveScope.value]);
+
+  const activeSalesPool = useMemo(() => {
+    if (dateFilter === 'today') return sales;
+    if (dateFilter === 'all') return mergeSalesRecords(allHistorySales, sales);
+    if (customDate === todayKey) return sales;
+    return mergeSalesRecords(customDateSales, sales);
+  }, [dateFilter, sales, allHistorySales, customDateSales, customDate, todayKey]);
 
   const employeeFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
     employees.forEach((e) => map.set(e.id, e.name));
-    sales.forEach((s) => {
+    activeSalesPool.forEach((s) => {
       if (s.employeeId && s.employeeName && !map.has(s.employeeId)) {
         map.set(s.employeeId, s.employeeName);
       }
     });
     return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
-  }, [employees, sales]);
+  }, [employees, activeSalesPool]);
 
   const filteredSales = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return sales.filter((s) => {
+    return activeSalesPool.filter((s) => {
       if (dateFilter === 'today' && s.dateKey !== todayKey) return false;
       if (dateFilter === 'custom' && s.dateKey !== customDate) return false;
       if (paymentFilter !== 'all' && s.paymentMethod !== paymentFilter) return false;
@@ -100,7 +255,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
         s.items.some((i) => i.name.toLowerCase().includes(q))
       );
     });
-  }, [sales, dateFilter, customDate, todayKey, paymentFilter, employeeFilter, search]);
+  }, [activeSalesPool, dateFilter, customDate, todayKey, paymentFilter, employeeFilter, search]);
 
   const summary = useMemo(() => {
     const completed = filteredSales.filter((s) => s.status === 'completed');
@@ -109,12 +264,22 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
     return { count: completed.length, revenue, profit };
   }, [filteredSales]);
 
+  const patchLocalSale = (saleId: string, patch: Partial<Sale>) => {
+    setSelectedSale((prev) => (prev && prev.id === saleId ? { ...prev, ...patch } : prev));
+    setAllHistorySales((prev) =>
+      prev.map((s) => (s.id === saleId ? { ...s, ...patch } : s))
+    );
+    setCustomDateSales((prev) =>
+      prev.map((s) => (s.id === saleId ? { ...s, ...patch } : s))
+    );
+  };
+
   const handleRetryFbrSync = async (sale: Sale) => {
     if (!fbrEnabled || sale.status === 'voided') return;
     setRetryingFbrId(sale.id);
     try {
       const patch = await reportSaleToFbrAndSyncFirestore({ store, sale });
-      setSelectedSale((prev) => (prev && prev.id === sale.id ? { ...prev, ...patch } : prev));
+      patchLocalSale(sale.id, patch);
     } finally {
       setRetryingFbrId(null);
     }
@@ -216,9 +381,7 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
       }
 
       await commitFirestoreWrite(() => batch.commit());
-      if (selectedSale?.id === sale.id) {
-        setSelectedSale({ ...sale, status: 'voided' });
-      }
+      patchLocalSale(sale.id, { status: 'voided' });
       if (fbrEnabled && sale.fbrStatus === 'verified' && sale.fbrInvoiceNumber) {
         // Report FBR Credit Note (InvoiceType: 3) non-blockingly when a fiscalized bill is voided
         void reportInvoiceToFbrBackend({
@@ -348,6 +511,39 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
           </div>
         </div>
 
+        {((dateFilter === 'all' && allLoading) || (dateFilter === 'custom' && customLoading)) && (
+          <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <Loader2 className="w-3.5 h-3.5 animate-spin brand-text" />
+            <span>
+              {dateFilter === 'custom'
+                ? `Loading bills for ${customDate}...`
+                : 'Loading sales history from cloud...'}
+            </span>
+          </div>
+        )}
+
+        {((dateFilter === 'all' && allError) || (dateFilter === 'custom' && customError)) && (
+          <div className="px-4 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {dateFilter === 'all' ? allError : customError} (Showing cached/live recent bills)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                dateFilter === 'all'
+                  ? void loadAllHistoryPage(true)
+                  : void loadCustomDatePage(customDate, true)
+              }
+              className="rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
@@ -366,7 +562,9 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
               {filteredSales.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                    No sales bills recorded for this filter.
+                    {(dateFilter === 'all' && allLoading) || (dateFilter === 'custom' && customLoading)
+                      ? 'Loading bills...'
+                      : 'No sales bills recorded for this filter.'}
                   </td>
                 </tr>
               ) : (
@@ -519,6 +717,40 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
             </tbody>
           </table>
         </div>
+
+        {(dateFilter === 'all' || (dateFilter === 'custom' && customDate !== todayKey)) && (
+          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
+            <span className="font-mono tabular-nums">
+              Showing {filteredSales.length} loaded bill{filteredSales.length === 1 ? '' : 's'}
+            </span>
+            {dateFilter === 'all' && allHasMore && (
+              <button
+                type="button"
+                disabled={allLoadingMore}
+                onClick={() => void loadAllHistoryPage(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {allLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {allLoadingMore
+                    ? 'Loading Older Bills...'
+                    : `Load More Bills (+${LIVE_WINDOW_LIMITS.SALES_PAGE_SIZE})`}
+                </span>
+              </button>
+            )}
+            {dateFilter === 'custom' && customDate !== todayKey && customHasMore && (
+              <button
+                type="button"
+                disabled={customLoadingMore}
+                onClick={() => void loadCustomDatePage(customDate, false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {customLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{customLoadingMore ? 'Loading More...' : 'Load More Bills for Date'}</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Sale Inspection Modal */}
