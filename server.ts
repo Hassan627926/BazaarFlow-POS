@@ -4,6 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createApiRouter } from './server/apiRouter.ts';
+import { attachOptionalAuth } from './server/authMiddleware.ts';
+import { createGlobalApiLimiter } from './server/rateLimiters.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
@@ -18,8 +20,8 @@ async function startServer(): Promise<void> {
   // Guard against oversized JSON bodies
   app.use(express.json({ limit: '1mb' }));
 
-  // Mount all backend API endpoints under /api/*
-  app.use('/api', createApiRouter());
+  // Attach optional verified UID + enforce global /api/* rate limit (120 req/min per IP+UID)
+  app.use('/api', attachOptionalAuth, createGlobalApiLimiter(), createApiRouter());
 
   if (IS_PRODUCTION) {
     const distDir = path.resolve(process.cwd(), 'dist');

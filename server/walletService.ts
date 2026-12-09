@@ -45,6 +45,7 @@ export interface WalletInitiateResult {
 }
 
 export interface WalletVerifyInput {
+  storeId: string;
   provider: WalletProvider;
   environment: WalletEnvironment;
   txnRef: string;
@@ -55,6 +56,7 @@ export interface WalletVerifyInput {
 
 export interface WalletVerifyResult {
   ok: boolean;
+  httpStatus?: number;
   provider: WalletProvider;
   environment: WalletEnvironment;
   mode: WalletGatewayMode;
@@ -539,9 +541,37 @@ export async function initiateWalletPayment(
 
 export function verifyWalletPayment(input: WalletVerifyInput): WalletVerifyResult {
   const existing = walletSessions.get(input.txnRef);
-  const mode: WalletGatewayMode =
-    existing?.mode ??
-    (input.environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual');
+  const fallbackMode: WalletGatewayMode =
+    input.environment === 'sandbox' ? 'sandbox_simulated' : 'merchant_qr_manual';
+
+  // Return uniform 403 whether txnRef is missing or belongs to another store (prevents txnRef enumeration)
+  if (!existing || existing.storeId !== input.storeId) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      provider: input.provider,
+      environment: input.environment,
+      mode: fallbackMode,
+      txnRef: input.txnRef,
+      status: 'pending',
+      error: 'You are not authorized to access or verify this wallet transaction.',
+    };
+  }
+
+  if (existing.provider !== input.provider) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      provider: input.provider,
+      environment: input.environment,
+      mode: existing.mode,
+      txnRef: input.txnRef,
+      status: existing.status,
+      error: 'Payment provider does not match this transaction reference.',
+    };
+  }
+
+  const mode: WalletGatewayMode = existing.mode ?? fallbackMode;
 
   if (
     (input.action === 'simulate_paid' || input.action === 'simulate_failed') &&
@@ -549,44 +579,28 @@ export function verifyWalletPayment(input: WalletVerifyInput): WalletVerifyResul
   ) {
     return {
       ok: false,
+      httpStatus: 400,
       provider: input.provider,
       environment: input.environment,
       mode,
       txnRef: input.txnRef,
-      status: existing?.status ?? 'pending',
+      status: existing.status,
       error: 'Sandbox simulation actions are not permitted in Production mode.',
     };
   }
 
   if (input.action === 'simulate_paid' || input.action === 'confirm_manual') {
     const paidAt = new Date().toISOString();
-    const payerMobile = (input.payerMobile || existing?.payerMobile || '').trim().slice(0, 24) || undefined;
-    if (existing) {
-      existing.status = 'paid';
-      existing.paidAt = paidAt;
-      if (payerMobile) existing.payerMobile = payerMobile;
-      saveSession(existing);
-    } else {
-      saveSession({
-        txnRef: input.txnRef,
-        provider: input.provider,
-        environment: input.environment,
-        mode,
-        storeId: 'pos',
-        storeName: 'POS Store',
-        amount: input.amount ?? 0,
-        currency: 'PKR',
-        tillOrStoreId: '',
-        accountNumber: '',
-        payerMobile,
-        status: 'paid',
-        qrData: '',
-        createdAt: paidAt,
-        paidAt,
-      });
-    }
+    const payerMobile =
+      (input.payerMobile || existing.payerMobile || '').trim().slice(0, 24) || undefined;
+    existing.status = 'paid';
+    existing.paidAt = paidAt;
+    if (payerMobile) existing.payerMobile = payerMobile;
+    saveSession(existing);
+
     return {
       ok: true,
+      httpStatus: 200,
       provider: input.provider,
       environment: input.environment,
       mode,
@@ -602,12 +616,11 @@ export function verifyWalletPayment(input: WalletVerifyInput): WalletVerifyResul
   }
 
   if (input.action === 'simulate_failed') {
-    if (existing) {
-      existing.status = 'failed';
-      saveSession(existing);
-    }
+    existing.status = 'failed';
+    saveSession(existing);
     return {
       ok: true,
+      httpStatus: 200,
       provider: input.provider,
       environment: input.environment,
       mode,
@@ -619,17 +632,18 @@ export function verifyWalletPayment(input: WalletVerifyInput): WalletVerifyResul
 
   return {
     ok: true,
+    httpStatus: 200,
     provider: input.provider,
     environment: input.environment,
     mode,
     txnRef: input.txnRef,
-    status: existing?.status ?? 'pending',
-    payerMobile: existing?.payerMobile,
-    paidAt: existing?.paidAt,
+    status: existing.status,
+    payerMobile: existing.payerMobile,
+    paidAt: existing.paidAt,
     message:
-      existing?.status === 'paid'
+      existing.status === 'paid'
         ? 'Payment verified.'
-        : existing?.status === 'failed'
+        : existing.status === 'failed'
         ? 'Payment failed or declined.'
         : 'Still waiting for customer payment confirmation.',
   };

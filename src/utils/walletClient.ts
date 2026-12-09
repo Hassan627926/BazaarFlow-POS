@@ -84,6 +84,7 @@ async function getBearerHeaders(): Promise<HeadersInit> {
 }
 
 export async function testWalletConnection(params: {
+  storeId: string;
   environment: WalletEnvironment;
   jazzcashEnabled: boolean;
   jazzcashTillId: string;
@@ -151,6 +152,7 @@ export async function verifyDigitalPayment(params: {
     method: 'POST',
     headers,
     body: JSON.stringify({
+      storeId: params.store.id,
       provider: params.provider,
       environment: getStoreWalletEnvironment(params.store),
       txnRef: params.txnRef,

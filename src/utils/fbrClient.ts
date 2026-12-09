@@ -63,6 +63,7 @@ export async function generateQrDataUrl(text: string, width = 160): Promise<stri
 }
 
 export async function testFbrConnection(params: {
+  storeId: string;
   environment: FbrEnvironment;
   posId: string;
 }): Promise<FbrApiTestResult> {

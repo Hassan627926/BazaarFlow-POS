@@ -95,11 +95,41 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAu
   };
 }
 
+export async function attachOptionalAuth(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    next();
+    return;
+  }
+
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) {
+    next();
+    return;
+  }
+
+  try {
+    req.auth = await verifyFirebaseIdToken(token);
+  } catch {
+    // Ignore invalid tokens here; requireAuth will enforce 401 on protected routes
+  }
+  next();
+}
+
 export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  if (req.auth?.uid) {
+    next();
+    return;
+  }
+
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
     res.status(401).json({

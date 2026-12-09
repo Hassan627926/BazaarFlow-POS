@@ -316,6 +316,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setFbrTestNotice(null);
     try {
       const res = await testFbrConnection({
+        storeId: store.id,
         environment: fbrEnvironment,
         posId: cleanPosId,
       });
@@ -344,6 +345,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setWalletTestNotice(null);
     try {
       const res = await testWalletConnection({
+        storeId: store.id,
         environment: walletEnvironment,
         jazzcashEnabled,
         jazzcashTillId: jazzcashTillId.trim().slice(0, BLUEPRINT_LIMITS.WALLET_TILL_ID_MAX),
