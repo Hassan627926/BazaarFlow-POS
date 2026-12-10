@@ -69,6 +69,7 @@ import {
   type PrintJob,
   type Product,
   type PurchaseBill,
+  type ReturnRecord,
   type Sale,
   type StockLog,
   type StoreConfig,
@@ -81,11 +82,13 @@ import {
   formatMoney,
   formatSalePaymentLabel,
   generateSafeId,
+  getSaleTenderBreakdown,
   getTodayDateKey,
   refreshApp,
   RESTAURANT_STARTER_PRODUCTS,
   RETAIL_STARTER_PRODUCTS,
 } from './utils/posHelpers';
+import { getReturnCashInflow, getReturnCashOutflow } from './utils/returnTransactions';
 import {
   initKitchenAudioUnlock,
   playBillClearedChime,
@@ -117,6 +120,7 @@ import { isStoreFbrReady, reportSaleToFbrAndSyncFirestore } from './utils/fbrCli
 import {
   getTimestampMillis,
   LIVE_WINDOW_LIMITS,
+  mergeCreatedAtRecords,
   mergeSalesRecords,
   resolveStoreQueryScope,
   subscribeWithIndexFallback,
@@ -217,6 +221,7 @@ function POSWorkspace() {
   const [supplierPayments, setSupplierPayments] = useState<SupplierPayment[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [returns, setReturns] = useState<ReturnRecord[]>([]);
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
   const [kotTickets, setKotTickets] = useState<KotTicket[]>([]);
   const [counterPrintJobs, setCounterPrintJobs] = useState<CounterPrintJob[]>([]);
@@ -548,6 +553,7 @@ function POSWorkspace() {
         setSupplierPayments([]);
         setEmployees([]);
         setExpenses([]);
+        setReturns([]);
         setCashShifts([]);
         setKotTickets([]);
         setCounterPrintJobs([]);
@@ -2133,6 +2139,81 @@ function POSWorkspace() {
     cashExpensesNeededImmediately,
   ]);
 
+  // Subscribe to partial returns & exchange credit notes for workspace
+  const returnsNeededImmediately =
+    activeTab === 'sales' || activeTab === 'cash_expenses' || activeTab === 'analytics';
+
+  useEffect(() => {
+    if (!user || !workspaceStoreId || isStandaloneWaiterMode || !counterQueryReady) {
+      setReturns([]);
+      return;
+    }
+
+    const cachePrefix = `${user.uid}_${workspaceStoreId}`;
+    const queryConstraint = isStandaloneCounterMode
+      ? where('storeId', '==', workspaceStoreId)
+      : where('ownerId', '==', user.uid);
+    const cachedReturns = readWarmCache<ReturnRecord[]>(`${cachePrefix}_returns`);
+    if (cachedReturns) setReturns(cachedReturns);
+
+    let unsubReturns: (() => void) | null = null;
+    let delayTimer: number | null = null;
+    let disposed = false;
+
+    const attachReturnsListener = () => {
+      if (disposed) return;
+      const returnsPath = `stores/${workspaceStoreId}/returns`;
+      unsubReturns = subscribeWithIndexFallback({
+        label: 'returns',
+        primaryQuery: query(
+          collection(db, returnsPath),
+          queryConstraint,
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.RETURNS)
+        ),
+        fallbackQuery: query(collection(db, returnsPath), queryConstraint, limit(250)),
+        onNext: (snap) => {
+          if (snap.metadata.fromCache && snap.empty && cachedReturns && cachedReturns.length > 0) {
+            return;
+          }
+          reportCollectionPendingWrites(
+            'returns',
+            snap.docs.filter((d) => d.metadata.hasPendingWrites).length
+          );
+          const list = mergeCreatedAtRecords(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<ReturnRecord, 'id'>),
+            }))
+          ).slice(0, LIVE_WINDOW_LIMITS.RETURNS);
+          setReturns(list);
+          window.setTimeout(() => writeWarmCache(`${cachePrefix}_returns`, list.slice(0, 80)), 0);
+        },
+        onError: (err) => reportSnapshotError(err, OperationType.LIST, returnsPath),
+      });
+    };
+
+    if (returnsNeededImmediately) {
+      attachReturnsListener();
+    } else {
+      delayTimer = window.setTimeout(attachReturnsListener, 1200);
+    }
+
+    return () => {
+      disposed = true;
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
+      reportCollectionPendingWrites('returns', 0);
+      unsubReturns?.();
+    };
+  }, [
+    user,
+    workspaceStoreId,
+    isStandaloneWaiterMode,
+    isStandaloneCounterMode,
+    counterQueryReady,
+    returnsNeededImmediately,
+  ]);
+
   // Subscribe to suppliers, purchaseBills, and supplierPayments for Owner Suppliers & Cash Drawer sync
   const suppliersNeededImmediately =
     activeTab === 'suppliers' || activeTab === 'cash_expenses';
@@ -2316,6 +2397,86 @@ function POSWorkspace() {
     isStandaloneCounterMode,
     suppliersNeededImmediately,
   ]);
+
+  const openShiftExpectedCash = useMemo(() => {
+    const openShift = cashShifts.find((s) => s.status === 'open');
+    if (!openShift) return undefined;
+    const closedList = cashShifts
+      .filter((s) => s.status === 'closed')
+      .sort((a, b) => {
+        const tA = a.closedAt?.toMillis?.() ?? a.openedAt?.toMillis?.() ?? 0;
+        const tB = b.closedAt?.toMillis?.() ?? b.openedAt?.toMillis?.() ?? 0;
+        return tB - tA;
+      });
+    const lastClosedMs = closedList[0]?.closedAt?.toMillis?.() ?? closedList[0]?.updatedAt?.toMillis?.() ?? 0;
+    const shiftStartMs = openShift.openedAt?.toMillis?.() ?? openShift.createdAt?.toMillis?.() ?? 0;
+
+    const inShift = (dateKey: string, ms: number | null) =>
+      shiftStartMs > 0
+        ? ms !== null
+          ? ms >= shiftStartMs - 2000
+          : dateKey >= openShift.dateKey
+        : ms === null
+        ? dateKey >= openShift.dateKey
+        : ms > lastClosedMs && ms >= Date.now() - 10000;
+
+    let cashSalesTotal = 0;
+    for (const s of sales) {
+      if (s.status !== 'completed') continue;
+      if (!inShift(s.dateKey, s.createdAt?.toMillis?.() ?? null)) continue;
+      cashSalesTotal += getSaleTenderBreakdown(s).cash;
+    }
+
+    let cashRecoveriesTotal = 0;
+    for (const entry of customerLedger) {
+      if (entry.type !== 'payment' || entry.paymentMethod !== 'cash') continue;
+      if (entry.dateKey < openShift.dateKey) continue;
+      if (!inShift(entry.dateKey, entry.createdAt?.toMillis?.() ?? null)) continue;
+      cashRecoveriesTotal += entry.amount;
+    }
+
+    let cashExpensesTotal = 0;
+    for (const exp of expenses) {
+      if (exp.paymentMethod !== 'cash' || exp.dateKey < openShift.dateKey) continue;
+      if (!inShift(exp.dateKey, exp.createdAt?.toMillis?.() ?? null)) continue;
+      cashExpensesTotal += exp.amount;
+    }
+
+    const voidedBillIds = new Set(
+      purchaseBills.filter((b) => b.status === 'voided').map((b) => b.id)
+    );
+    let cashSupplierPaidTotal = 0;
+    for (const entry of supplierPayments) {
+      if (entry.type !== 'payment' || entry.paymentMethod !== 'cash') continue;
+      if (entry.billId && voidedBillIds.has(entry.billId)) continue;
+      if (entry.dateKey < openShift.dateKey) continue;
+      if (!inShift(entry.dateKey, entry.createdAt?.toMillis?.() ?? null)) continue;
+      cashSupplierPaidTotal += entry.amount;
+    }
+
+    let cashReturnsTotal = 0;
+    let cashExchangeInTotal = 0;
+    for (const ret of returns) {
+      if (ret.dateKey < openShift.dateKey) continue;
+      if (!inShift(ret.dateKey, ret.createdAt?.toMillis?.() ?? null)) continue;
+      cashReturnsTotal += getReturnCashOutflow(ret);
+      cashExchangeInTotal += getReturnCashInflow(ret);
+    }
+
+    return Number(
+      (
+        openShift.openingCash +
+        cashSalesTotal +
+        cashRecoveriesTotal +
+        cashExchangeInTotal +
+        (openShift.cashInAdjustments ?? 0) -
+        cashExpensesTotal -
+        cashSupplierPaidTotal -
+        cashReturnsTotal -
+        (openShift.cashOutAdjustments ?? 0)
+      ).toFixed(2)
+    );
+  }, [cashShifts, sales, customerLedger, expenses, purchaseBills, supplierPayments, returns]);
 
   const pendingKotTickets = useMemo(() => {
     return kotTickets
@@ -3944,6 +4105,7 @@ function POSWorkspace() {
                       products={products}
                       employees={employees}
                       customers={customers}
+                      returns={returns}
                       ownerId={workspaceOwnerId}
                       actorName={
                         lockedCounterEmployee?.name ||
@@ -3952,6 +4114,8 @@ function POSWorkspace() {
                         user.email ||
                         undefined
                       }
+                      lockedEmployee={lockedCounterEmployee}
+                      openShiftExpectedCash={openShiftExpectedCash}
                       queryScope={resolveStoreQueryScope({
                         storeId: workspaceStore.id,
                         ownerId: user.uid,
@@ -4001,6 +4165,7 @@ function POSWorkspace() {
                         customerLedger={customerLedger}
                         supplierPayments={supplierPayments}
                         purchaseBills={purchaseBills}
+                        returns={returns}
                         employees={employees}
                         lockedEmployee={lockedCounterEmployee}
                         allowDeleteExpense={!isStandaloneCounterMode}
@@ -4027,6 +4192,7 @@ function POSWorkspace() {
                       employees={employees}
                       expenses={expenses}
                       customerLedger={customerLedger}
+                      returns={returns}
                       queryScope={resolveStoreQueryScope({
                         storeId: workspaceStore.id,
                         ownerId: user.uid,
@@ -4090,6 +4256,16 @@ function POSWorkspace() {
                     sale:
                       sales.find((s) => s.id === printJob.sale.id) ??
                       printJob.sale,
+                  }
+                : printJob.type === 'return_slip'
+                ? {
+                    ...printJob,
+                    returnRecord:
+                      returns.find((r) => r.id === printJob.returnRecord.id) ??
+                      printJob.returnRecord,
+                    originalSale: printJob.originalSale
+                      ? sales.find((s) => s.id === printJob.originalSale!.id) ?? printJob.originalSale
+                      : undefined,
                   }
                 : printJob
             }

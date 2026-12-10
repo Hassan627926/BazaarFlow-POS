@@ -5,6 +5,7 @@ import type {
   Product,
   ProductVariant,
   PurchaseBill,
+  ReturnRecord,
   Sale,
   StoreConfig,
   Supplier,
@@ -126,7 +127,8 @@ export interface TopProductAnalyticsRow {
  */
 export function computeTopProductsAnalytics(
   completedSales: Sale[],
-  limit = 8
+  limit = 8,
+  returns: ReturnRecord[] = []
 ): TopProductAnalyticsRow[] {
   const map = new Map<string, TopProductAnalyticsRow>();
   for (const sale of completedSales) {
@@ -151,13 +153,47 @@ export function computeTopProductsAnalytics(
       map.set(item.productId, cur);
     }
   }
+
+  for (const ret of returns) {
+    for (const rItem of ret.items ?? []) {
+      const cur = map.get(rItem.productId) ?? {
+        name: rItem.name,
+        qty: 0,
+        revenue: 0,
+        profit: 0,
+      };
+      const retNetRev = Math.max(0, (rItem.lineRefundSubtotal || 0) - (rItem.lineRefundDiscount || 0));
+      const retCost = (rItem.costPrice || 0) * (rItem.returnQty || 0);
+      cur.qty -= rItem.returnQty || 0;
+      cur.revenue -= retNetRev;
+      cur.profit -= retNetRev - retCost;
+      map.set(rItem.productId, cur);
+    }
+
+    for (const exItem of ret.exchangeItems ?? []) {
+      const cur = map.get(exItem.productId) ?? {
+        name: exItem.name,
+        qty: 0,
+        revenue: 0,
+        profit: 0,
+      };
+      const exNetRev = Number(exItem.lineTotal) || 0;
+      const exCost = (Number(exItem.costPrice) || 0) * (Number(exItem.quantity) || 0);
+      cur.qty += Number(exItem.quantity) || 0;
+      cur.revenue += exNetRev;
+      cur.profit += exNetRev - exCost;
+      map.set(exItem.productId, cur);
+    }
+  }
+
   return Array.from(map.values())
     .map((row) => ({
       name: row.name,
-      qty: Number(row.qty.toFixed(2)),
+      qty: Math.max(0, Number(row.qty.toFixed(2))),
       revenue: Number(row.revenue.toFixed(2)),
       profit: Number(row.profit.toFixed(2)),
     }))
+    .filter((row) => row.qty > 0 || row.revenue > 0)
     .sort((a, b) => b.revenue - a.revenue)
     .slice(0, limit);
 }
@@ -380,23 +416,44 @@ export function exportDailySummaryCSV(
   store: StoreConfig,
   dateKey: string,
   sales: Sale[],
-  expenses: Expense[] = []
+  expenses: Expense[] = [],
+  returns: ReturnRecord[] = []
 ): void {
   const daySales = sales.filter((s) => s.dateKey === dateKey);
   const dayExpenses = expenses.filter((e) => e.dateKey === dateKey);
+  const dayReturns = returns.filter((r) => r.dateKey === dateKey);
   const completed = daySales.filter((s) => s.status === 'completed');
   const voided = daySales.filter((s) => s.status === 'voided');
 
-  const totalRevenue = completed.reduce((acc, s) => acc + s.total, 0);
-  const totalCost = completed.reduce((acc, s) => acc + s.totalCost, 0);
-  const grossProfit = completed.reduce((acc, s) => acc + s.profit, 0);
+  const returnRevenueDelta = dayReturns.reduce(
+    (acc, r) => acc + ((r.exchangeNewTotal ?? 0) - r.refundTotal),
+    0
+  );
+  const returnCostDelta = dayReturns.reduce(
+    (acc, r) => acc + ((r.exchangeNewCostTotal ?? 0) - r.returnCostTotal),
+    0
+  );
+  const returnProfitDelta = dayReturns.reduce((acc, r) => {
+    const exProfit = (r.exchangeNewSubtotal ?? 0) - (r.exchangeNewCostTotal ?? 0);
+    const retProfitLost = r.refundSubtotal - r.refundDiscount - r.returnCostTotal;
+    return acc + (exProfit - retProfitLost);
+  }, 0);
+  const returnTaxDelta = dayReturns.reduce(
+    (acc, r) => acc + ((r.exchangeNewTax ?? 0) - r.refundTax),
+    0
+  );
+  const totalRefundsIssued = dayReturns.reduce((acc, r) => acc + r.refundTotal, 0);
+
+  const totalRevenue = Math.max(0, completed.reduce((acc, s) => acc + s.total, 0) + returnRevenueDelta);
+  const totalCost = Math.max(0, completed.reduce((acc, s) => acc + s.totalCost, 0) + returnCostDelta);
+  const grossProfit = completed.reduce((acc, s) => acc + s.profit, 0) + returnProfitDelta;
   const totalExpenses = dayExpenses.reduce((acc, e) => acc + e.amount, 0);
   const netProfitAfterExpenses = grossProfit - totalExpenses;
-  const totalTax = completed.reduce((acc, s) => acc + s.taxAmount, 0);
+  const totalTax = Math.max(0, completed.reduce((acc, s) => acc + s.taxAmount, 0) + returnTaxDelta);
   const totalDiscount = completed.reduce((acc, s) => acc + s.discount, 0);
   const totalServiceCharge = completed.reduce((acc, s) => acc + (s.serviceChargeAmount ?? 0), 0);
   const totalDeliveryFee = completed.reduce((acc, s) => acc + (s.deliveryFee ?? 0), 0);
-  const { cashTotal, cardTotal, qrTotal } = completed.reduce(
+  const rawTenders = completed.reduce(
     (acc, s) => {
       const breakdown = getSaleTenderBreakdown(s);
       return {
@@ -408,7 +465,34 @@ export function exportDailySummaryCSV(
     { cashTotal: 0, cardTotal: 0, qrTotal: 0 }
   );
 
-  const creditIssued = completed.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
+  let cashTotal = rawTenders.cashTotal;
+  let cardTotal = rawTenders.cardTotal;
+  let qrTotal = rawTenders.qrTotal;
+  for (const r of dayReturns) {
+    if (r.refundMethod === 'cash') {
+      cashTotal -= r.cashRefundedAmount ?? r.refundTotal;
+    } else if (r.refundMethod === 'udhaar_adjust') {
+      cashTotal -= r.cashRefundedAmount ?? 0;
+    } else if (r.refundMethod === 'exchange_net') {
+      const delta = r.netExchangeDelta ?? 0;
+      const method = r.exchangeNetMethod ?? 'cash';
+      if (delta < 0) {
+        if (method === 'cash') cashTotal -= r.cashRefundedAmount ?? Math.abs(delta);
+        else if (method === 'card') cardTotal -= Math.abs(delta);
+        else if (method === 'bank_qr') qrTotal -= Math.abs(delta);
+      } else if (delta > 0) {
+        if (method === 'cash') cashTotal += delta;
+        else if (method === 'card') cardTotal += delta;
+        else if (method === 'bank_qr') qrTotal += delta;
+      }
+    }
+  }
+
+  const creditIssued = Math.max(
+    0,
+    completed.reduce((acc, s) => acc + getSaleCreditAmount(s), 0) -
+      dayReturns.reduce((acc, r) => acc + (r.creditReversed ?? 0), 0)
+  );
 
   const rows: (string | number)[][] = [
     ['DAILY OWNER SUMMARY REPORT'],
@@ -420,7 +504,9 @@ export function exportDailySummaryCSV(
     ['METRIC', 'VALUE'],
     ['Completed Orders', completed.length],
     ['Voided Orders', voided.length],
-    ['Gross Revenue', totalRevenue.toFixed(2)],
+    ['Returns / Exchanges Count', dayReturns.length],
+    ['Total Returns Value', totalRefundsIssued.toFixed(2)],
+    ['Net Revenue (After Returns)', totalRevenue.toFixed(2)],
     ['Total Cost of Goods (COGS)', totalCost.toFixed(2)],
     ['Gross Profit', grossProfit.toFixed(2)],
     ['Daily Expenses', totalExpenses.toFixed(2)],
@@ -429,10 +515,10 @@ export function exportDailySummaryCSV(
     ['Service Charges Collected', totalServiceCharge.toFixed(2)],
     ['Delivery Fees Collected', totalDeliveryFee.toFixed(2)],
     ['Discounts Granted', totalDiscount.toFixed(2)],
-    ['Cash Sales', cashTotal.toFixed(2)],
-    ['Card Sales', cardTotal.toFixed(2)],
-    ['Bank / QR Sales', qrTotal.toFixed(2)],
-    ['Udhaar / Credit Issued', creditIssued.toFixed(2)],
+    ['Net Cash Sales', cashTotal.toFixed(2)],
+    ['Net Card Sales', cardTotal.toFixed(2)],
+    ['Net Bank / QR Sales', qrTotal.toFixed(2)],
+    ['Net Udhaar / Credit Issued', creditIssued.toFixed(2)],
     [],
     ['INVOICE BREAKDOWN'],
     [

@@ -292,6 +292,7 @@ service cloud.firestore {
           'fbrVoidStatus', 'fbrVoidError',
           'digitalProvider', 'digitalTxnRef', 'digitalPaymentStatus', 'digitalPayerMobile', 'digitalPaidAt',
           'clientSaleId', 'syncSource',
+          'returnedQtyByKey', 'totalReturnedAmount',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -354,6 +355,65 @@ service cloud.firestore {
         (!('digitalPaidAt' in data) || (data.digitalPaidAt is string && data.digitalPaidAt.size() <= 64)) &&
         (!('clientSaleId' in data) || isValidId(data.clientSaleId)) &&
         (!('syncSource' in data) || data.syncSource in ['server', 'offline_outbox']) &&
+        (!('returnedQtyByKey' in data) || (data.returnedQtyByKey is map && data.returnedQtyByKey.size() <= 100)) &&
+        (!('totalReturnedAmount' in data) || (data.totalReturnedAmount is number && data.totalReturnedAmount >= 0 && data.totalReturnedAmount <= 100000000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReturnRecord(data, storeId) {
+      return data.keys().hasAll([
+          'ownerId', 'storeId', 'creditNoteNumber', 'originalSaleId', 'originalInvoiceNumber',
+          'dateKey', 'items', 'refundSubtotal', 'refundDiscount', 'refundTax', 'refundTotal',
+          'returnCostTotal', 'refundMethod', 'reason', 'actorUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'storeId', 'creditNoteNumber', 'originalSaleId', 'originalInvoiceNumber',
+          'dateKey', 'items', 'exchangeItems', 'refundSubtotal', 'refundDiscount', 'refundTax',
+          'refundTotal', 'returnCostTotal', 'exchangeNewSubtotal', 'exchangeNewTax',
+          'exchangeNewTotal', 'exchangeNewCostTotal', 'netExchangeDelta', 'exchangeNetMethod',
+          'replacementSaleId', 'refundMethod', 'creditReversed', 'cashRefundedAmount',
+          'creditNoteAmount', 'customerId', 'customerName', 'customerPhone', 'reason',
+          'employeeId', 'employeeName', 'actorUid', 'fbrStatus', 'fbrCreditNoteNumber',
+          'fbrQrData', 'fbrEnvironment', 'fbrError', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.storeId) &&
+        data.storeId == storeId &&
+        data.creditNoteNumber is string && data.creditNoteNumber.size() >= 1 && data.creditNoteNumber.size() <= 40 &&
+        isValidId(data.originalSaleId) &&
+        data.originalInvoiceNumber is string && data.originalInvoiceNumber.size() >= 1 && data.originalInvoiceNumber.size() <= 40 &&
+        data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0] is map &&
+        (!('exchangeItems' in data) || (data.exchangeItems is list && data.exchangeItems.size() <= 100 && (data.exchangeItems.size() == 0 || data.exchangeItems[0] is map))) &&
+        data.refundSubtotal is number && data.refundSubtotal >= 0 && data.refundSubtotal <= 100000000 &&
+        data.refundDiscount is number && data.refundDiscount >= 0 && data.refundDiscount <= 100000000 &&
+        data.refundTax is number && data.refundTax >= 0 && data.refundTax <= 100000000 &&
+        data.refundTotal is number && data.refundTotal >= 0 && data.refundTotal <= 100000000 &&
+        data.returnCostTotal is number && data.returnCostTotal >= 0 && data.returnCostTotal <= 100000000 &&
+        (!('exchangeNewSubtotal' in data) || (data.exchangeNewSubtotal is number && data.exchangeNewSubtotal >= 0 && data.exchangeNewSubtotal <= 100000000)) &&
+        (!('exchangeNewTax' in data) || (data.exchangeNewTax is number && data.exchangeNewTax >= 0 && data.exchangeNewTax <= 100000000)) &&
+        (!('exchangeNewTotal' in data) || (data.exchangeNewTotal is number && data.exchangeNewTotal >= 0 && data.exchangeNewTotal <= 100000000)) &&
+        (!('exchangeNewCostTotal' in data) || (data.exchangeNewCostTotal is number && data.exchangeNewCostTotal >= 0 && data.exchangeNewCostTotal <= 100000000)) &&
+        (!('netExchangeDelta' in data) || (data.netExchangeDelta is number && data.netExchangeDelta >= -100000000 && data.netExchangeDelta <= 100000000)) &&
+        (!('exchangeNetMethod' in data) || data.exchangeNetMethod in ['cash', 'card', 'bank_qr']) &&
+        (!('replacementSaleId' in data) || isValidId(data.replacementSaleId)) &&
+        data.refundMethod in ['cash', 'credit_note', 'udhaar_adjust', 'exchange_net'] &&
+        (!('creditReversed' in data) || (data.creditReversed is number && data.creditReversed >= 0 && data.creditReversed <= 100000000)) &&
+        (!('cashRefundedAmount' in data) || (data.cashRefundedAmount is number && data.cashRefundedAmount >= 0 && data.cashRefundedAmount <= 100000000)) &&
+        (!('creditNoteAmount' in data) || (data.creditNoteAmount is number && data.creditNoteAmount >= 0 && data.creditNoteAmount <= 100000000)) &&
+        (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 128)) &&
+        (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 80)) &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 200 &&
+        (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128)) &&
+        (!('employeeName' in data) || (data.employeeName is string && data.employeeName.size() <= 80)) &&
+        isValidId(data.actorUid) &&
+        (!('fbrStatus' in data) || data.fbrStatus in ['not_required', 'pending', 'verified', 'failed']) &&
+        (!('fbrCreditNoteNumber' in data) || (data.fbrCreditNoteNumber is string && data.fbrCreditNoteNumber.size() <= 64)) &&
+        (!('fbrQrData' in data) || (data.fbrQrData is string && data.fbrQrData.size() <= 512)) &&
+        (!('fbrEnvironment' in data) || data.fbrEnvironment in ['sandbox', 'production']) &&
+        (!('fbrError' in data) || (data.fbrError is string && data.fbrError.size() <= 200)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -377,7 +437,7 @@ service cloud.firestore {
         data.change is number && data.change >= -10000000 && data.change <= 10000000 &&
         data.previousStock is number && data.previousStock >= 0 && data.previousStock <= 10000000 &&
         data.newStock is number && data.newStock >= 0 && data.newStock <= 10000000 &&
-        data.reason in ['restock', 'sale', 'void_restore', 'damage', 'adjustment'] &&
+        data.reason in ['restock', 'sale', 'void_restore', 'return_restore', 'damage', 'adjustment'] &&
         data.note is string && data.note.size() <= 160 &&
         data.createdAt is timestamp;
     }
@@ -395,8 +455,8 @@ service cloud.firestore {
         isValidId(data.ownerId) &&
         isValidId(data.storeId) &&
         data.storeId == storeId &&
-        data.action in ['sale_void'] &&
-        data.targetCollection in ['sales'] &&
+        data.action in ['sale_void', 'sale_return'] &&
+        data.targetCollection in ['sales', 'returns'] &&
         isValidId(data.targetId) &&
         (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 40)) &&
         data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 200 &&
@@ -787,10 +847,11 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'ownerId', 'storeId', 'dateKey', 'status', 'openedBy', 'closedBy',
-          'openingCash', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
-          'cashSupplierPaidTotal', 'cashInAdjustments', 'cashOutAdjustments',
-          'expectedClosingCash', 'actualClosingCash', 'difference',
-          'notes', 'openedAt', 'closedAt', 'createdAt', 'updatedAt'
+          'openingCash', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashReturnsTotal',
+          'cashExchangeInTotal', 'cashExpensesTotal', 'cashSupplierPaidTotal',
+          'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
+          'actualClosingCash', 'difference', 'notes', 'openedAt', 'closedAt',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
         isValidId(data.storeId) &&
@@ -802,6 +863,8 @@ service cloud.firestore {
         data.openingCash is number && data.openingCash >= 0 && data.openingCash <= 100000000 &&
         data.cashSalesTotal is number && data.cashSalesTotal >= 0 && data.cashSalesTotal <= 100000000 &&
         (!('cashRecoveriesTotal' in data) || (data.cashRecoveriesTotal is number && data.cashRecoveriesTotal >= 0 && data.cashRecoveriesTotal <= 100000000)) &&
+        (!('cashReturnsTotal' in data) || (data.cashReturnsTotal is number && data.cashReturnsTotal >= 0 && data.cashReturnsTotal <= 100000000)) &&
+        (!('cashExchangeInTotal' in data) || (data.cashExchangeInTotal is number && data.cashExchangeInTotal >= 0 && data.cashExchangeInTotal <= 100000000)) &&
         data.cashExpensesTotal is number && data.cashExpensesTotal >= 0 && data.cashExpensesTotal <= 100000000 &&
         (!('cashSupplierPaidTotal' in data) || (data.cashSupplierPaidTotal is number && data.cashSupplierPaidTotal >= 0 && data.cashSupplierPaidTotal <= 100000000)) &&
         data.cashInAdjustments is number && data.cashInAdjustments >= 0 && data.cashInAdjustments <= 100000000 &&
@@ -1384,7 +1447,75 @@ service cloud.firestore {
                   waiterCanSettleBills(storeId)
                 )
               )
+            ) ||
+            // Action 4: Partial Return / Exchange cumulative tracking (invoice financials & completed status remain immutable)
+            (
+              existing().status == 'completed' &&
+              incoming().status == 'completed' &&
+              'returnedQtyByKey' in incoming() &&
+              'totalReturnedAmount' in incoming() &&
+              incoming().totalReturnedAmount >= 0 &&
+              incoming().totalReturnedAmount <= existing().total &&
+              (!('totalReturnedAmount' in existing()) || incoming().totalReturnedAmount >= existing().totalReturnedAmount) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'returnedQtyByKey', 'totalReturnedAmount', 'updatedAt'
+              ]) && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId) && counterCanVoidBills(storeId))
+              )
             )
+          );
+
+        allow delete: if false;
+      }
+
+      // ── /stores/{storeId}/returns/{returnId} ──────────────────────────────
+      match /returns/{returnId} {
+        allow get: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(returnId) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+          );
+
+        allow list: if isAuthenticatedUser() && (
+          existing().ownerId == request.auth.uid ||
+          (existing().storeId == storeId && isActiveCounterStaff(storeId))
+        );
+
+        allow create: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(returnId) &&
+          isValidReturnRecord(incoming(), storeId) &&
+          incoming().actorUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) && (
+            (incoming().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (
+              isActiveCounterStaff(storeId) &&
+              counterCanVoidBills(storeId) &&
+              incoming().ownerId == storeOwnerId(storeId)
+            )
+          );
+
+        allow update: if isAuthenticatedUser() &&
+          isValidId(storeId) &&
+          isValidId(returnId) &&
+          isValidReturnRecord(incoming(), storeId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().originalSaleId == existing().originalSaleId &&
+          incoming().actorUid == existing().actorUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          storeHasActiveSubscription(storeId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fbrStatus', 'fbrCreditNoteNumber', 'fbrQrData',
+            'fbrEnvironment', 'fbrError', 'updatedAt'
+          ]) && (
+            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+            (existing().storeId == storeId && isActiveCounterStaff(storeId))
           );
 
         allow delete: if false;
@@ -1420,7 +1551,7 @@ service cloud.firestore {
               (
                 incoming().reason == 'sale' ||
                 (isRestaurantStore(storeId) && incoming().reason == 'adjustment') ||
-                (incoming().reason == 'void_restore' && counterCanVoidBills(storeId))
+                (incoming().reason in ['void_restore', 'return_restore'] && counterCanVoidBills(storeId))
               )
             )
           );
@@ -1949,8 +2080,9 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           storeHasActiveSubscription(storeId) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'closedBy', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashExpensesTotal',
-            'cashSupplierPaidTotal', 'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
+            'status', 'closedBy', 'cashSalesTotal', 'cashRecoveriesTotal', 'cashReturnsTotal',
+            'cashExchangeInTotal', 'cashExpensesTotal', 'cashSupplierPaidTotal',
+            'cashInAdjustments', 'cashOutAdjustments', 'expectedClosingCash',
             'actualClosingCash', 'difference', 'notes', 'closedAt', 'updatedAt'
           ]) && (
             (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||

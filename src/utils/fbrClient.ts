@@ -5,6 +5,7 @@ import {
   BLUEPRINT_LIMITS,
   type FbrEnvironment,
   type FbrSyncStatus,
+  type ReturnRecord,
   type Sale,
   type StoreConfig,
 } from '../types';
@@ -202,6 +203,133 @@ export async function reportSaleToFbrAndSyncFirestore(params: {
     );
   } catch {
     // Firestore offline cache or rules lag will not crash checkout
+  }
+
+  return patch;
+}
+
+export interface FbrReturnCreditNotePatch {
+  fbrStatus: FbrSyncStatus;
+  fbrEnvironment: FbrEnvironment;
+  fbrCreditNoteNumber?: string;
+  fbrQrData?: string;
+  fbrError?: string;
+}
+
+export async function reportReturnCreditNoteToFbrAndSyncFirestore(params: {
+  store: StoreConfig;
+  returnRecord: ReturnRecord;
+  originalSale?: Pick<Sale, 'invoiceNumber' | 'fbrInvoiceNumber' | 'paymentMethod' | 'taxRate'>;
+  skipFirestoreSync?: boolean;
+  onResult?: (patch: FbrReturnCreditNotePatch) => void;
+}): Promise<FbrReturnCreditNotePatch> {
+  const { store, returnRecord, originalSale, skipFirestoreSync, onResult } = params;
+  const environment = getStoreFbrEnvironment(store);
+
+  if (!isStoreFbrReady(store)) {
+    const patch: FbrReturnCreditNotePatch = {
+      fbrStatus: 'not_required',
+      fbrEnvironment: environment,
+    };
+    onResult?.(patch);
+    return patch;
+  }
+
+  const posId = (store.fbrPosId || '').trim().slice(0, BLUEPRINT_LIMITS.FBR_POS_ID_MAX);
+  let patch: FbrReturnCreditNotePatch;
+
+  try {
+    const res = await apiFetch<FbrApiReportResult>('/api/fbr/report-invoice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: store.id,
+        storeName: store.name,
+        saleId: returnRecord.id,
+        invoiceNumber:
+          originalSale?.invoiceNumber || returnRecord.originalInvoiceNumber,
+        environment,
+        posId,
+        ntn: store.fbrNtn || '',
+        strn: store.fbrStrn || '',
+        branchCode: store.fbrBranchCode || '',
+        taxRate: originalSale?.taxRate ?? store.taxRate ?? 0,
+        taxAmount: returnRecord.refundTax ?? 0,
+        subtotal: returnRecord.refundSubtotal ?? 0,
+        discount: returnRecord.refundDiscount ?? 0,
+        total: returnRecord.refundTotal ?? 0,
+        paymentMethod: originalSale?.paymentMethod ?? 'cash',
+        status: 'voided',
+        customerName: returnRecord.customerName || '',
+        customerPhone: returnRecord.customerPhone || '',
+        existingFbrInvoiceNumber: originalSale?.fbrInvoiceNumber || '',
+        items: returnRecord.items.slice(0, BLUEPRINT_LIMITS.SALE_ITEMS_MAX).map((item) => ({
+          productId: item.productId,
+          name: item.name,
+          sku: item.sku || '',
+          barcode: item.barcode || '',
+          quantity: item.returnQty,
+          unitPrice: item.unitPrice,
+          lineTotal: item.lineRefundSubtotal,
+        })),
+      }),
+    });
+
+    if (res.ok && res.fbrInvoiceNumber && res.fbrQrData) {
+      patch = {
+        fbrStatus: 'verified',
+        fbrEnvironment: res.environment ?? environment,
+        fbrCreditNoteNumber: res.fbrInvoiceNumber.slice(0, BLUEPRINT_LIMITS.FBR_INVOICE_MAX),
+        fbrQrData: res.fbrQrData.slice(0, BLUEPRINT_LIMITS.FBR_QR_MAX),
+        fbrError: '',
+      };
+    } else {
+      patch = {
+        fbrStatus: 'failed',
+        fbrEnvironment: res.environment ?? environment,
+        fbrError: (
+          res.error || 'FBR Credit Note (InvoiceType 3) failed. Retry from Sales History or Return Slip.'
+        ).slice(0, BLUEPRINT_LIMITS.FBR_ERROR_MAX),
+      };
+    }
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : 'Unable to reach POS FBR API for Credit Note right now.';
+    patch = {
+      fbrStatus: 'failed',
+      fbrEnvironment: environment,
+      fbrError: msg.slice(0, BLUEPRINT_LIMITS.FBR_ERROR_MAX),
+    };
+  }
+
+  onResult?.(patch);
+
+  if (skipFirestoreSync) {
+    return patch;
+  }
+
+  try {
+    await commitFirestoreWrite(
+      () =>
+        updateDoc(doc(db, 'stores', store.id, 'returns', returnRecord.id), {
+          fbrStatus: patch.fbrStatus,
+          fbrEnvironment: patch.fbrEnvironment,
+          ...(patch.fbrCreditNoteNumber !== undefined
+            ? { fbrCreditNoteNumber: patch.fbrCreditNoteNumber }
+            : {}),
+          ...(patch.fbrQrData !== undefined ? { fbrQrData: patch.fbrQrData } : {}),
+          ...(patch.fbrError !== undefined ? { fbrError: patch.fbrError } : {}),
+          updatedAt: serverTimestamp(),
+        }),
+      {
+        graceMs: 8000,
+        suppressGlobalSyncError: true,
+      }
+    );
+  } catch {
+    // Non-blocking sync
   }
 
   return patch;

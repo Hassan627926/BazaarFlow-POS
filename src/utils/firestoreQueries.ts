@@ -14,7 +14,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import type { CustomerLedgerEntry, Expense, Sale } from '../types';
+import type { CustomerLedgerEntry, Expense, ReturnRecord, Sale } from '../types';
 import { getTodayDateKey } from './posHelpers';
 
 export const LIVE_WINDOW_LIMITS = {
@@ -31,6 +31,7 @@ export const LIVE_WINDOW_LIMITS = {
   CUSTOMER_LEDGER: 150,
   STOCK_LOGS: 150,
   EXPENSES: 150,
+  RETURNS: 150,
   CASH_SHIFTS: 40,
   SUPPLIERS: 300,
   PURCHASE_BILLS: 120,
@@ -267,6 +268,7 @@ export async function fetchSalesPage(params: {
 export interface AnalyticsRangeResult {
   sales: Sale[];
   expenses: Expense[];
+  returns: ReturnRecord[];
   customerLedger: CustomerLedgerEntry[];
   truncatedSales: boolean;
   fromCache: boolean;
@@ -292,6 +294,7 @@ export async function fetchAnalyticsRangeData(params: {
 
   const salesCol = collection(db, 'stores', storeId, 'sales');
   const expensesCol = collection(db, 'stores', storeId, 'expenses');
+  const returnsCol = collection(db, 'stores', storeId, 'returns');
   const ledgerCol = collection(db, 'stores', storeId, 'customerLedger');
 
   const fetchSalesWindow = async (): Promise<{
@@ -463,15 +466,69 @@ export async function fetchAnalyticsRangeData(params: {
     }
   };
 
-  const [salesRes, expensesRes, ledgerRes] = await Promise.all([
+  const fetchReturnsWindow = async (): Promise<ReturnRecord[]> => {
+    try {
+      const rangePromise = getDocs(
+        query(
+          returnsCol,
+          scopeConstraint,
+          where('dateKey', '>=', startDateKey),
+          where('dateKey', '<=', endDateKey),
+          orderBy('dateKey', 'desc'),
+          orderBy('createdAt', 'desc'),
+          limit(LIVE_WINDOW_LIMITS.ANALYTICS_RANGE_AUX_LIMIT)
+        )
+      );
+      const extraPromise = reportOutsideRange
+        ? getDocs(
+            query(
+              returnsCol,
+              scopeConstraint,
+              where('dateKey', '==', reportDateKey!),
+              orderBy('createdAt', 'desc'),
+              limit(250)
+            )
+          )
+        : Promise.resolve(null);
+      const [rangeSnap, extraSnap] = await Promise.all([rangePromise, extraPromise]);
+      const rangeItems: ReturnRecord[] = rangeSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data({ serverTimestamps: 'estimate' }) as Omit<ReturnRecord, 'id'>),
+      }));
+      const extraItems: ReturnRecord[] = extraSnap
+        ? extraSnap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<ReturnRecord, 'id'>),
+          }))
+        : [];
+      return mergeDateKeyRecords(rangeItems, extraItems);
+    } catch (err) {
+      if (!isMissingIndexError(err)) throw err;
+      const fallbackSnap = await getDocs(
+        query(returnsCol, scopeConstraint, limit(LIVE_WINDOW_LIMITS.ANALYTICS_RANGE_AUX_LIMIT))
+      );
+      return mergeDateKeyRecords(
+        fallbackSnap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<ReturnRecord, 'id'>),
+          }))
+          .filter((r) => matchesWindow(r.dateKey))
+      );
+    }
+  };
+
+  const [salesRes, expensesRes, returnsRes, ledgerRes] = await Promise.all([
     fetchSalesWindow(),
     fetchExpensesWindow(),
+    fetchReturnsWindow(),
     fetchLedgerWindow(),
   ]);
 
   return {
     sales: salesRes.items,
     expenses: expensesRes,
+    returns: returnsRes,
     customerLedger: ledgerRes,
     truncatedSales: salesRes.truncated,
     fromCache: salesRes.fromCache,

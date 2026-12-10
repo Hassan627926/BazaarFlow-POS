@@ -26,6 +26,7 @@ import {
   type LockedEmployeeInfo,
   type PrintJob,
   type PurchaseBill,
+  type ReturnRecord,
   type Sale,
   type StoreConfig,
   type SupplierPayment,
@@ -39,6 +40,7 @@ import {
   getSaleTenderBreakdown,
   getTodayDateKey,
 } from '../utils/posHelpers';
+import { getReturnCashInflow, getReturnCashOutflow } from '../utils/returnTransactions';
 
 interface CashAndExpensesViewProps {
   store: StoreConfig;
@@ -48,6 +50,7 @@ interface CashAndExpensesViewProps {
   customerLedger?: CustomerLedgerEntry[];
   supplierPayments?: SupplierPayment[];
   purchaseBills?: PurchaseBill[];
+  returns?: ReturnRecord[];
   employees: Employee[];
   ownerId: string;
   lockedEmployee?: LockedEmployeeInfo | null;
@@ -64,6 +67,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
   customerLedger = [],
   supplierPayments = [],
   purchaseBills = [],
+  returns = [],
   employees,
   ownerId,
   lockedEmployee = null,
@@ -104,11 +108,15 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
         cashRecoveriesTotal: 0,
         cashExpensesTotal: 0,
         cashSupplierPaidTotal: 0,
+        cashReturnsTotal: 0,
+        cashExchangeInTotal: 0,
         expectedClosingCash: 0,
         cashOrdersCount: 0,
         cashRecoveriesCount: 0,
         cashExpensesCount: 0,
         cashSupplierPaidCount: 0,
+        cashReturnsCount: 0,
+        cashExchangeInCount: 0,
       };
     }
 
@@ -195,14 +203,43 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       cashSupplierPaidCount += 1;
     }
 
+    let cashReturnsTotal = 0;
+    let cashReturnsCount = 0;
+    let cashExchangeInTotal = 0;
+    let cashExchangeInCount = 0;
+    for (const ret of returns) {
+      if (ret.dateKey < openShift.dateKey) continue;
+      const retMs = ret.createdAt?.toMillis?.() ?? null;
+      const belongsToShift =
+        shiftStartMs > 0
+          ? retMs !== null
+            ? retMs >= shiftStartMs - 2000
+            : true
+          : retMs === null || (retMs > lastClosedShiftMs && retMs >= Date.now() - 10000);
+
+      if (!belongsToShift) continue;
+      const outflow = getReturnCashOutflow(ret);
+      if (outflow > 0) {
+        cashReturnsTotal += outflow;
+        cashReturnsCount += 1;
+      }
+      const inflow = getReturnCashInflow(ret);
+      if (inflow > 0) {
+        cashExchangeInTotal += inflow;
+        cashExchangeInCount += 1;
+      }
+    }
+
     const expectedClosingCash = Number(
       (
         openShift.openingCash +
         cashSalesTotal +
         cashRecoveriesTotal +
+        cashExchangeInTotal +
         (openShift.cashInAdjustments ?? 0) -
         cashExpensesTotal -
         cashSupplierPaidTotal -
+        cashReturnsTotal -
         (openShift.cashOutAdjustments ?? 0)
       ).toFixed(2)
     );
@@ -212,22 +249,48 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       cashRecoveriesTotal: Number(cashRecoveriesTotal.toFixed(2)),
       cashExpensesTotal: Number(cashExpensesTotal.toFixed(2)),
       cashSupplierPaidTotal: Number(cashSupplierPaidTotal.toFixed(2)),
+      cashReturnsTotal: Number(cashReturnsTotal.toFixed(2)),
+      cashExchangeInTotal: Number(cashExchangeInTotal.toFixed(2)),
       expectedClosingCash,
       cashOrdersCount,
       cashRecoveriesCount,
       cashExpensesCount,
       cashSupplierPaidCount,
+      cashReturnsCount,
+      cashExchangeInCount,
     };
-  }, [openShift, sales, customerLedger, supplierPayments, purchaseBills, expenses, lastClosedShiftMs]);
+  }, [
+    openShift,
+    sales,
+    customerLedger,
+    supplierPayments,
+    purchaseBills,
+    expenses,
+    returns,
+    lastClosedShiftMs,
+  ]);
 
   // ── Today Overview Metrics ─────────────────────────────────────────────────
   const todayOverview = useMemo(() => {
     const todayCompleted = sales.filter((s) => s.dateKey === todayKey && s.status === 'completed');
-    const todayCashSales = todayCompleted.reduce(
+    const todayReturns = returns.filter((r) => r.dateKey === todayKey);
+    const todayCashSalesRaw = todayCompleted.reduce(
       (sum, s) => sum + getSaleTenderBreakdown(s).cash,
       0
     );
-    const todayGrossProfit = todayCompleted.reduce((sum, s) => sum + s.profit, 0);
+    const todayCashReturnNet = todayReturns.reduce(
+      (sum, r) => sum + getReturnCashInflow(r) - getReturnCashOutflow(r),
+      0
+    );
+    const todayCashSales = todayCashSalesRaw + todayCashReturnNet;
+
+    const todayReturnProfitDelta = todayReturns.reduce((sum, r) => {
+      const exProfit = (r.exchangeNewSubtotal ?? 0) - (r.exchangeNewCostTotal ?? 0);
+      const retProfitLost = r.refundSubtotal - r.refundDiscount - r.returnCostTotal;
+      return sum + (exProfit - retProfitLost);
+    }, 0);
+    const todayGrossProfit =
+      todayCompleted.reduce((sum, s) => sum + s.profit, 0) + todayReturnProfitDelta;
 
     const todayExpenses = expenses.filter((e) => e.dateKey === todayKey);
     const todayTotalExpenses = todayExpenses.reduce((sum, e) => sum + e.amount, 0);
@@ -246,7 +309,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
       todayDigitalExpenses: Number(todayDigitalExpenses.toFixed(2)),
       todayNetProfit: Number(todayNetProfit.toFixed(2)),
     };
-  }, [sales, expenses, todayKey]);
+  }, [sales, expenses, returns, todayKey]);
 
   // ── Open Shift State ───────────────────────────────────────────────────────
   const [openingCashInput, setOpeningCashInput] = useState<string>(() =>
@@ -432,9 +495,11 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
         openShift.openingCash +
         liveShiftTotals.cashSalesTotal +
         liveShiftTotals.cashRecoveriesTotal +
+        liveShiftTotals.cashExchangeInTotal +
         nextIn -
         liveShiftTotals.cashExpensesTotal -
         liveShiftTotals.cashSupplierPaidTotal -
+        liveShiftTotals.cashReturnsTotal -
         nextOut
       ).toFixed(2)
     );
@@ -448,6 +513,8 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
           cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
           cashSupplierPaidTotal: liveShiftTotals.cashSupplierPaidTotal,
+          cashReturnsTotal: liveShiftTotals.cashReturnsTotal,
+          cashExchangeInTotal: liveShiftTotals.cashExchangeInTotal,
           cashInAdjustments: nextIn,
           cashOutAdjustments: nextOut,
           expectedClosingCash: nextExpected,
@@ -499,6 +566,8 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
           cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
           cashSupplierPaidTotal: liveShiftTotals.cashSupplierPaidTotal,
+          cashReturnsTotal: liveShiftTotals.cashReturnsTotal,
+          cashExchangeInTotal: liveShiftTotals.cashExchangeInTotal,
           cashInAdjustments: openShift.cashInAdjustments ?? 0,
           cashOutAdjustments: openShift.cashOutAdjustments ?? 0,
           expectedClosingCash: expected,
@@ -521,6 +590,8 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
             cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
             cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
             cashSupplierPaidTotal: liveShiftTotals.cashSupplierPaidTotal,
+            cashReturnsTotal: liveShiftTotals.cashReturnsTotal,
+            cashExchangeInTotal: liveShiftTotals.cashExchangeInTotal,
             expectedClosingCash: expected,
             actualClosingCash: safeCounted,
             difference: diff,
@@ -809,6 +880,8 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                       cashRecoveriesTotal: liveShiftTotals.cashRecoveriesTotal,
                       cashExpensesTotal: liveShiftTotals.cashExpensesTotal,
                       cashSupplierPaidTotal: liveShiftTotals.cashSupplierPaidTotal,
+                      cashReturnsTotal: liveShiftTotals.cashReturnsTotal,
+                      cashExchangeInTotal: liveShiftTotals.cashExchangeInTotal,
                       expectedClosingCash: liveShiftTotals.expectedClosingCash,
                     },
                   })
@@ -922,7 +995,7 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
           ) : (
             <div className="space-y-4">
               {/* Live Drawer Formula Breakdown */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">Opening Cash</div>
                   <div className="mt-1 text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
@@ -941,6 +1014,14 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                     {formatMoney(liveShiftTotals.cashRecoveriesTotal, store.currency)}
                   </div>
                 </div>
+                {liveShiftTotals.cashExchangeInTotal > 0 && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">+ Exchange Cash</div>
+                    <div className="mt-1 text-sm font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                      {formatMoney(liveShiftTotals.cashExchangeInTotal, store.currency)}
+                    </div>
+                  </div>
+                )}
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">+ Cash In</div>
                   <div className="mt-1 text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
@@ -957,6 +1038,12 @@ export const CashAndExpensesView: React.FC<CashAndExpensesViewProps> = ({
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">- Cash Suppliers</div>
                   <div className="mt-1 text-sm font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
                     {formatMoney(liveShiftTotals.cashSupplierPaidTotal, store.currency)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">- Cash Returns</div>
+                  <div className="mt-1 text-sm font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
+                    {formatMoney(liveShiftTotals.cashReturnsTotal, store.currency)}
                   </div>
                 </div>
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">

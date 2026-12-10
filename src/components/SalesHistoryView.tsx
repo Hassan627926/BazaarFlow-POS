@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   CheckCircle2,
   Download,
   Eye,
@@ -24,15 +25,18 @@ import {
   BLUEPRINT_LIMITS,
   type Customer,
   type Employee,
+  type LockedEmployeeInfo,
   type PaymentMethod,
   type PrintJob,
   type Product,
+  type ReturnRecord,
   type Sale,
   type StoreConfig,
 } from '../types';
 import {
   isStoreFbrReady,
   reportInvoiceToFbrBackend,
+  reportReturnCreditNoteToFbrAndSyncFirestore,
   reportSaleToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
 import {
@@ -46,6 +50,7 @@ import {
   formatDateTime,
   formatMoney,
   formatSalePaymentLabel,
+  getLineItemKey,
   getSaleCreditAmount,
   getSaleTenderBreakdown,
   getTodayDateKey,
@@ -53,10 +58,16 @@ import {
 import {
   fetchSalesPage,
   LIVE_WINDOW_LIMITS,
+  mergeCreatedAtRecords,
   mergeSalesRecords,
   resolveStoreQueryScope,
   type StoreQueryScope,
 } from '../utils/firestoreQueries';
+import {
+  getRemainingReturnableQty,
+  getSaleRemainingReturnableTotalQty,
+} from '../utils/returnTransactions';
+import { ReturnExchangeModal } from './ReturnExchangeModal';
 import { useBackHandler } from '../hooks/useBackNavigation';
 
 interface SalesHistoryViewProps {
@@ -65,8 +76,11 @@ interface SalesHistoryViewProps {
   products: Product[];
   employees: Employee[];
   customers?: Customer[];
+  returns?: ReturnRecord[];
   ownerId: string;
   actorName?: string;
+  lockedEmployee?: LockedEmployeeInfo | null;
+  openShiftExpectedCash?: number;
   queryScope?: StoreQueryScope;
   allowVoid?: boolean;
   hideProfit?: boolean;
@@ -76,11 +90,14 @@ interface SalesHistoryViewProps {
 export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   store,
   sales,
-  products: _products,
+  products,
   employees,
   customers = [],
+  returns = [],
   ownerId,
   actorName,
+  lockedEmployee = null,
+  openShiftExpectedCash,
   queryScope,
   allowVoid = true,
   hideProfit = false,
@@ -105,6 +122,9 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
   } | null>(null);
   const [retryingFbrId, setRetryingFbrId] = useState<string | null>(null);
   const [retryingFbrVoidId, setRetryingFbrVoidId] = useState<string | null>(null);
+  const [retryingFbrReturnId, setRetryingFbrReturnId] = useState<string | null>(null);
+  const [localReturns, setLocalReturns] = useState<ReturnRecord[]>([]);
+  const [returnModalSale, setReturnModalSale] = useState<Sale | null>(null);
   const fbrEnabled = isStoreFbrReady(store);
 
   // Server-paginated "All History" state
@@ -131,7 +151,18 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
     },
     84
   );
-  useBackHandler(selectedSale !== null && voidModalSale === null, () => setSelectedSale(null), 82);
+  useBackHandler(
+    returnModalSale !== null,
+    () => {
+      setReturnModalSale(null);
+    },
+    86
+  );
+  useBackHandler(
+    selectedSale !== null && voidModalSale === null && returnModalSale === null,
+    () => setSelectedSale(null),
+    82
+  );
 
   const todayKey = getTodayDateKey();
   const effectiveScope = useMemo(
@@ -150,6 +181,8 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
     setCustomCursor(null);
     setCustomHasMore(false);
     setCustomError(null);
+    setLocalReturns([]);
+    setReturnModalSale(null);
   }, [store.id, effectiveScope.field, effectiveScope.value]);
 
   const loadAllHistoryPage = useCallback(
@@ -281,12 +314,40 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
     });
   }, [activeSalesPool, dateFilter, customDate, todayKey, paymentFilter, employeeFilter, search]);
 
+  const mergedReturns = useMemo(
+    () => mergeCreatedAtRecords(returns, localReturns),
+    [returns, localReturns]
+  );
+
+  const returnsBySaleId = useMemo(() => {
+    const map = new Map<string, ReturnRecord[]>();
+    for (const r of mergedReturns) {
+      if (!r.originalSaleId) continue;
+      const list = map.get(r.originalSaleId) ?? [];
+      list.push(r);
+      map.set(r.originalSaleId, list);
+    }
+    return map;
+  }, [mergedReturns]);
+
   const summary = useMemo(() => {
     const completed = filteredSales.filter((s) => s.status === 'completed');
-    const revenue = completed.reduce((acc, s) => acc + s.total, 0);
-    const profit = completed.reduce((acc, s) => acc + s.profit, 0);
-    return { count: completed.length, revenue, profit };
-  }, [filteredSales]);
+    const completedIds = new Set(completed.map((s) => s.id));
+    let revenue = completed.reduce((acc, s) => acc + s.total, 0);
+    let profit = completed.reduce((acc, s) => acc + s.profit, 0);
+    for (const r of mergedReturns) {
+      if (!completedIds.has(r.originalSaleId)) continue;
+      revenue += (r.exchangeNewTotal ?? 0) - r.refundTotal;
+      const exProfit = (r.exchangeNewSubtotal ?? 0) - (r.exchangeNewCostTotal ?? 0);
+      const retProfitLost = r.refundSubtotal - r.refundDiscount - r.returnCostTotal;
+      profit += exProfit - retProfitLost;
+    }
+    return {
+      count: completed.length,
+      revenue: Math.max(0, Number(revenue.toFixed(2))),
+      profit: Number(profit.toFixed(2)),
+    };
+  }, [filteredSales, mergedReturns]);
 
   const patchLocalSale = (saleId: string, patch: Partial<Sale>) => {
     setSelectedSale((prev) => (prev && prev.id === saleId ? { ...prev, ...patch } : prev));
@@ -391,6 +452,39 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
       }
     } finally {
       setRetryingFbrVoidId(null);
+    }
+  };
+
+  const handleRetryFbrReturn = async (ret: ReturnRecord, sale?: Sale) => {
+    if (!fbrEnabled || ret.fbrStatus === 'verified') return;
+    setRetryingFbrReturnId(ret.id);
+    setVoidFeedback(null);
+    try {
+      const patch = await reportReturnCreditNoteToFbrAndSyncFirestore({
+        store,
+        returnRecord: ret,
+        originalSale: sale,
+      });
+      setLocalReturns((prev) => {
+        const exists = prev.some((x) => x.id === ret.id);
+        if (exists) {
+          return prev.map((x) => (x.id === ret.id ? { ...x, ...patch } : x));
+        }
+        return [{ ...ret, ...patch }, ...prev];
+      });
+      if (patch.fbrStatus === 'verified') {
+        setVoidFeedback({
+          type: 'success',
+          message: `FBR Credit Note verified for return ${ret.creditNoteNumber}.`,
+        });
+      } else {
+        setVoidFeedback({
+          type: 'error',
+          message: patch.fbrError || 'Unable to sync return Credit Note with FBR.',
+        });
+      }
+    } finally {
+      setRetryingFbrReturnId(null);
     }
   };
 
@@ -820,6 +914,21 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                       >
                         {sale.status === 'voided' ? 'Voided' : 'Completed'}
                       </span>
+                      {sale.status === 'completed' && (sale.totalReturnedAmount ?? 0) > 0 && (
+                        <div className="mt-0.5">
+                          <span
+                            className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                              getSaleRemainingReturnableTotalQty(sale) === 0
+                                ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                                : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {getSaleRemainingReturnableTotalQty(sale) === 0
+                              ? 'Returned'
+                              : 'Partial Return'}
+                          </span>
+                        </div>
+                      )}
                       {sale.status === 'voided' && sale.voidReason && (
                         <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
                           {sale.voidReason}
@@ -862,7 +971,12 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                         )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                      {formatMoney(sale.total, store.currency)}
+                      <div>{formatMoney(sale.total, store.currency)}</div>
+                      {(sale.totalReturnedAmount ?? 0) > 0 && (
+                        <div className="text-[10px] font-normal text-amber-700 dark:text-amber-400">
+                          Ret: -{formatMoney(sale.totalReturnedAmount ?? 0, store.currency)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right">
                       <div className="inline-flex items-center gap-1">
@@ -906,6 +1020,18 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                                   ? 'Retrying...'
                                   : 'Retry FBR Credit Note'}
                               </span>
+                            </button>
+                          )}
+                        {allowVoid &&
+                          sale.status === 'completed' &&
+                          getSaleRemainingReturnableTotalQty(sale) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setReturnModalSale(sale)}
+                              className="rounded-lg p-1.5 text-amber-700 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                              title="Return or Exchange items"
+                            >
+                              <ArrowLeftRight className="w-4 h-4" />
                             </button>
                           )}
                         <button
@@ -1043,24 +1169,37 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
             )}
 
             <div className="border-y border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-              {selectedSale.items.map((item, idx) => (
-                <div key={`${item.productId}-${idx}`} className="py-2.5 flex justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-slate-900 dark:text-slate-100">{item.name}</div>
-                    {item.note && (
-                      <div className="text-[11px] italic text-amber-700 dark:text-amber-300">
-                        Note: {item.note}
+              {selectedSale.items.map((item, idx) => {
+                const returnedForKey = Math.max(
+                  0,
+                  Number(selectedSale.returnedQtyByKey?.[getLineItemKey(item)] ?? 0)
+                );
+                const remQty = getRemainingReturnableQty(selectedSale, item);
+                const itemRetDisplay = Math.min(item.quantity, returnedForKey);
+                return (
+                  <div key={`${item.productId}-${idx}`} className="py-2.5 flex justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-slate-900 dark:text-slate-100">{item.name}</div>
+                      {item.note && (
+                        <div className="text-[11px] italic text-amber-700 dark:text-amber-300">
+                          Note: {item.note}
+                        </div>
+                      )}
+                      <div className="text-slate-500 dark:text-slate-400 font-mono">
+                        {item.quantity} × {formatMoney(item.unitPrice, store.currency)}
+                        {itemRetDisplay > 0 && (
+                          <span className="ml-2 text-amber-700 dark:text-amber-400 font-semibold">
+                            (Returned: {itemRetDisplay}/{item.quantity} · Rem: {remQty})
+                          </span>
+                        )}
                       </div>
-                    )}
-                    <div className="text-slate-500 dark:text-slate-400 font-mono">
-                      {item.quantity} × {formatMoney(item.unitPrice, store.currency)}
+                    </div>
+                    <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatMoney(item.lineTotal, store.currency)}
                     </div>
                   </div>
-                  <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                    {formatMoney(item.lineTotal, store.currency)}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="space-y-1 text-xs">
@@ -1106,6 +1245,25 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                   {formatMoney(selectedSale.total, store.currency)}
                 </span>
               </div>
+              {(selectedSale.totalReturnedAmount ?? 0) > 0 && (
+                <>
+                  <div className="flex justify-between text-amber-700 dark:text-amber-400 font-semibold">
+                    <span>Total Returned</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatMoney(selectedSale.totalReturnedAmount ?? 0, store.currency)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between font-bold text-slate-900 dark:text-slate-100">
+                    <span>Net Remaining Bill</span>
+                    <span className="font-mono tabular-nums">
+                      {formatMoney(
+                        Math.max(0, selectedSale.total - (selectedSale.totalReturnedAmount ?? 0)),
+                        store.currency
+                      )}
+                    </span>
+                  </div>
+                </>
+              )}
               {selectedSale.paymentMethod === 'split' && selectedSale.paymentSplit ? (
                 (() => {
                   const split = getSaleTenderBreakdown(selectedSale);
@@ -1322,25 +1480,136 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
                 </div>
               )}
 
+            {(returnsBySaleId.get(selectedSale.id) ?? []).length > 0 && (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 p-3 space-y-2.5 text-xs">
+                <div className="font-semibold text-amber-950 dark:text-amber-200">
+                  Returns & Credit Notes ({(returnsBySaleId.get(selectedSale.id) ?? []).length})
+                </div>
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
+                  {(returnsBySaleId.get(selectedSale.id) ?? []).map((ret) => (
+                    <div
+                      key={ret.id}
+                      className="rounded-md border border-amber-200/80 dark:border-amber-800/60 bg-white dark:bg-slate-900 p-2.5 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                          {ret.creditNoteNumber}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {formatDateTime(ret.createdAt)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                        Returned:{' '}
+                        {ret.items.map((it) => `${it.returnQty}× ${it.name}`).join(', ')}
+                      </div>
+                      {ret.exchangeItems && ret.exchangeItems.length > 0 && (
+                        <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                          Exchanged For:{' '}
+                          {ret.exchangeItems.map((it) => `${it.quantity}× ${it.name}`).join(', ')}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                        <span>
+                          Reason: <strong className="text-slate-800 dark:text-slate-200">{ret.reason}</strong>
+                        </span>
+                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          {ret.refundMethod === 'exchange_net'
+                            ? (ret.netExchangeDelta ?? 0) >= 0
+                              ? `Exch Paid +${formatMoney(ret.netExchangeDelta ?? 0, store.currency)}`
+                              : `Exch Refund -${formatMoney(Math.abs(ret.netExchangeDelta ?? 0), store.currency)}`
+                            : ret.refundMethod === 'credit_note'
+                            ? `Credit Note ${formatMoney(ret.refundTotal, store.currency)}`
+                            : ret.refundMethod === 'udhaar_adjust'
+                            ? `Udhaar Adj ${formatMoney(ret.refundTotal, store.currency)}`
+                            : `Cash Refund ${formatMoney(ret.refundTotal, store.currency)}`}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="text-[10px] font-mono">
+                          {ret.fbrCreditNoteNumber ? (
+                            <span className="text-teal-700 dark:text-teal-300 font-semibold">
+                              FBR CN: {ret.fbrCreditNoteNumber}
+                            </span>
+                          ) : fbrEnabled && ret.fbrStatus !== 'not_required' ? (
+                            <span className="text-amber-700 dark:text-amber-400">
+                              {ret.fbrStatus === 'failed'
+                                ? `FBR CN Failed${ret.fbrError ? `: ${ret.fbrError}` : ''}`
+                                : 'FBR CN Pending'}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {fbrEnabled &&
+                            ret.fbrStatus !== 'verified' &&
+                            ret.fbrStatus !== 'not_required' && (
+                              <button
+                                type="button"
+                                disabled={retryingFbrReturnId === ret.id}
+                                onClick={() => void handleRetryFbrReturn(ret, selectedSale)}
+                                className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-700 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-2.5 h-2.5 ${
+                                    retryingFbrReturnId === ret.id ? 'animate-spin' : ''
+                                  }`}
+                                />
+                                <span>Retry FBR</span>
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onPrintJob({
+                                type: 'return_slip',
+                                returnRecord: ret,
+                                originalSale: selectedSale,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <Printer className="w-2.5 h-2.5" />
+                            <span>Print Credit Note</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               {selectedSale.status === 'completed' ? (
                 allowVoid ? (
-                  <button
-                    type="button"
-                    disabled={
-                      voidingId === selectedSale.id || voidingIdsRef.current.has(selectedSale.id)
-                    }
-                    onClick={() => openVoidModal(selectedSale)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>
-                      {voidingId === selectedSale.id ? 'Voiding...' : 'Void Sale & Restore Stock'}
-                    </span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {getSaleRemainingReturnableTotalQty(selectedSale) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setReturnModalSale(selectedSale)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        <span>Return / Exchange</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        voidingId === selectedSale.id || voidingIdsRef.current.has(selectedSale.id)
+                      }
+                      onClick={() => openVoidModal(selectedSale)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>
+                        {voidingId === selectedSale.id ? 'Voiding...' : 'Void Sale & Restore Stock'}
+                      </span>
+                    </button>
+                  </div>
                 ) : (
                   <span className="text-xs text-slate-500 dark:text-slate-400">
-                    Voiding bills requires Owner permission.
+                    Void & return actions require Owner or authorized Cashier permission.
                   </span>
                 )
               ) : (
@@ -1498,6 +1767,36 @@ export const SalesHistoryView: React.FC<SalesHistoryViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Partial Return / Item Exchange Modal */}
+      <ReturnExchangeModal
+        isOpen={returnModalSale !== null}
+        sale={returnModalSale}
+        store={store}
+        products={products}
+        customers={customers}
+        ownerId={ownerId}
+        actorName={actorName}
+        lockedEmployee={lockedEmployee}
+        openShiftExpectedCash={openShiftExpectedCash}
+        onClose={() => setReturnModalSale(null)}
+        onCompleted={(returnRecord, updatedSalePatch) => {
+          patchLocalSale(returnRecord.originalSaleId, updatedSalePatch);
+          setLocalReturns((prev) => [
+            returnRecord,
+            ...prev.filter((r) => r.id !== returnRecord.id),
+          ]);
+          setReturnModalSale(null);
+          setVoidFeedback({
+            type: 'success',
+            message: `Return ${returnRecord.creditNoteNumber} processed (${formatMoney(
+              returnRecord.refundTotal,
+              store.currency
+            )}).`,
+          });
+        }}
+        onPrintJob={onPrintJob}
+      />
     </div>
   );
 };

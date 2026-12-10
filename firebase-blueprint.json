@@ -283,6 +283,8 @@
         "digitalPaidAt": { "type": "string", "maxLength": 64 },
         "clientSaleId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "syncSource": { "type": "string", "enum": ["server", "offline_outbox"] },
+        "returnedQtyByKey": { "type": "object" },
+        "totalReturnedAmount": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -325,7 +327,7 @@
         "change": { "type": "number" },
         "previousStock": { "type": "number" },
         "newStock": { "type": "number" },
-        "reason": { "type": "string", "enum": ["restock", "sale", "void_restore", "damage", "adjustment"] },
+        "reason": { "type": "string", "enum": ["restock", "sale", "void_restore", "return_restore", "damage", "adjustment"] },
         "note": { "type": "string", "maxLength": 160 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -738,6 +740,8 @@
         "openingCash": { "type": "number" },
         "cashSalesTotal": { "type": "number" },
         "cashRecoveriesTotal": { "type": "number" },
+        "cashReturnsTotal": { "type": "number" },
+        "cashExchangeInTotal": { "type": "number" },
         "cashExpensesTotal": { "type": "number" },
         "cashSupplierPaidTotal": { "type": "number" },
         "cashInAdjustments": { "type": "number" },
@@ -995,15 +999,79 @@
       },
       "required": ["txnRef", "storeId", "provider", "environment", "createdAt"]
     },
-    "AuditLog": {
-      "title": "AuditLog",
-      "description": "Append-only security and billing void audit trail readable by store owner.",
+    "ReturnRecord": {
+      "title": "ReturnRecord",
+      "description": "Partial item return, item exchange, and credit note settlement record linked to a completed sale.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "action": { "type": "string", "enum": ["sale_void"] },
-        "targetCollection": { "type": "string", "enum": ["sales"] },
+        "creditNoteNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "originalSaleId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "originalInvoiceNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "items": { "type": "array" },
+        "exchangeItems": { "type": "array" },
+        "refundSubtotal": { "type": "number" },
+        "refundDiscount": { "type": "number" },
+        "refundTax": { "type": "number" },
+        "refundTotal": { "type": "number" },
+        "returnCostTotal": { "type": "number" },
+        "exchangeNewSubtotal": { "type": "number" },
+        "exchangeNewTax": { "type": "number" },
+        "exchangeNewTotal": { "type": "number" },
+        "exchangeNewCostTotal": { "type": "number" },
+        "netExchangeDelta": { "type": "number" },
+        "exchangeNetMethod": { "type": "string", "enum": ["cash", "card", "bank_qr"] },
+        "replacementSaleId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "refundMethod": { "type": "string", "enum": ["cash", "credit_note", "udhaar_adjust", "exchange_net"] },
+        "creditReversed": { "type": "number" },
+        "cashRefundedAmount": { "type": "number" },
+        "creditNoteAmount": { "type": "number" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 80 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 80 },
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fbrStatus": { "type": "string", "enum": ["not_required", "pending", "verified", "failed"] },
+        "fbrCreditNoteNumber": { "type": "string", "maxLength": 64 },
+        "fbrQrData": { "type": "string", "maxLength": 512 },
+        "fbrEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
+        "fbrError": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "creditNoteNumber",
+        "originalSaleId",
+        "originalInvoiceNumber",
+        "dateKey",
+        "items",
+        "refundSubtotal",
+        "refundDiscount",
+        "refundTax",
+        "refundTotal",
+        "returnCostTotal",
+        "refundMethod",
+        "reason",
+        "actorUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security and billing void/return audit trail readable by store owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["sale_void", "sale_return"] },
+        "targetCollection": { "type": "string", "enum": ["sales", "returns"] },
         "targetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "invoiceNumber": { "type": "string", "maxLength": 40 },
         "reason": { "type": "string", "minLength": 3, "maxLength": 200 },
@@ -1042,13 +1110,17 @@
       "schema": { "$ref": "#/entities/Sale" },
       "description": "Completed and voided POS sales invoices scoped to a specific store."
     },
+    "/stores/{storeId}/returns/{returnId}": {
+      "schema": { "$ref": "#/entities/ReturnRecord" },
+      "description": "Partial item return, exchange, and credit note settlement records scoped to a specific store."
+    },
     "/stores/{storeId}/stockLogs/{logId}": {
       "schema": { "$ref": "#/entities/StockLog" },
       "description": "Append-only stock movement audit logs scoped to a specific store."
     },
     "/stores/{storeId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Append-only immutable billing void audit trail scoped to a specific store."
+      "description": "Append-only immutable billing void and return audit trail scoped to a specific store."
     },
     "/stores/{storeId}/tables/{tableId}": {
       "schema": { "$ref": "#/entities/TableSession" },

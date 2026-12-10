@@ -226,7 +226,7 @@ describe('firestore.indexes.json integrity', () => {
 
     expect(Array.isArray(parsed.indexes)).toBe(true);
     expect(Array.isArray(parsed.fieldOverrides)).toBe(true);
-    expect(parsed.indexes).toHaveLength(23);
+    expect(parsed.indexes).toHaveLength(27);
 
     const signature = (entry: {
       collectionGroup: string;
@@ -244,6 +244,10 @@ describe('firestore.indexes.json integrity', () => {
       'sales[COLLECTION]:storeId:ASCENDING,createdAt:DESCENDING',
       'sales[COLLECTION]:ownerId:ASCENDING,dateKey:DESCENDING,createdAt:DESCENDING',
       'sales[COLLECTION]:storeId:ASCENDING,dateKey:DESCENDING,createdAt:DESCENDING',
+      'returns[COLLECTION]:ownerId:ASCENDING,createdAt:DESCENDING',
+      'returns[COLLECTION]:storeId:ASCENDING,createdAt:DESCENDING',
+      'returns[COLLECTION]:ownerId:ASCENDING,dateKey:DESCENDING,createdAt:DESCENDING',
+      'returns[COLLECTION]:storeId:ASCENDING,dateKey:DESCENDING,createdAt:DESCENDING',
       'kotQueue[COLLECTION]:ownerId:ASCENDING,createdAt:DESCENDING',
       'kotQueue[COLLECTION]:storeId:ASCENDING,createdAt:DESCENDING',
       'printQueue[COLLECTION]:ownerId:ASCENDING,createdAt:DESCENDING',

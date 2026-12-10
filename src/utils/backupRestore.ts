@@ -1138,9 +1138,14 @@ export async function restoreStoreBackupJson(params: {
       perCollection.stockLogs.skipped += 1;
       continue;
     }
-    const reason = ['restock', 'sale', 'void_restore', 'damage', 'adjustment'].includes(
-      String(raw.reason)
-    )
+    const reason = [
+      'restock',
+      'sale',
+      'void_restore',
+      'return_restore',
+      'damage',
+      'adjustment',
+    ].includes(String(raw.reason))
       ? String(raw.reason)
       : 'adjustment';
     const logPayload: Record<string, unknown> = {

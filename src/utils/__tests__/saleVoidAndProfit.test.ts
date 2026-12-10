@@ -612,7 +612,7 @@ describe('Firestore Security Rules for Audit Trail, Void Metadata & Non-Negative
     // AuditLogs rules: Owner get/list; Owner or counterCanVoidBills create; update/delete blocked
     expect(rules).toContain('match /auditLogs/{logId}');
     expect(rules).toContain('isValidAuditLog(incoming(), storeId)');
-    expect(rules).toContain("data.action in ['sale_void']");
+    expect(rules).toContain("data.action in ['sale_void', 'sale_return']");
     expect(rules).toContain('counterCanVoidBills(storeId)');
     expect(rules).toContain('allow update, delete: if false;');
 

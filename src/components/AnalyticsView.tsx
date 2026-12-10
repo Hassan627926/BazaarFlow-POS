@@ -17,6 +17,7 @@ import type {
   Expense,
   PrintJob,
   Product,
+  ReturnRecord,
   Sale,
   StoreConfig,
 } from '../types';
@@ -48,6 +49,7 @@ interface AnalyticsViewProps {
   employees: Employee[];
   expenses?: Expense[];
   customerLedger?: CustomerLedgerEntry[];
+  returns?: ReturnRecord[];
   queryScope?: StoreQueryScope;
   onPrintJob: (job: PrintJob) => void;
 }
@@ -59,6 +61,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   employees,
   expenses = [],
   customerLedger = [],
+  returns = [],
   queryScope,
   onPrintJob,
 }) => {
@@ -67,6 +70,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   const [remoteSales, setRemoteSales] = useState<Sale[]>([]);
   const [remoteExpenses, setRemoteExpenses] = useState<Expense[]>([]);
+  const [remoteReturns, setRemoteReturns] = useState<ReturnRecord[]>([]);
   const [remoteLedger, setRemoteLedger] = useState<CustomerLedgerEntry[]>([]);
   const [rangeLoading, setRangeLoading] = useState(false);
   const [rangeError, setRangeError] = useState<string | null>(null);
@@ -96,6 +100,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         if (!active) return;
         setRemoteSales(result.sales);
         setRemoteExpenses(result.expenses);
+        setRemoteReturns(result.returns);
         setRemoteLedger(result.customerLedger);
         setTruncatedSales(result.truncatedSales);
       })
@@ -121,6 +126,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     () => mergeDateKeyRecords(remoteExpenses, expenses),
     [remoteExpenses, expenses]
   );
+  const mergedReturns = useMemo(
+    () => mergeDateKeyRecords(remoteReturns, returns),
+    [remoteReturns, returns]
+  );
   const mergedLedger = useMemo(
     () => mergeCreatedAtRecords(remoteLedger, customerLedger),
     [remoteLedger, customerLedger]
@@ -137,29 +146,54 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     [completedSales, startDateKey, todayKey]
   );
 
+  const rangeReturns = useMemo(
+    () => mergedReturns.filter((r) => r.dateKey >= startDateKey && r.dateKey <= todayKey),
+    [mergedReturns, startDateKey, todayKey]
+  );
+
   const dayStats = useMemo(() => {
     const dayCompleted = completedSales.filter((s) => s.dateKey === reportDate);
     const dayVoided = mergedSales.filter((s) => s.dateKey === reportDate && s.status === 'voided');
     const dayExpenses = mergedExpenses.filter((e) => e.dateKey === reportDate);
+    const dayReturns = mergedReturns.filter((r) => r.dateKey === reportDate);
 
-    const revenue = dayCompleted.reduce((a, s) => a + s.total, 0);
-    const profit = dayCompleted.reduce((a, s) => a + s.profit, 0);
+    const returnRevenueDelta = dayReturns.reduce(
+      (a, r) => a + ((r.exchangeNewTotal ?? 0) - r.refundTotal),
+      0
+    );
+    const returnProfitDelta = dayReturns.reduce((a, r) => {
+      const exProfit = (r.exchangeNewSubtotal ?? 0) - (r.exchangeNewCostTotal ?? 0);
+      const retProfitLost = r.refundSubtotal - r.refundDiscount - r.returnCostTotal;
+      return a + (exProfit - retProfitLost);
+    }, 0);
+    const returnTaxDelta = dayReturns.reduce(
+      (a, r) => a + ((r.exchangeNewTax ?? 0) - r.refundTax),
+      0
+    );
+    const refundsTotal = dayReturns.reduce((a, r) => a + r.refundTotal, 0);
+
+    const revenue = Math.max(0, dayCompleted.reduce((a, s) => a + s.total, 0) + returnRevenueDelta);
+    const profit = dayCompleted.reduce((a, s) => a + s.profit, 0) + returnProfitDelta;
     const totalExpenses = dayExpenses.reduce((a, e) => a + e.amount, 0);
     const cashExpenses = dayExpenses
       .filter((e) => e.paymentMethod === 'cash')
       .reduce((a, e) => a + e.amount, 0);
     const netProfit = profit - totalExpenses;
-    const tax = dayCompleted.reduce((a, s) => a + s.taxAmount, 0);
+    const tax = Math.max(0, dayCompleted.reduce((a, s) => a + s.taxAmount, 0) + returnTaxDelta);
     const orders = dayCompleted.length;
     const avgTicket = orders > 0 ? revenue / orders : 0;
     const margin = revenue > 0 ? (profit / revenue) * 100 : 0;
 
-    const udhaarIssued = dayCompleted.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
+    const udhaarIssued = Math.max(
+      0,
+      dayCompleted.reduce((acc, s) => acc + getSaleCreditAmount(s), 0) -
+        dayReturns.reduce((acc, r) => acc + (r.creditReversed ?? 0), 0)
+    );
     const udhaarRecovery = mergedLedger
       .filter((entry) => entry.dateKey === reportDate && entry.type === 'payment')
       .reduce((acc, entry) => acc + entry.amount, 0);
 
-    const { cash, card, bankQr } = dayCompleted.reduce(
+    const rawTenders = dayCompleted.reduce(
       (acc, s) => {
         const b = getSaleTenderBreakdown(s);
         return {
@@ -171,6 +205,27 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       { cash: 0, card: 0, bankQr: 0 }
     );
 
+    let { cash, card, bankQr } = rawTenders;
+    for (const r of dayReturns) {
+      if (r.refundMethod === 'cash') {
+        cash -= r.cashRefundedAmount ?? r.refundTotal;
+      } else if (r.refundMethod === 'udhaar_adjust') {
+        cash -= r.cashRefundedAmount ?? 0;
+      } else if (r.refundMethod === 'exchange_net') {
+        const delta = r.netExchangeDelta ?? 0;
+        const method = r.exchangeNetMethod ?? 'cash';
+        if (delta < 0) {
+          if (method === 'cash') cash -= r.cashRefundedAmount ?? Math.abs(delta);
+          else if (method === 'card') card -= Math.abs(delta);
+          else if (method === 'bank_qr') bankQr -= Math.abs(delta);
+        } else if (delta > 0) {
+          if (method === 'cash') cash += delta;
+          else if (method === 'card') card += delta;
+          else if (method === 'bank_qr') bankQr += delta;
+        }
+      }
+    }
+
     const paymentChart = [
       { method: 'Cash', amount: Number(cash.toFixed(2)) },
       { method: 'Card', amount: Number(card.toFixed(2)) },
@@ -181,22 +236,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     ];
 
     return {
-      revenue,
-      profit,
+      revenue: Number(revenue.toFixed(2)),
+      profit: Number(profit.toFixed(2)),
       totalExpenses,
       cashExpenses,
       expensesCount: dayExpenses.length,
-      netProfit,
-      tax,
+      netProfit: Number(netProfit.toFixed(2)),
+      tax: Number(tax.toFixed(2)),
       orders,
       voidedCount: dayVoided.length,
+      returnsCount: dayReturns.length,
+      refundsTotal: Number(refundsTotal.toFixed(2)),
       avgTicket,
       margin,
       udhaarIssued: Number(udhaarIssued.toFixed(2)),
       udhaarRecovery: Number(udhaarRecovery.toFixed(2)),
       paymentChart,
     };
-  }, [completedSales, mergedSales, mergedExpenses, mergedLedger, reportDate]);
+  }, [completedSales, mergedSales, mergedExpenses, mergedReturns, mergedLedger, reportDate]);
 
   const trendData = useMemo(() => {
     const days: { dateKey: string; label: string; revenue: number; profit: number }[] = [];
@@ -207,19 +264,32 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       const key = getTodayDateKey(d);
       const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
       const matching = completedRangeSales.filter((s) => s.dateKey === key);
+      const matchingReturns = rangeReturns.filter((r) => r.dateKey === key);
+      const revDelta = matchingReturns.reduce(
+        (a, r) => a + ((r.exchangeNewTotal ?? 0) - r.refundTotal),
+        0
+      );
+      const profDelta = matchingReturns.reduce((a, r) => {
+        const exProfit = (r.exchangeNewSubtotal ?? 0) - (r.exchangeNewCostTotal ?? 0);
+        const retProfitLost = r.refundSubtotal - r.refundDiscount - r.returnCostTotal;
+        return a + (exProfit - retProfitLost);
+      }, 0);
       days.push({
         dateKey: key,
         label,
-        revenue: Number(matching.reduce((a, s) => a + s.total, 0).toFixed(2)),
-        profit: Number(matching.reduce((a, s) => a + s.profit, 0).toFixed(2)),
+        revenue: Math.max(
+          0,
+          Number((matching.reduce((a, s) => a + s.total, 0) + revDelta).toFixed(2))
+        ),
+        profit: Number((matching.reduce((a, s) => a + s.profit, 0) + profDelta).toFixed(2)),
       });
     }
     return days;
-  }, [completedRangeSales, rangeDays]);
+  }, [completedRangeSales, rangeReturns, rangeDays]);
 
   const topProducts = useMemo(
-    () => computeTopProductsAnalytics(completedRangeSales, 8),
-    [completedRangeSales]
+    () => computeTopProductsAnalytics(completedRangeSales, 8, rangeReturns),
+    [completedRangeSales, rangeReturns]
   );
 
   const lowStockItems = useMemo(
@@ -299,7 +369,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <button
             type="button"
             disabled={rangeLoading}
-            onClick={() => exportDailySummaryCSV(store, reportDate, mergedSales, mergedExpenses)}
+            onClick={() =>
+              exportDailySummaryCSV(store, reportDate, mergedSales, mergedExpenses, mergedReturns)
+            }
             className="inline-flex items-center gap-2 rounded-lg brand-bg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap disabled:opacity-60 cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4" />
@@ -316,6 +388,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 sales: mergedSales,
                 products,
                 expenses: mergedExpenses,
+                returns: mergedReturns,
               })
             }
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap disabled:opacity-60 cursor-pointer"
@@ -376,6 +449,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             Tax: {formatMoney(dayStats.tax, store.currency)}
+            {dayStats.returnsCount > 0 && (
+              <span className="ml-1.5 text-amber-700 dark:text-amber-400">
+                · {dayStats.returnsCount} Ret (-{formatMoney(dayStats.refundsTotal, store.currency)})
+              </span>
+            )}
           </div>
         </div>
 

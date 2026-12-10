@@ -10,7 +10,13 @@ export interface PaymentSplit {
 }
 export type OrderType = 'retail' | 'dine_in' | 'takeaway' | 'delivery';
 export type SaleStatus = 'completed' | 'voided';
-export type StockReason = 'restock' | 'sale' | 'void_restore' | 'damage' | 'adjustment';
+export type StockReason =
+  | 'restock'
+  | 'sale'
+  | 'void_restore'
+  | 'return_restore'
+  | 'damage'
+  | 'adjustment';
 export type FbrEnvironment = 'sandbox' | 'production';
 export type FbrSyncStatus = 'not_required' | 'pending' | 'verified' | 'failed';
 export type DigitalWalletProvider = 'jazzcash' | 'easypaisa' | 'bank_qr';
@@ -124,6 +130,8 @@ export const BLUEPRINT_LIMITS = {
   DIGITAL_MOBILE_MAX: 24,
   DIGITAL_PAID_AT_MAX: 64,
   VOID_REASON_MAX: 200,
+  RETURN_REASON_MAX: 200,
+  CREDIT_NOTE_NUMBER_MAX: 40,
   AUDIT_ACTOR_NAME_MAX: 80,
   AUDIT_NOTE_MAX: 400,
   HEX_COLOR_REGEX: /^#[0-9a-fA-F]{6}$/,
@@ -275,18 +283,85 @@ export interface Sale {
   digitalPaidAt?: string;
   clientSaleId?: string;
   syncSource?: 'server' | 'offline_outbox';
+  returnedQtyByKey?: Record<string, number>;
+  totalReturnedAmount?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
 
-export type AuditAction = 'sale_void';
+export type ReturnMethod = 'cash' | 'credit_note' | 'udhaar_adjust' | 'exchange_net';
+
+export interface ReturnItem {
+  lineKey: string;
+  productId: string;
+  name: string;
+  variantId?: string;
+  variantName?: string;
+  note?: string;
+  originalQty: number;
+  returnQty: number;
+  unitPrice: number;
+  costPrice: number;
+  lineRefundSubtotal: number;
+  lineRefundDiscount: number;
+  lineRefundTax: number;
+  lineRefundTotal: number;
+  sku: string;
+  barcode: string;
+}
+
+export type ExchangeReplacementItem = SaleItem;
+
+export interface ReturnRecord {
+  id: string;
+  storeId: string;
+  ownerId: string;
+  creditNoteNumber: string;
+  originalSaleId: string;
+  originalInvoiceNumber: string;
+  dateKey: string;
+  items: ReturnItem[];
+  exchangeItems?: ExchangeReplacementItem[];
+  refundSubtotal: number;
+  refundDiscount: number;
+  refundTax: number;
+  refundTotal: number;
+  returnCostTotal: number;
+  exchangeNewSubtotal?: number;
+  exchangeNewTax?: number;
+  exchangeNewTotal?: number;
+  exchangeNewCostTotal?: number;
+  netExchangeDelta?: number;
+  exchangeNetMethod?: ExpensePaymentMethod;
+  replacementSaleId?: string;
+  refundMethod: ReturnMethod;
+  creditReversed?: number;
+  cashRefundedAmount?: number;
+  creditNoteAmount?: number;
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  reason: string;
+  employeeId?: string;
+  employeeName?: string;
+  actorUid: string;
+  fbrStatus?: FbrSyncStatus;
+  fbrCreditNoteNumber?: string;
+  fbrQrData?: string;
+  fbrEnvironment?: FbrEnvironment;
+  fbrError?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export type AuditAction = 'sale_void' | 'sale_return';
 
 export interface AuditLog {
   id: string;
   ownerId: string;
   storeId: string;
   action: AuditAction;
-  targetCollection: 'sales';
+  targetCollection: 'sales' | 'returns';
   targetId: string;
   invoiceNumber?: string;
   reason: string;
@@ -548,6 +623,8 @@ export interface CashShift {
   openingCash: number;
   cashSalesTotal: number;
   cashRecoveriesTotal?: number;
+  cashReturnsTotal?: number;
+  cashExchangeInTotal?: number;
   cashExpensesTotal: number;
   cashSupplierPaidTotal?: number;
   cashInAdjustments: number;
@@ -687,10 +764,17 @@ export type PrintJob =
       sales: Sale[];
       products: Product[];
       expenses?: Expense[];
+      returns?: ReturnRecord[];
     }
   | {
       type: 'shift_report';
       shift: CashShift;
+    }
+  | {
+      type: 'return_slip';
+      returnRecord: ReturnRecord;
+      originalSale?: Sale;
+      initialPaperWidth?: '80mm' | '58mm';
     }
   | {
       type: 'udhaar_slip';

@@ -7,6 +7,7 @@ import type {
   Expense,
   PrintJob,
   PurchaseBill,
+  ReturnRecord,
   Sale,
   StoreConfig,
   Supplier,
@@ -15,7 +16,9 @@ import type {
 import {
   generateQrDataUrl,
   isStoreFbrReady,
+  reportReturnCreditNoteToFbrAndSyncFirestore,
   reportSaleToFbrAndSyncFirestore,
+  type FbrReturnCreditNotePatch,
   type FbrSyncPatch,
 } from '../utils/fbrClient';
 import {
@@ -27,6 +30,7 @@ import {
   getSaleTenderBreakdown,
   isProductStockTracked,
 } from '../utils/posHelpers';
+import { getReturnCashInflow, getReturnCashOutflow } from '../utils/returnTransactions';
 import { BarcodeSvg } from './BarcodeSvg';
 
 interface PrintModalProps {
@@ -273,6 +277,60 @@ function buildWhatsAppSupplierSlipText(
   return lines.join('\n');
 }
 
+function buildWhatsAppReturnText(returnRecord: ReturnRecord, store: StoreConfig): string {
+  const lines: string[] = [];
+  lines.push(`*${store.name}*`);
+  if (store.address) lines.push(store.address);
+  if (store.phone) lines.push(`Tel: ${store.phone}`);
+  lines.push('────────────────────');
+  lines.push('*RETURN / CREDIT NOTE SLIP*');
+  lines.push(`*Credit Note #:* ${returnRecord.creditNoteNumber}`);
+  lines.push(`*Original Bill:* ${returnRecord.originalInvoiceNumber}`);
+  lines.push(`*Date:* ${formatDateTime(returnRecord.createdAt ?? new Date())}`);
+  if (returnRecord.customerName) lines.push(`*Customer:* ${returnRecord.customerName}`);
+  lines.push('────────────────────');
+  lines.push('*Returned Items:*');
+  returnRecord.items.forEach((it, idx) => {
+    lines.push(`${idx + 1}. ${it.name} (${it.returnQty}x) - ${formatMoney(it.lineRefundTotal, store.currency)}`);
+  });
+  if (returnRecord.exchangeItems && returnRecord.exchangeItems.length > 0) {
+    lines.push('────────────────────');
+    lines.push('*Exchange Items:*');
+    returnRecord.exchangeItems.forEach((it, idx) => {
+      lines.push(`${idx + 1}. ${it.name} (${it.quantity}x) - ${formatMoney(it.lineTotal, store.currency)}`);
+    });
+  }
+  lines.push('────────────────────');
+  lines.push(`*Total Refund Value:* ${formatMoney(returnRecord.refundTotal, store.currency)}`);
+  if (returnRecord.refundMethod === 'exchange_net') {
+    const delta = returnRecord.netExchangeDelta ?? 0;
+    lines.push(
+      delta >= 0
+        ? `*Net Balance Paid:* ${formatMoney(delta, store.currency)}`
+        : `*Net Refund Paid:* ${formatMoney(Math.abs(delta), store.currency)}`
+    );
+  } else if (returnRecord.refundMethod === 'credit_note') {
+    lines.push(`*Store Credit Note:* ${formatMoney(returnRecord.refundTotal, store.currency)}`);
+  } else if (returnRecord.refundMethod === 'udhaar_adjust') {
+    lines.push(`*Udhaar Adjusted:* ${formatMoney(returnRecord.creditReversed ?? 0, store.currency)}`);
+    if ((returnRecord.cashRefundedAmount ?? 0) > 0) {
+      lines.push(`*Cash Refunded:* ${formatMoney(returnRecord.cashRefundedAmount ?? 0, store.currency)}`);
+    }
+    if ((returnRecord.creditNoteAmount ?? 0) > 0) {
+      lines.push(`*Credit Note Issued:* ${formatMoney(returnRecord.creditNoteAmount ?? 0, store.currency)}`);
+    }
+  } else {
+    lines.push(`*Cash Refunded:* ${formatMoney(returnRecord.refundTotal, store.currency)}`);
+  }
+  lines.push(`*Reason:* ${returnRecord.reason}`);
+  if (returnRecord.fbrCreditNoteNumber) {
+    lines.push(`*FBR Credit Note #:* ${returnRecord.fbrCreditNoteNumber}`);
+  }
+  lines.push('────────────────────');
+  lines.push(store.receiptFooter || 'Thank you for your business!');
+  return lines.join('\n');
+}
+
 export const PrintModal: React.FC<PrintModalProps> = ({
   job,
   store,
@@ -292,7 +350,12 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [counterPrintError, setCounterPrintError] = useState<string | null>(null);
   const [fbrQrDataUrl, setFbrQrDataUrl] = useState<string>('');
   const [fbrOverride, setFbrOverride] = useState<{ saleId: string; patch: FbrSyncPatch } | null>(null);
+  const [fbrReturnOverride, setFbrReturnOverride] = useState<{
+    returnId: string;
+    patch: FbrReturnCreditNotePatch;
+  } | null>(null);
   const [fbrSyncing, setFbrSyncing] = useState<boolean>(false);
+  const [fbrReturnSyncing, setFbrReturnSyncing] = useState<boolean>(false);
   const autoPrintedKeyRef = useRef<string | null>(null);
   const autoSyncedFbrSaleIdsRef = useRef<Set<string>>(new Set());
 
@@ -303,9 +366,18 @@ export const PrintModal: React.FC<PrintModalProps> = ({
         : job.sale
       : null;
 
+  const effectiveReturnRecord: ReturnRecord | null =
+    job && job.type === 'return_slip'
+      ? fbrReturnOverride && fbrReturnOverride.returnId === job.returnRecord.id
+        ? { ...job.returnRecord, ...fbrReturnOverride.patch }
+        : job.returnRecord
+      : null;
+
   const receiptQrText =
     effectiveReceiptSale && job?.type === 'receipt' && !job.isProforma
       ? effectiveReceiptSale.fbrQrData || effectiveReceiptSale.fbrInvoiceNumber || ''
+      : effectiveReturnRecord && job?.type === 'return_slip'
+      ? effectiveReturnRecord.fbrQrData || effectiveReturnRecord.fbrCreditNoteNumber || ''
       : '';
 
   useEffect(() => {
@@ -331,11 +403,19 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     setCounterPrintSending(false);
     setCounterPrintSent(false);
     setCounterPrintError(null);
-    if (job && (job.type === 'receipt' || job.type === 'kot') && job.initialPaperWidth) {
+    if (
+      job &&
+      (job.type === 'receipt' || job.type === 'kot' || job.type === 'return_slip') &&
+      job.initialPaperWidth
+    ) {
       setPaperWidth(job.initialPaperWidth);
     }
     if (job && job.type === 'receipt') {
       setWhatsappPhone(job.sale.customerPhone || '');
+      setPdfNotice(null);
+      setPdfError(null);
+    } else if (job && job.type === 'return_slip') {
+      setWhatsappPhone(job.returnRecord.customerPhone || '');
       setPdfNotice(null);
       setPdfError(null);
     } else if (job && job.type === 'udhaar_slip') {
@@ -572,6 +652,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const receiptWhatsAppText =
     job.type === 'receipt' && effectiveReceiptSale
       ? buildWhatsAppReceiptText(effectiveReceiptSale, store, isProformaReceipt)
+      : job.type === 'return_slip' && effectiveReturnRecord
+      ? buildWhatsAppReturnText(effectiveReturnRecord, store)
       : job.type === 'udhaar_slip'
       ? buildWhatsAppUdhaarText(job.customer, job.entry, store)
       : job.type === 'purchase_bill'
@@ -581,6 +663,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       : '';
   const isWhatsAppSupportedJob =
     job.type === 'receipt' ||
+    job.type === 'return_slip' ||
     job.type === 'udhaar_slip' ||
     job.type === 'purchase_bill' ||
     job.type === 'supplier_slip';
@@ -617,6 +700,23 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       });
     } finally {
       setFbrSyncing(false);
+    }
+  };
+
+  const handleSyncReturnFbrNow = async () => {
+    if (job.type !== 'return_slip' || !effectiveReturnRecord || fbrReturnSyncing) return;
+    setFbrReturnSyncing(true);
+    try {
+      await reportReturnCreditNoteToFbrAndSyncFirestore({
+        store,
+        returnRecord: effectiveReturnRecord,
+        originalSale: job.originalSale,
+        onResult: (patch) => {
+          setFbrReturnOverride({ returnId: effectiveReturnRecord.id, patch });
+        },
+      });
+    } finally {
+      setFbrReturnSyncing(false);
     }
   };
 
@@ -1203,6 +1303,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               </span>
             </div>
           )}
+          {(shift.cashExchangeInTotal ?? 0) > 0 && (
+            <div className="flex justify-between">
+              <span>+ Exchange Cash</span>
+              <span className="tabular-nums">
+                {formatMoney(shift.cashExchangeInTotal ?? 0, store.currency)}
+              </span>
+            </div>
+          )}
           {(shift.cashInAdjustments ?? 0) > 0 && (
             <div className="flex justify-between">
               <span>+ Cash Added</span>
@@ -1222,6 +1330,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               <span>- Cash Suppliers</span>
               <span className="tabular-nums">
                 -{formatMoney(shift.cashSupplierPaidTotal ?? 0, store.currency)}
+              </span>
+            </div>
+          )}
+          {(shift.cashReturnsTotal ?? 0) > 0 && (
+            <div className="flex justify-between">
+              <span>- Cash Returns</span>
+              <span className="tabular-nums">
+                -{formatMoney(shift.cashReturnsTotal ?? 0, store.currency)}
               </span>
             </div>
           )}
@@ -1279,26 +1395,58 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     dateKey: string,
     sales: Extract<PrintJob, { type: 'daily_report' }>['sales'],
     products: Extract<PrintJob, { type: 'daily_report' }>['products'],
-    expenses: Expense[] = []
+    expenses: Expense[] = [],
+    returns: ReturnRecord[] = []
   ) => {
     const daySales = sales.filter((s) => s.dateKey === dateKey);
     const dayExpenses = expenses.filter((e) => e.dateKey === dateKey);
+    const dayReturns = returns.filter((r) => r.dateKey === dateKey);
     const completed = daySales.filter((s) => s.status === 'completed');
     const voided = daySales.filter((s) => s.status === 'voided');
 
-    const grossRevenue = completed.reduce((acc, s) => acc + s.total, 0);
-    const totalCost = completed.reduce((acc, s) => acc + s.totalCost, 0);
-    const grossProfit = completed.reduce((acc, s) => acc + s.profit, 0);
+    const returnRevenueDelta = dayReturns.reduce(
+      (acc, r) => acc + ((r.exchangeNewTotal ?? 0) - r.refundTotal),
+      0
+    );
+    const returnCostDelta = dayReturns.reduce(
+      (acc, r) => acc + ((r.exchangeNewCostTotal ?? 0) - r.returnCostTotal),
+      0
+    );
+    const returnProfitDelta = dayReturns.reduce((acc, r) => {
+      const exProfit = (r.exchangeNewSubtotal ?? 0) - (r.exchangeNewCostTotal ?? 0);
+      const retProfitLost = r.refundSubtotal - r.refundDiscount - r.returnCostTotal;
+      return acc + (exProfit - retProfitLost);
+    }, 0);
+    const returnTaxDelta = dayReturns.reduce(
+      (acc, r) => acc + ((r.exchangeNewTax ?? 0) - r.refundTax),
+      0
+    );
+    const totalRefundsIssued = dayReturns.reduce((acc, r) => acc + r.refundTotal, 0);
+    const cashReturnsOut = dayReturns.reduce((acc, r) => acc + getReturnCashOutflow(r), 0);
+    const cashExchangeIn = dayReturns.reduce((acc, r) => acc + getReturnCashInflow(r), 0);
+
+    const grossRevenue = Math.max(
+      0,
+      completed.reduce((acc, s) => acc + s.total, 0) + returnRevenueDelta
+    );
+    const totalCost = Math.max(
+      0,
+      completed.reduce((acc, s) => acc + s.totalCost, 0) + returnCostDelta
+    );
+    const grossProfit = completed.reduce((acc, s) => acc + s.profit, 0) + returnProfitDelta;
     const totalExpenses = dayExpenses.reduce((acc, e) => acc + e.amount, 0);
     const cashExpenses = dayExpenses
       .filter((e) => e.paymentMethod === 'cash')
       .reduce((acc, e) => acc + e.amount, 0);
     const netProfit = grossProfit - totalExpenses;
-    const totalTax = completed.reduce((acc, s) => acc + s.taxAmount, 0);
+    const totalTax = Math.max(
+      0,
+      completed.reduce((acc, s) => acc + s.taxAmount, 0) + returnTaxDelta
+    );
     const totalDiscount = completed.reduce((acc, s) => acc + s.discount, 0);
     const totalServiceCharge = completed.reduce((acc, s) => acc + (s.serviceChargeAmount ?? 0), 0);
     const totalDeliveryFee = completed.reduce((acc, s) => acc + (s.deliveryFee ?? 0), 0);
-    const { cashSales, cardSales, qrSales } = completed.reduce(
+    const rawTenders = completed.reduce(
       (acc, s) => {
         const b = getSaleTenderBreakdown(s);
         return {
@@ -1309,7 +1457,31 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       },
       { cashSales: 0, cardSales: 0, qrSales: 0 }
     );
-    const creditIssued = completed.reduce((acc, s) => acc + getSaleCreditAmount(s), 0);
+    let { cashSales, cardSales, qrSales } = rawTenders;
+    for (const r of dayReturns) {
+      if (r.refundMethod === 'cash') {
+        cashSales -= r.cashRefundedAmount ?? r.refundTotal;
+      } else if (r.refundMethod === 'udhaar_adjust') {
+        cashSales -= r.cashRefundedAmount ?? 0;
+      } else if (r.refundMethod === 'exchange_net') {
+        const delta = r.netExchangeDelta ?? 0;
+        const method = r.exchangeNetMethod ?? 'cash';
+        if (delta < 0) {
+          if (method === 'cash') cashSales -= r.cashRefundedAmount ?? Math.abs(delta);
+          else if (method === 'card') cardSales -= Math.abs(delta);
+          else if (method === 'bank_qr') qrSales -= Math.abs(delta);
+        } else if (delta > 0) {
+          if (method === 'cash') cashSales += delta;
+          else if (method === 'card') cardSales += delta;
+          else if (method === 'bank_qr') qrSales += delta;
+        }
+      }
+    }
+    const creditIssued = Math.max(
+      0,
+      completed.reduce((acc, s) => acc + getSaleCreditAmount(s), 0) -
+        dayReturns.reduce((acc, r) => acc + (r.creditReversed ?? 0), 0)
+    );
     const lowStockCount = products.filter(
       (p) => isProductStockTracked(p) && p.stock <= p.minStock
     ).length;
@@ -1341,7 +1513,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div className="border border-slate-200 rounded-lg p-3">
-            <div className="text-xs text-slate-500">Gross Revenue</div>
+            <div className="text-xs text-slate-500">Net Revenue</div>
             <div className="text-base font-bold font-mono tabular-nums mt-1">
               {formatMoney(grossRevenue, store.currency)}
             </div>
@@ -1369,7 +1541,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             <div className="text-base font-bold font-mono tabular-nums mt-1">
               {completed.length}{' '}
               <span className="text-xs font-normal text-slate-500">
-                ({voided.length} void · {lowStockCount} low)
+                ({voided.length} void · {dayReturns.length} ret · {lowStockCount} low)
               </span>
             </div>
           </div>
@@ -1379,22 +1551,30 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           <div className="border border-slate-200 rounded-lg p-4 space-y-2">
             <div className="font-semibold text-sm text-slate-900">Payment Tender Breakdown</div>
             <div className="flex justify-between">
-              <span>Cash Drawer Sales</span>
+              <span>Net Cash Sales</span>
               <span className="font-mono tabular-nums">{formatMoney(cashSales, store.currency)}</span>
             </div>
             <div className="flex justify-between">
-              <span>Card Terminal</span>
+              <span>Net Card Terminal</span>
               <span className="font-mono tabular-nums">{formatMoney(cardSales, store.currency)}</span>
             </div>
             <div className="flex justify-between">
-              <span>Bank Transfer / QR</span>
+              <span>Net Bank Transfer / QR</span>
               <span className="font-mono tabular-nums">{formatMoney(qrSales, store.currency)}</span>
             </div>
             {creditIssued > 0 && (
               <div className="flex justify-between text-amber-700">
-                <span>Udhaar / Credit Issued</span>
+                <span>Net Udhaar / Credit Issued</span>
                 <span className="font-mono tabular-nums">
                   {formatMoney(creditIssued, store.currency)}
+                </span>
+              </div>
+            )}
+            {dayReturns.length > 0 && (
+              <div className="flex justify-between text-amber-700">
+                <span>Returns ({dayReturns.length}) · Cash Out / Exch In</span>
+                <span className="font-mono tabular-nums">
+                  -{formatMoney(cashReturnsOut, store.currency)} / +{formatMoney(cashExchangeIn, store.currency)} (Val {formatMoney(totalRefundsIssued, store.currency)})
                 </span>
               </div>
             )}
@@ -1822,6 +2002,286 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     );
   };
 
+  const renderReturnSlip = (returnRecord: ReturnRecord, originalSale?: Sale) => {
+    const isNarrow = paperWidth === '58mm';
+    const isExchange = Boolean(returnRecord.exchangeItems && returnRecord.exchangeItems.length > 0);
+    return (
+      <div
+        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+          isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
+        }`}
+      >
+        <div className="text-center border-b border-dashed border-slate-300 pb-3">
+          {store.logoDataUrl && (
+            <img
+              src={store.logoDataUrl}
+              alt={`${store.name} logo`}
+              referrerPolicy="no-referrer"
+              className="mx-auto mb-2 max-h-14 max-w-[140px] object-contain"
+            />
+          )}
+          <div className="text-base font-bold font-display tracking-tight">{store.name}</div>
+          {store.address && <div className="text-[11px] text-slate-600 mt-0.5">{store.address}</div>}
+          {store.phone && <div className="text-[11px] text-slate-600">Tel: {store.phone}</div>}
+          <div className="mt-2 py-1 border-y border-slate-900 text-[11px] font-bold tracking-wider uppercase">
+            {isExchange ? 'EXCHANGE & CREDIT NOTE' : 'RETURN CREDIT NOTE'}
+          </div>
+        </div>
+
+        <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[11px]">
+          <div className="flex justify-between gap-2">
+            <span>Credit Note #</span>
+            <span className="font-bold text-right">{returnRecord.creditNoteNumber}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span>Original Bill</span>
+            <span className="font-semibold text-right">
+              {originalSale?.invoiceNumber || returnRecord.originalInvoiceNumber}
+            </span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span>Date</span>
+            <span className="text-right">{formatDateTime(returnRecord.createdAt ?? new Date())}</span>
+          </div>
+          {returnRecord.customerName && (
+            <div className="flex justify-between gap-2">
+              <span>Customer</span>
+              <span className="text-right font-medium">{returnRecord.customerName}</span>
+            </div>
+          )}
+          {returnRecord.customerPhone && (
+            <div className="flex justify-between gap-2">
+              <span>Phone</span>
+              <span className="text-right">{returnRecord.customerPhone}</span>
+            </div>
+          )}
+          {returnRecord.employeeName && (
+            <div className="flex justify-between gap-2">
+              <span>Processed By</span>
+              <span className="text-right">{returnRecord.employeeName}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="pt-2 text-[10px] font-bold uppercase tracking-wide text-slate-700">
+          Returned Items
+        </div>
+        <table className="w-full my-1.5 text-[11px]">
+          <thead>
+            <tr className="border-b border-slate-300 text-left">
+              <th className="pb-1 font-semibold">Item</th>
+              <th className="pb-1 text-right font-semibold">Qty</th>
+              <th className="pb-1 text-right font-semibold">Refund</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-dotted divide-slate-200">
+            {returnRecord.items.map((item, idx) => (
+              <tr key={`${item.lineKey}-${idx}`}>
+                <td className="py-1.5 pr-2">
+                  <div className="font-medium text-slate-900">{item.name}</div>
+                  <div className="text-[10px] text-slate-500">
+                    @ {formatMoney(item.unitPrice, store.currency)}
+                  </div>
+                </td>
+                <td className="py-1.5 text-right align-top tabular-nums">{item.returnQty}</td>
+                <td className="py-1.5 text-right align-top tabular-nums font-medium">
+                  {formatMoney(item.lineRefundSubtotal, store.currency)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        {returnRecord.exchangeItems && returnRecord.exchangeItems.length > 0 && (
+          <>
+            <div className="pt-2 border-t border-dashed border-slate-300 text-[10px] font-bold uppercase tracking-wide text-slate-700">
+              Replacement / Exchange Items
+            </div>
+            <table className="w-full my-1.5 text-[11px]">
+              <thead>
+                <tr className="border-b border-slate-300 text-left">
+                  <th className="pb-1 font-semibold">Item</th>
+                  <th className="pb-1 text-right font-semibold">Qty</th>
+                  <th className="pb-1 text-right font-semibold">Total</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-dotted divide-slate-200">
+                {returnRecord.exchangeItems.map((item, idx) => (
+                  <tr key={`${item.productId}-ex-${idx}`}>
+                    <td className="py-1.5 pr-2">
+                      <div className="font-medium text-slate-900">{item.name}</div>
+                      <div className="text-[10px] text-slate-500">
+                        @ {formatMoney(item.unitPrice, store.currency)}
+                      </div>
+                    </td>
+                    <td className="py-1.5 text-right align-top tabular-nums">{item.quantity}</td>
+                    <td className="py-1.5 text-right align-top tabular-nums font-medium">
+                      {formatMoney(item.lineTotal, store.currency)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
+        )}
+
+        <div className="border-t border-dashed border-slate-300 pt-2.5 space-y-1 text-[11px]">
+          <div className="flex justify-between">
+            <span>Return Subtotal</span>
+            <span className="tabular-nums">{formatMoney(returnRecord.refundSubtotal, store.currency)}</span>
+          </div>
+          {returnRecord.refundDiscount > 0 && (
+            <div className="flex justify-between">
+              <span>Proportional Discount</span>
+              <span className="tabular-nums">-{formatMoney(returnRecord.refundDiscount, store.currency)}</span>
+            </div>
+          )}
+          {returnRecord.refundTax > 0 && (
+            <div className="flex justify-between">
+              <span>Proportional Tax</span>
+              <span className="tabular-nums">{formatMoney(returnRecord.refundTax, store.currency)}</span>
+            </div>
+          )}
+          <div className="flex justify-between border-t border-slate-300 pt-1.5 font-bold text-xs">
+            <span>RETURN CREDIT VALUE</span>
+            <span className="tabular-nums">{formatMoney(returnRecord.refundTotal, store.currency)}</span>
+          </div>
+
+          {isExchange && (
+            <>
+              <div className="flex justify-between pt-1">
+                <span>Exchange Subtotal</span>
+                <span className="tabular-nums">
+                  {formatMoney(returnRecord.exchangeNewSubtotal ?? 0, store.currency)}
+                </span>
+              </div>
+              {(returnRecord.exchangeNewTax ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>Exchange Tax</span>
+                  <span className="tabular-nums">
+                    {formatMoney(returnRecord.exchangeNewTax ?? 0, store.currency)}
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between font-semibold">
+                <span>Replacement Total</span>
+                <span className="tabular-nums">
+                  {formatMoney(returnRecord.exchangeNewTotal ?? 0, store.currency)}
+                </span>
+              </div>
+              <div className="flex justify-between border-t border-dashed border-slate-300 pt-1.5 font-bold text-sm">
+                <span>
+                  {(returnRecord.netExchangeDelta ?? 0) >= 0
+                    ? 'NET PAID BY CUSTOMER'
+                    : 'NET REFUND DUE'}
+                </span>
+                <span className="tabular-nums">
+                  {formatMoney(Math.abs(returnRecord.netExchangeDelta ?? 0), store.currency)}
+                </span>
+              </div>
+              {returnRecord.exchangeNetMethod && (
+                <div className="flex justify-between text-[10px]">
+                  <span>Settlement Mode</span>
+                  <span className="uppercase font-semibold">
+                    {returnRecord.exchangeNetMethod.replace('_', '/')}
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+
+          {!isExchange && (
+            <div className="pt-1.5 space-y-1 border-t border-dashed border-slate-200">
+              {returnRecord.refundMethod === 'cash' && (
+                <div className="flex justify-between font-bold">
+                  <span>Cash Refunded</span>
+                  <span className="tabular-nums">
+                    {formatMoney(returnRecord.cashRefundedAmount ?? returnRecord.refundTotal, store.currency)}
+                  </span>
+                </div>
+              )}
+              {returnRecord.refundMethod === 'credit_note' && (
+                <div className="flex justify-between font-bold">
+                  <span>Store Credit Note Issued</span>
+                  <span className="tabular-nums">
+                    {formatMoney(returnRecord.creditNoteAmount ?? returnRecord.refundTotal, store.currency)}
+                  </span>
+                </div>
+              )}
+              {returnRecord.refundMethod === 'udhaar_adjust' && (
+                <>
+                  {(returnRecord.creditReversed ?? 0) > 0 && (
+                    <div className="flex justify-between font-bold">
+                      <span>Udhaar Reversed</span>
+                      <span className="tabular-nums">
+                        {formatMoney(returnRecord.creditReversed ?? 0, store.currency)}
+                      </span>
+                    </div>
+                  )}
+                  {(returnRecord.cashRefundedAmount ?? 0) > 0 && (
+                    <div className="flex justify-between font-semibold">
+                      <span>Cash Refunded (Overflow)</span>
+                      <span className="tabular-nums">
+                        {formatMoney(returnRecord.cashRefundedAmount ?? 0, store.currency)}
+                      </span>
+                    </div>
+                  )}
+                  {(returnRecord.creditNoteAmount ?? 0) > 0 && (
+                    <div className="flex justify-between font-semibold">
+                      <span>Credit Note (Overflow)</span>
+                      <span className="tabular-nums">
+                        {formatMoney(returnRecord.creditNoteAmount ?? 0, store.currency)}
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="mt-2.5 py-2 border-t border-dashed border-slate-300 text-[11px]">
+          <span className="font-semibold">Reason: </span>
+          {returnRecord.reason}
+        </div>
+
+        {(returnRecord.fbrCreditNoteNumber ||
+          (store.fbrEnabled &&
+            (returnRecord.fbrStatus === 'pending' || returnRecord.fbrStatus === 'failed'))) && (
+          <div className="mt-2 border-t border-dashed border-slate-300 pt-3 text-center space-y-1.5">
+            {returnRecord.fbrCreditNoteNumber ? (
+              <>
+                <div className="text-[10px] font-bold tracking-wide uppercase text-slate-900">
+                  {returnRecord.fbrEnvironment === 'sandbox'
+                    ? 'FBR CREDIT NOTE (SANDBOX)'
+                    : 'FBR VERIFIED CREDIT NOTE'}
+                </div>
+                <div className="text-[11px] font-bold text-slate-950 break-all">
+                  {returnRecord.fbrCreditNoteNumber}
+                </div>
+                {fbrQrDataUrl && (
+                  <img
+                    src={fbrQrDataUrl}
+                    alt={`FBR QR ${returnRecord.fbrCreditNoteNumber}`}
+                    className="mx-auto w-24 h-24 object-contain"
+                  />
+                )}
+              </>
+            ) : (
+              <div className="text-[10px] font-semibold text-amber-700">
+                FBR Credit Note Sync Pending
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="mt-3 border-t border-dashed border-slate-300 pt-2.5 text-center text-[10px] text-slate-600">
+          {store.receiptFooter || 'Thank you for your business!'}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs print:backdrop-blur-none p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
@@ -1834,6 +2294,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               {job.type === 'receipt' &&
                 (job.isProforma ? 'Customer Bill (Unpaid)' : 'Print Sales Bill')}
+              {job.type === 'return_slip' && `Return Credit Note · ${job.returnRecord.creditNoteNumber}`}
               {job.type === 'kot' && 'Kitchen Order Ticket (KOT)'}
               {job.type === 'barcodes' && 'Print Retail Barcode Labels'}
               {job.type === 'daily_report' && `Daily Summary Z-Report · ${job.dateKey}`}
@@ -1843,6 +2304,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               {job.type === 'supplier_slip' && 'Supplier Payment / Khata Slip'}
             </h3>
             {(job.type === 'receipt' ||
+              job.type === 'return_slip' ||
               job.type === 'shift_report' ||
               job.type === 'udhaar_slip' ||
               job.type === 'purchase_bill' ||
@@ -1887,6 +2349,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   ? 'Print KOT'
                   : job.type === 'receipt'
                   ? 'Print Bill'
+                  : job.type === 'return_slip'
+                  ? 'Print Credit Note'
                   : job.type === 'barcodes'
                   ? 'Print Labels'
                   : job.type === 'shift_report'
@@ -1950,6 +2414,30 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${fbrSyncing ? 'animate-spin' : ''}`} />
                 <span>{fbrSyncing ? 'Syncing...' : 'Retry FBR Sync'}</span>
+              </button>
+            </div>
+          )}
+
+        {job.type === 'return_slip' &&
+          effectiveReturnRecord &&
+          isStoreFbrReady(store) &&
+          !effectiveReturnRecord.fbrCreditNoteNumber &&
+          effectiveReturnRecord.fbrStatus !== 'not_required' && (
+            <div className="border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs no-print">
+              <div className="text-amber-900 dark:text-amber-200 min-w-0">
+                <span className="font-semibold">
+                  {fbrReturnSyncing ? 'Syncing FBR Credit Note:' : 'FBR Credit Note sync pending:'}
+                </span>{' '}
+                {effectiveReturnRecord.fbrError || 'Click Retry FBR Credit Note to fetch FBR CN number & QR.'}
+              </div>
+              <button
+                type="button"
+                disabled={fbrReturnSyncing}
+                onClick={() => void handleSyncReturnFbrNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${fbrReturnSyncing ? 'animate-spin' : ''}`} />
+                <span>{fbrReturnSyncing ? 'Syncing...' : 'Retry FBR Credit Note'}</span>
               </button>
             </div>
           )}
@@ -2046,10 +2534,13 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
         <div className="p-5 max-h-[78vh] overflow-y-auto print:max-h-none print:overflow-visible print:p-0">
           {job.type === 'receipt' && effectiveReceiptSale && renderReceipt(effectiveReceiptSale, isProformaReceipt)}
+          {job.type === 'return_slip' &&
+            effectiveReturnRecord &&
+            renderReturnSlip(effectiveReturnRecord, job.originalSale)}
           {job.type === 'kot' && renderKOT(job.sale, job.isAddOn, job.isRevised, job.changeNotes)}
           {job.type === 'barcodes' && renderBarcodeSheet(job.labels)}
           {job.type === 'daily_report' &&
-            renderDailyReport(job.dateKey, job.sales, job.products, job.expenses)}
+            renderDailyReport(job.dateKey, job.sales, job.products, job.expenses, job.returns)}
           {job.type === 'shift_report' && renderShiftReport(job.shift)}
           {job.type === 'udhaar_slip' && renderUdhaarSlip(job.customer, job.entry)}
           {job.type === 'purchase_bill' && renderPurchaseBill(job.bill)}
