@@ -1,5 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, ExternalLink, FileText, MessageCircle, Printer, RefreshCw, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FileText,
+  HelpCircle,
+  MessageCircle,
+  Printer,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import type {
   CashShift,
   Customer,
@@ -31,7 +42,12 @@ import {
   isProductStockTracked,
 } from '../utils/posHelpers';
 import { getReturnCashInflow, getReturnCashOutflow } from '../utils/returnTransactions';
-import { printReceiptViaHiddenIframe } from '../utils/thermalPrintIframe';
+import {
+  BLACKCOPPER_PRINTER_NAME,
+  printReceiptWithQzTray,
+  QZ_TRAY_SETUP_STEPS,
+  QzTrayPrintError,
+} from '../utils/escposReceipt';
 import { BarcodeSvg } from './BarcodeSvg';
 
 interface PrintModalProps {
@@ -357,16 +373,12 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   } | null>(null);
   const [fbrSyncing, setFbrSyncing] = useState<boolean>(false);
   const [fbrReturnSyncing, setFbrReturnSyncing] = useState<boolean>(false);
+  const [qzPrinting, setQzPrinting] = useState<boolean>(false);
+  const [qzPrintSuccess, setQzPrintSuccess] = useState<string | null>(null);
+  const [qzPrintError, setQzPrintError] = useState<string | null>(null);
+  const [showQzSetupGuide, setShowQzSetupGuide] = useState<boolean>(false);
   const autoPrintedKeyRef = useRef<string | null>(null);
   const autoSyncedFbrSaleIdsRef = useRef<Set<string>>(new Set());
-  const activePrintCleanupRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    return () => {
-      activePrintCleanupRef.current?.();
-      activePrintCleanupRef.current = null;
-    };
-  }, []);
 
   const effectiveReceiptSale: Sale | null =
     job && job.type === 'receipt'
@@ -412,6 +424,10 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     setCounterPrintSending(false);
     setCounterPrintSent(false);
     setCounterPrintError(null);
+    setQzPrinting(false);
+    setQzPrintSuccess(null);
+    setQzPrintError(null);
+    setShowQzSetupGuide(false);
     if (
       job &&
       (job.type === 'receipt' || job.type === 'kot' || job.type === 'return_slip') &&
@@ -502,6 +518,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     if (autoPrintedKeyRef.current === key) return;
     autoPrintedKeyRef.current = key;
 
+    let cancelled = false;
     let beforePrintFired = false;
     const markDone = () => {
       if (job.type === 'kot' && job.kotId && onMarkKotPrinted) {
@@ -511,6 +528,45 @@ export const PrintModal: React.FC<PrintModalProps> = ({
         onMarkCounterPrintDone(job.printQueueId);
       }
     };
+
+    if (job.type === 'receipt' && effectiveReceiptSale) {
+      const timer = window.setTimeout(() => {
+        setQzPrinting(true);
+        setQzPrintError(null);
+        setQzPrintSuccess(null);
+        void printReceiptWithQzTray(effectiveReceiptSale, store, {
+          isProforma: !!job.isProforma,
+          paperWidth,
+        })
+          .then((res) => {
+            if (cancelled) return;
+            markDone();
+            setQzPrintSuccess(
+              `Receipt sent to "${res.printerName}" (${res.columns} chars/line) via QZ Tray.`
+            );
+            onClose();
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            const msg =
+              err instanceof Error
+                ? err.message
+                : `QZ Tray is not running or could not reach "${BLACKCOPPER_PRINTER_NAME}".`;
+            setQzPrintError(msg);
+            if (err instanceof QzTrayPrintError) {
+              setShowQzSetupGuide(true);
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setQzPrinting(false);
+          });
+      }, 240);
+
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
+    }
 
     const handleBeforePrint = () => {
       beforePrintFired = true;
@@ -527,27 +583,10 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
     let fallbackNoticeTimer: number | null = null;
     const timer = window.setTimeout(() => {
-      if (job.type === 'receipt' && effectiveReceiptSale) {
-        activePrintCleanupRef.current?.();
-        void printReceiptViaHiddenIframe(effectiveReceiptSale, store, {
-          isProforma: !!job.isProforma,
-          fbrQrDataUrl,
-          paperWidth,
-          onBeforePrint: handleBeforePrint,
-          onAfterPrint: handleAfterPrint,
-        })
-          .then((res) => {
-            activePrintCleanupRef.current = res.cleanup;
-          })
-          .catch(() => {
-            // Handled by beforePrintFired check below
-          });
-      } else {
-        try {
-          window.print();
-        } catch {
-          // Handled by beforePrintFired check below
-        }
+      try {
+        window.print();
+      } catch {
+        // Handled by beforePrintFired check below
       }
       fallbackNoticeTimer = window.setTimeout(() => {
         if (!beforePrintFired) {
@@ -570,7 +609,6 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     job,
     effectiveReceiptSale,
     store,
-    fbrQrDataUrl,
     paperWidth,
     fbrSyncing,
     onClose,
@@ -588,6 +626,8 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const handlePrint = async () => {
     setPrintBlockedNotice(null);
     setCounterPrintError(null);
+    setQzPrintError(null);
+    setQzPrintSuccess(null);
 
     if (isRemoteCounterPrint && onSendToCounterPrint) {
       setCounterPrintSending(true);
@@ -607,28 +647,40 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       return;
     }
 
+    if (job.type === 'receipt' && effectiveReceiptSale) {
+      setQzPrinting(true);
+      try {
+        const res = await printReceiptWithQzTray(effectiveReceiptSale, store, {
+          isProforma: !!job.isProforma,
+          paperWidth,
+        });
+        if (job.printQueueId && onMarkCounterPrintDone) {
+          onMarkCounterPrintDone(job.printQueueId);
+        }
+        setQzPrintSuccess(
+          `Receipt sent to "${res.printerName}" (${res.columns} chars/line, ESC/POS + 3-line feed & cut).`
+        );
+        setShowQzSetupGuide(false);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : `QZ Tray is not running or could not reach "${BLACKCOPPER_PRINTER_NAME}".`;
+        setQzPrintError(msg);
+        if (err instanceof QzTrayPrintError) {
+          setShowQzSetupGuide(true);
+        }
+      } finally {
+        setQzPrinting(false);
+      }
+      return;
+    }
+
     if (job.type === 'kot' && job.kotId && onMarkKotPrinted) {
       onMarkKotPrinted(job.kotId);
     }
-    if ((job.type === 'receipt' || job.type === 'kot') && job.printQueueId && onMarkCounterPrintDone) {
+    if (job.type === 'kot' && job.printQueueId && onMarkCounterPrintDone) {
       onMarkCounterPrintDone(job.printQueueId);
-    }
-
-    if (job.type === 'receipt' && effectiveReceiptSale) {
-      try {
-        activePrintCleanupRef.current?.();
-        const res = await printReceiptViaHiddenIframe(effectiveReceiptSale, store, {
-          isProforma: !!job.isProforma,
-          fbrQrDataUrl,
-          paperWidth,
-        });
-        activePrintCleanupRef.current = res.cleanup;
-      } catch {
-        setPrintBlockedNotice(
-          'Direct print is blocked in this embedded preview. Open the Shared App URL directly in Chrome or Edge to print.'
-        );
-      }
-      return;
     }
 
     let printEventFired = false;
@@ -2362,9 +2414,20 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {job.type === 'receipt' && !isRemoteCounterPrint && (
+              <button
+                type="button"
+                onClick={() => setShowQzSetupGuide((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
+                title={`QZ Tray & ${BLACKCOPPER_PRINTER_NAME} setup steps`}
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+                <span>QZ Setup</span>
+              </button>
+            )}
             <button
               type="button"
-              disabled={pdfBusy || counterPrintSending}
+              disabled={pdfBusy || counterPrintSending || qzPrinting}
               onClick={() => void handlePrint()}
               className="inline-flex items-center gap-2 rounded-lg brand-bg px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
             >
@@ -2381,7 +2444,9 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   : job.type === 'kot'
                   ? 'Print KOT'
                   : job.type === 'receipt'
-                  ? 'Print Receipt'
+                  ? qzPrinting
+                    ? 'Printing...'
+                    : 'Print Receipt'
                   : job.type === 'return_slip'
                   ? 'Print Credit Note'
                   : job.type === 'barcodes'
@@ -2415,6 +2480,47 @@ export const PrintModal: React.FC<PrintModalProps> = ({
         {counterPrintError && (
           <div className="border-b border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-5 py-2.5 text-xs font-medium text-red-700 dark:text-red-300 no-print">
             {counterPrintError}
+          </div>
+        )}
+
+        {job.type === 'receipt' && qzPrintSuccess && (
+          <div className="border-b border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-5 py-2.5 text-xs font-medium text-emerald-900 dark:text-emerald-200 flex items-center gap-2 no-print">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>{qzPrintSuccess}</span>
+          </div>
+        )}
+
+        {job.type === 'receipt' && qzPrintError && (
+          <div
+            role="alert"
+            className="border-b border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-5 py-3 text-xs text-red-800 dark:text-red-200 space-y-1.5 no-print"
+          >
+            <div className="flex items-start gap-2 font-semibold">
+              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <span>{qzPrintError}</span>
+            </div>
+          </div>
+        )}
+
+        {job.type === 'receipt' && !isRemoteCounterPrint && showQzSetupGuide && (
+          <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-800/60 px-5 py-3 text-xs text-slate-700 dark:text-slate-200 space-y-1.5 no-print">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                Windows Direct Thermal Setup ({BLACKCOPPER_PRINTER_NAME} · QZ Tray · ESC/POS)
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowQzSetupGuide(false)}
+                className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
+              >
+                Hide
+              </button>
+            </div>
+            <ol className="list-decimal pl-5 space-y-1">
+              {QZ_TRAY_SETUP_STEPS.map((step, index) => (
+                <li key={index}>{step}</li>
+              ))}
+            </ol>
           </div>
         )}
 
