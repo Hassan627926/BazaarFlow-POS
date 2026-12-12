@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { commitFirestoreWrite, db, handleFirestoreError, OperationType } from '../firebase';
+import { isPermissionDeniedError } from '../utils/firestoreQueries';
 import {
   bookOrAddOnTableTx,
   buildCleanSaleItem,
@@ -37,6 +38,7 @@ import {
   editTableOrderTx,
   initOfflineTableQueueSync,
   mergeSaleItems,
+  TableTransactionError,
   transferOrMergeTableTx,
 } from '../utils/tableTransactions';
 import {
@@ -1357,12 +1359,20 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to send table order.';
-      setErrorMsg(`Order failed: ${msg}`);
-      try {
-        handleFirestoreError(err, isAddOn ? OperationType.UPDATE : OperationType.CREATE, tablePath);
-      } catch {
-        // Already surfaced to waiter UI
+      if (err instanceof TableTransactionError) {
+        setErrorMsg(err.message);
+      } else {
+        const msg = isPermissionDeniedError(err)
+          ? 'Firestore permission denied: ask the Store Owner to publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to send table order.';
+        setErrorMsg(`Order failed: ${msg}`);
+        try {
+          handleFirestoreError(err, isAddOn ? OperationType.UPDATE : OperationType.CREATE, tablePath);
+        } catch {
+          // Already surfaced to waiter UI
+        }
       }
     } finally {
       setSubmitting(false);
@@ -1493,16 +1503,24 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to save order changes.';
-      setErrorMsg(`Update failed: ${msg}`);
-      try {
-        handleFirestoreError(
-          err,
-          isCancelling ? OperationType.DELETE : OperationType.UPDATE,
-          tablePath
-        );
-      } catch {
-        // Already shown
+      if (err instanceof TableTransactionError) {
+        setErrorMsg(err.message);
+      } else {
+        const msg = isPermissionDeniedError(err)
+          ? 'Firestore permission denied: ask the Store Owner to publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to save order changes.';
+        setErrorMsg(`Update failed: ${msg}`);
+        try {
+          handleFirestoreError(
+            err,
+            isCancelling ? OperationType.DELETE : OperationType.UPDATE,
+            tablePath
+          );
+        } catch {
+          // Already shown
+        }
       }
     } finally {
       setSubmitting(false);
@@ -1654,12 +1672,20 @@ export const WaiterOrderView: React.FC<WaiterOrderViewProps> = ({
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to shift or merge table.';
-      setTransferError(`Failed: ${msg}`);
-      try {
-        handleFirestoreError(err, isMerge ? OperationType.UPDATE : OperationType.CREATE, targetPath);
-      } catch {
-        // Surfaced in transferError
+      if (err instanceof TableTransactionError) {
+        setTransferError(err.message);
+      } else {
+        const msg = isPermissionDeniedError(err)
+          ? 'Firestore permission denied: ask the Store Owner to publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to shift or merge table.';
+        setTransferError(`Failed: ${msg}`);
+        try {
+          handleFirestoreError(err, isMerge ? OperationType.UPDATE : OperationType.CREATE, targetPath);
+        } catch {
+          // Surfaced in transferError
+        }
       }
     } finally {
       setSubmitting(false);

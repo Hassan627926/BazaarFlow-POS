@@ -47,7 +47,8 @@ function renderReceiptIntoDoc(
   isProforma = false
 ): number {
   const isNarrow = pageWidth <= 60;
-  const margin = isNarrow ? 3.5 : 5;
+  // 80mm roll -> 4mm left/right margin = exact 72mm printable width; 58mm roll -> 3.5mm margin = 51mm printable
+  const margin = isNarrow ? 3.5 : 4;
   const contentWidth = pageWidth - margin * 2;
   const centerX = pageWidth / 2;
   const rightX = pageWidth - margin;
@@ -57,7 +58,8 @@ function renderReceiptIntoDoc(
   const titleFont = isNarrow ? 10.5 : 12;
   const lineH = isNarrow ? 3.5 : 4.1;
 
-  let y = 5;
+  // Always start right near top of page (no vertical centering or bottom padding offset)
+  let y = 4;
 
   const drawDashedDivider = () => {
     y += 1.5;
@@ -482,42 +484,49 @@ function renderReceiptIntoDoc(
   return y + 4;
 }
 
+export interface GeneratedReceiptPdf {
+  blob: Blob;
+  file: File;
+  filename: string;
+  pageWidthMm: number;
+  printableWidthMm: number;
+  pageHeightMm: number;
+}
+
 export async function generateReceiptPdfFile(
   sale: Sale,
   store: StoreConfig,
   paperWidth: '80mm' | '58mm',
   isProforma = false
-): Promise<{ blob: Blob; file: File; filename: string }> {
+): Promise<GeneratedReceiptPdf> {
   const widthMm = paperWidth === '58mm' ? 58 : 80;
+  const marginMm = paperWidth === '58mm' ? 3.5 : 4;
+  const printableWidthMm = Number((widthMm - marginMm * 2).toFixed(2));
   const logoMeta = store.logoDataUrl ? await loadImageDimensions(store.logoDataUrl) : null;
   const qrPayload = !isProforma ? (sale.fbrQrData || sale.fbrInvoiceNumber || '') : '';
   const fbrQrDataUrl = qrPayload ? await generateQrDataUrl(qrPayload, 220).catch(() => null) : null;
 
-  // First pass: measure exact receipt height dynamically
+  // First pass: measure exact receipt content height dynamically (generous canvas avoids A4/297mm truncation)
   const measureDoc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
-    format: [widthMm, 260],
+    format: [widthMm, 1200],
   });
-  const totalHeight = Math.max(
-    80,
-    Math.ceil(
-      renderReceiptIntoDoc(
-        measureDoc,
-        sale,
-        store,
-        widthMm,
-        logoMeta,
-        fbrQrDataUrl,
-        true,
-        isProforma
-      )
-    )
+  const measuredHeight = renderReceiptIntoDoc(
+    measureDoc,
+    sale,
+    store,
+    widthMm,
+    logoMeta,
+    fbrQrDataUrl,
+    true,
+    isProforma
   );
+  const totalHeight = Math.max(36, Math.ceil(measuredHeight));
 
-  // Second pass: render crisp vector PDF at exact receipt height
+  // Second pass: render crisp vector PDF at exact content height; match jsPDF orientation when totalHeight < widthMm so [widthMm, totalHeight] is never swapped
   const pdf = new jsPDF({
-    orientation: 'portrait',
+    orientation: widthMm > totalHeight ? 'landscape' : 'portrait',
     unit: 'mm',
     format: [widthMm, totalHeight],
   });
@@ -527,7 +536,14 @@ export async function generateReceiptPdfFile(
   const filename = `${safeInv}.pdf`;
   const blob = pdf.output('blob');
   const file = new File([blob], filename, { type: 'application/pdf' });
-  return { blob, file, filename };
+  return {
+    blob,
+    file,
+    filename,
+    pageWidthMm: widthMm,
+    printableWidthMm,
+    pageHeightMm: totalHeight,
+  };
 }
 
 export function triggerPdfDownload(blob: Blob, filename: string): void {

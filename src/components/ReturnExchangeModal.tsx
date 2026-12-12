@@ -31,6 +31,7 @@ import {
   isStoreFbrReady,
   reportReturnCreditNoteToFbrAndSyncFirestore,
 } from '../utils/fbrClient';
+import { isPermissionDeniedError } from '../utils/firestoreQueries';
 import {
   findProductOrVariantByBarcode,
   formatDateTime,
@@ -563,6 +564,8 @@ export const ReturnExchangeModal: React.FC<ReturnExchangeModalProps> = ({
       const msg =
         err instanceof ReturnTxError
           ? err.message
+          : isPermissionDeniedError(err)
+          ? 'Firestore denied permission for returns. Please deploy the updated firestore.rules to your Firebase project and verify staff return/void access.'
           : err instanceof Error
           ? err.message
           : 'Unable to complete return/exchange. Please try again.';

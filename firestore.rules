@@ -1303,8 +1303,19 @@ service cloud.firestore {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(productId) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
+            (
+              resource == null && (
+                isStoreOwner(storeId) ||
+                isActiveWaiter(storeId) ||
+                isActiveCounterStaff(storeId)
+              )
+            ) ||
+            (
+              resource != null && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
+              )
+            )
           );
 
         allow list: if isAuthenticatedUser() && (
@@ -1377,8 +1388,18 @@ service cloud.firestore {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(saleId) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+            (
+              resource == null && (
+                isStoreOwner(storeId) ||
+                isActiveCounterStaff(storeId)
+              )
+            ) ||
+            (
+              resource != null && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId))
+              )
+            )
           );
 
         allow list: if isAuthenticatedUser() && (
@@ -1474,8 +1495,18 @@ service cloud.firestore {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(returnId) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+            (
+              resource == null && (
+                isStoreOwner(storeId) ||
+                isActiveCounterStaff(storeId)
+              )
+            ) ||
+            (
+              resource != null && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId))
+              )
+            )
           );
 
         allow list: if isAuthenticatedUser() && (
@@ -1593,8 +1624,18 @@ service cloud.firestore {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(tableId) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
+            (
+              resource == null && (
+                isStoreOwner(storeId) ||
+                ((isActiveWaiter(storeId) || isActiveCounterStaff(storeId)) && isRestaurantStore(storeId))
+              )
+            ) ||
+            (
+              resource != null && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
+              )
+            )
           );
 
         allow list: if isAuthenticatedUser() && (
@@ -1660,8 +1701,18 @@ service cloud.firestore {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(customerId) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && isActiveCounterStaff(storeId))
+            (
+              resource == null && (
+                isStoreOwner(storeId) ||
+                isActiveCounterStaff(storeId)
+              )
+            ) ||
+            (
+              resource != null && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && isActiveCounterStaff(storeId))
+              )
+            )
           );
 
         allow list: if isAuthenticatedUser() && (
@@ -1831,8 +1882,18 @@ service cloud.firestore {
         allow get: if isAuthenticatedUser() &&
           isValidId(storeId) &&
           isValidId(kotId) && (
-            (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
-            (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
+            (
+              resource == null && (
+                isStoreOwner(storeId) ||
+                ((isActiveWaiter(storeId) || isActiveCounterStaff(storeId)) && isRestaurantStore(storeId))
+              )
+            ) ||
+            (
+              resource != null && (
+                (existing().ownerId == request.auth.uid && isStoreOwner(storeId)) ||
+                (existing().storeId == storeId && (isActiveWaiter(storeId) || isActiveCounterStaff(storeId)))
+              )
+            )
           );
 
         allow list: if isAuthenticatedUser() && (

@@ -83,7 +83,7 @@
 /* Print Styles for Thermal Receipts (80mm), Barcode Sticker Sheets, and Daily Reports */
 @media print {
   @page {
-    margin: 6mm;
+    margin: 4mm;
   }
 
   html,
@@ -93,10 +93,18 @@
     max-width: none !important;
     height: auto !important;
     min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
     overflow: visible !important;
     display: block !important;
+    vertical-align: top !important;
     background: #ffffff !important;
     color: #000000 !important;
+  }
+
+  .min-h-screen {
+    min-height: 0 !important;
+    height: auto !important;
   }
 
   .no-print {
@@ -108,9 +116,9 @@
   }
 
   .print-receipt-sheet {
-    width: 80mm !important;
-    max-width: 100% !important;
-    margin: 0 auto !important;
+    width: 72mm !important;
+    max-width: 72mm !important;
+    margin: 0 !important;
     padding: 0 !important;
     box-shadow: none !important;
     border: none !important;
@@ -118,6 +126,11 @@
     background: #ffffff !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+
+  .print-receipt-sheet.print-receipt-58 {
+    width: 50mm !important;
+    max-width: 50mm !important;
   }
 
   .print-full-sheet {

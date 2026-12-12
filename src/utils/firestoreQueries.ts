@@ -142,6 +142,16 @@ export function isMissingIndexError(err: unknown): boolean {
   return code === 'failed-precondition' || msg.toLowerCase().includes('requires an index');
 }
 
+export function isPermissionDeniedError(err: unknown): boolean {
+  const code = String((err as { code?: unknown } | null)?.code ?? '').toLowerCase();
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    code === 'permission-denied' ||
+    code.endsWith('/permission-denied') ||
+    msg.toLowerCase().includes('missing or insufficient permissions')
+  );
+}
+
 export function subscribeWithIndexFallback(options: {
   primaryQuery: Query<DocumentData>;
   fallbackQuery?: Query<DocumentData> | null;
@@ -503,18 +513,30 @@ export async function fetchAnalyticsRangeData(params: {
         : [];
       return mergeDateKeyRecords(rangeItems, extraItems);
     } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        console.warn('[Firestore] Returns range query permission denied — deploy updated firestore.rules to enable returns analytics.');
+        return [];
+      }
       if (!isMissingIndexError(err)) throw err;
-      const fallbackSnap = await getDocs(
-        query(returnsCol, scopeConstraint, limit(LIVE_WINDOW_LIMITS.ANALYTICS_RANGE_AUX_LIMIT))
-      );
-      return mergeDateKeyRecords(
-        fallbackSnap.docs
-          .map((d) => ({
-            id: d.id,
-            ...(d.data({ serverTimestamps: 'estimate' }) as Omit<ReturnRecord, 'id'>),
-          }))
-          .filter((r) => matchesWindow(r.dateKey))
-      );
+      try {
+        const fallbackSnap = await getDocs(
+          query(returnsCol, scopeConstraint, limit(LIVE_WINDOW_LIMITS.ANALYTICS_RANGE_AUX_LIMIT))
+        );
+        return mergeDateKeyRecords(
+          fallbackSnap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data({ serverTimestamps: 'estimate' }) as Omit<ReturnRecord, 'id'>),
+            }))
+            .filter((r) => matchesWindow(r.dateKey))
+        );
+      } catch (fallbackErr) {
+        if (isPermissionDeniedError(fallbackErr)) {
+          console.warn('[Firestore] Returns fallback query permission denied — returning empty list.');
+          return [];
+        }
+        throw fallbackErr;
+      }
     }
   };
 

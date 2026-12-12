@@ -19,6 +19,7 @@ vi.mock('firebase/firestore', async (importOriginal) => {
 import {
   getDateRangeStartKey,
   isMissingIndexError,
+  isPermissionDeniedError,
   mergeSalesRecords,
   resolveStoreQueryScope,
   subscribeWithIndexFallback,
@@ -123,6 +124,13 @@ describe('firestoreQueries helpers', () => {
     expect(isMissingIndexError(new Error('The query requires an index. You can create it here'))).toBe(true);
     expect(isMissingIndexError({ code: 'permission-denied', message: 'Missing permissions' })).toBe(false);
     expect(isMissingIndexError(new Error('Network timeout'))).toBe(false);
+  });
+
+  it('isPermissionDeniedError identifies permission-denied codes and missing permissions messages', () => {
+    expect(isPermissionDeniedError({ code: 'permission-denied', message: 'Denied' })).toBe(true);
+    expect(isPermissionDeniedError({ code: 'firestore/permission-denied' })).toBe(true);
+    expect(isPermissionDeniedError(new Error('Missing or insufficient permissions.'))).toBe(true);
+    expect(isPermissionDeniedError({ code: 'failed-precondition', message: 'Index missing' })).toBe(false);
   });
 
   describe('subscribeWithIndexFallback', () => {

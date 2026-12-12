@@ -879,5 +879,22 @@ describe('tableTransactions concurrency, stock integrity & offline queue', () =>
 
     // Counter staff allowed 'adjustment' stockLogs for restaurant table edits/cancellations
     expect(rules).toContain("(isRestaurantStore(storeId) && incoming().reason == 'adjustment')");
+
+    // Allow transactional tx.get() on non-existent docs (resource == null) for empty table booking/shift
+    const tablesBlockStart = rules.indexOf('match /tables/{tableId}');
+    const tablesBlockEnd = rules.indexOf('match /customers/{customerId}', tablesBlockStart);
+    const tablesBlock = rules.slice(tablesBlockStart, tablesBlockEnd);
+    expect(tablesBlock).toContain('resource == null');
+    expect(tablesBlock).toContain('resource != null');
+
+    const productsBlockStart = rules.indexOf('match /products/{productId}');
+    const productsBlockEnd = rules.indexOf('match /sales/{saleId}', productsBlockStart);
+    const productsBlock = rules.slice(productsBlockStart, productsBlockEnd);
+    expect(productsBlock).toContain('resource == null');
+
+    const kotBlockStart = rules.indexOf('match /kotQueue/{kotId}');
+    const kotBlockEnd = rules.indexOf('match /printQueue/{printId}', kotBlockStart);
+    const kotBlock = rules.slice(kotBlockStart, kotBlockEnd);
+    expect(kotBlock).toContain('resource == null');
   });
 });

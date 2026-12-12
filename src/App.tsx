@@ -119,6 +119,7 @@ import { initOfflineOutboxSync, subscribeOutboxSynced } from './utils/offlineOut
 import { isStoreFbrReady, reportSaleToFbrAndSyncFirestore } from './utils/fbrClient';
 import {
   getTimestampMillis,
+  isPermissionDeniedError,
   LIVE_WINDOW_LIMITS,
   mergeCreatedAtRecords,
   mergeSalesRecords,
@@ -2189,7 +2190,17 @@ function POSWorkspace() {
           setReturns(list);
           window.setTimeout(() => writeWarmCache(`${cachePrefix}_returns`, list.slice(0, 80)), 0);
         },
-        onError: (err) => reportSnapshotError(err, OperationType.LIST, returnsPath),
+        onError: (err) => {
+          if (isPermissionDeniedError(err)) {
+            console.warn(
+              '[Firestore] Returns listener permission denied — deploy updated firestore.rules & firestore.indexes.json to enable live returns sync.'
+            );
+            setReturns([]);
+            reportCollectionPendingWrites('returns', 0);
+            return;
+          }
+          reportSnapshotError(err, OperationType.LIST, returnsPath);
+        },
       });
     };
 

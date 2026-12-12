@@ -31,6 +31,7 @@ import {
   isProductStockTracked,
 } from '../utils/posHelpers';
 import { getReturnCashInflow, getReturnCashOutflow } from '../utils/returnTransactions';
+import { printReceiptViaHiddenIframe } from '../utils/thermalPrintIframe';
 import { BarcodeSvg } from './BarcodeSvg';
 
 interface PrintModalProps {
@@ -358,6 +359,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [fbrReturnSyncing, setFbrReturnSyncing] = useState<boolean>(false);
   const autoPrintedKeyRef = useRef<string | null>(null);
   const autoSyncedFbrSaleIdsRef = useRef<Set<string>>(new Set());
+  const activePrintCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activePrintCleanupRef.current?.();
+      activePrintCleanupRef.current = null;
+    };
+  }, []);
 
   const effectiveReceiptSale: Sale | null =
     job && job.type === 'receipt'
@@ -518,10 +527,27 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
     let fallbackNoticeTimer: number | null = null;
     const timer = window.setTimeout(() => {
-      try {
-        window.print();
-      } catch {
-        // Handled by beforePrintFired check below
+      if (job.type === 'receipt' && effectiveReceiptSale) {
+        activePrintCleanupRef.current?.();
+        void printReceiptViaHiddenIframe(effectiveReceiptSale, store, {
+          isProforma: !!job.isProforma,
+          fbrQrDataUrl,
+          paperWidth,
+          onBeforePrint: handleBeforePrint,
+          onAfterPrint: handleAfterPrint,
+        })
+          .then((res) => {
+            activePrintCleanupRef.current = res.cleanup;
+          })
+          .catch(() => {
+            // Handled by beforePrintFired check below
+          });
+      } else {
+        try {
+          window.print();
+        } catch {
+          // Handled by beforePrintFired check below
+        }
       }
       fallbackNoticeTimer = window.setTimeout(() => {
         if (!beforePrintFired) {
@@ -540,7 +566,18 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       window.removeEventListener('beforeprint', handleBeforePrint);
       window.removeEventListener('afterprint', handleAfterPrint);
     };
-  }, [job, fbrSyncing, onClose, onMarkKotPrinted, onMarkCounterPrintDone, onSendToCounterPrint]);
+  }, [
+    job,
+    effectiveReceiptSale,
+    store,
+    fbrQrDataUrl,
+    paperWidth,
+    fbrSyncing,
+    onClose,
+    onMarkKotPrinted,
+    onMarkCounterPrintDone,
+    onSendToCounterPrint,
+  ]);
 
   if (!job) return null;
 
@@ -575,6 +612,23 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     }
     if ((job.type === 'receipt' || job.type === 'kot') && job.printQueueId && onMarkCounterPrintDone) {
       onMarkCounterPrintDone(job.printQueueId);
+    }
+
+    if (job.type === 'receipt' && effectiveReceiptSale) {
+      try {
+        activePrintCleanupRef.current?.();
+        const res = await printReceiptViaHiddenIframe(effectiveReceiptSale, store, {
+          isProforma: !!job.isProforma,
+          fbrQrDataUrl,
+          paperWidth,
+        });
+        activePrintCleanupRef.current = res.cleanup;
+      } catch {
+        setPrintBlockedNotice(
+          'Direct print is blocked in this embedded preview. Open the Shared App URL directly in Chrome or Edge to print.'
+        );
+      }
+      return;
     }
 
     let printEventFired = false;
@@ -616,35 +670,9 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
     if (printEventFired) return;
 
-    // Native print dialog was blocked by sandboxed iframe / WebView — fall back cleanly
-    if (job.type === 'receipt' && effectiveReceiptSale) {
-      setPdfBusy(true);
-      setPdfError(null);
-      try {
-        const { generateReceiptPdfFile, triggerPdfDownload } = await import('../utils/receiptPdf');
-        const { blob, filename } = await generateReceiptPdfFile(
-          effectiveReceiptSale,
-          store,
-          paperWidth,
-          !!job.isProforma
-        );
-        triggerPdfDownload(blob, filename);
-        setPdfNotice({ filename, mode: 'downloaded' });
-        setPrintBlockedNotice(
-          `Direct print is blocked in this preview/app view — invoice PDF (${filename}) downloaded so you can print or open it.`
-        );
-      } catch {
-        setPrintBlockedNotice(
-          'Direct print is blocked in this preview window. Open the app in a standalone browser tab to print.'
-        );
-      } finally {
-        setPdfBusy(false);
-      }
-    } else {
-      setPrintBlockedNotice(
-        'Direct print is blocked in this embedded preview. Open the Shared App URL directly in Chrome or Edge to print.'
-      );
-    }
+    setPrintBlockedNotice(
+      'Direct print is blocked in this embedded preview. Open the Shared App URL directly in Chrome or Edge to print.'
+    );
   };
 
   const isProformaReceipt = job.type === 'receipt' && !!job.isProforma;
@@ -795,7 +823,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     const isNarrow = paperWidth === '58mm';
     return (
       <div
-        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+        className={`print-receipt-sheet ${isNarrow ? 'print-receipt-58' : ''} mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
           isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
         }`}
       >
@@ -1242,7 +1270,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     const diff = Number(shift.difference ?? 0);
     return (
       <div
-        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+        className={`print-receipt-sheet ${isNarrow ? 'print-receipt-58' : ''} mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
           isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
         }`}
       >
@@ -1677,7 +1705,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
     return (
       <div
-        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+        className={`print-receipt-sheet ${isNarrow ? 'print-receipt-58' : ''} mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
           isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
         }`}
       >
@@ -1773,7 +1801,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     const isNarrow = paperWidth === '58mm';
     return (
       <div
-        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+        className={`print-receipt-sheet ${isNarrow ? 'print-receipt-58' : ''} mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
           isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
         }`}
       >
@@ -1904,7 +1932,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
     return (
       <div
-        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+        className={`print-receipt-sheet ${isNarrow ? 'print-receipt-58' : ''} mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
           isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
         }`}
       >
@@ -2007,7 +2035,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     const isExchange = Boolean(returnRecord.exchangeItems && returnRecord.exchangeItems.length > 0);
     return (
       <div
-        className={`print-receipt-sheet mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
+        className={`print-receipt-sheet ${isNarrow ? 'print-receipt-58' : ''} mx-auto bg-white text-slate-950 border border-slate-200 rounded-lg p-5 font-mono text-xs leading-relaxed ${
           isNarrow ? 'max-w-[260px]' : 'max-w-[340px]'
         }`}
       >
@@ -2282,13 +2310,18 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     );
   };
 
+  const isThermalPrintJob = job.type !== 'barcodes' && job.type !== 'daily_report';
+
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs print:backdrop-blur-none p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
+      className="fixed inset-0 z-50 flex flex-col bg-slate-950/70 backdrop-blur-xs print:backdrop-blur-none p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible print:h-auto print:min-h-0"
       role="dialog"
       aria-modal="true"
     >
-      <div className="mx-auto w-full max-w-3xl rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 shadow-2xl overflow-hidden my-auto print:max-w-none print:border-none print:shadow-none print:rounded-none print:bg-white print:overflow-visible print:my-0">
+      {isThermalPrintJob && (
+        <style>{`@media print { @page { size: ${paperWidth === '58mm' ? '58mm' : '80mm'} auto; margin: 4mm; } }`}</style>
+      )}
+      <div className="mx-auto w-full max-w-3xl rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 shadow-2xl overflow-hidden my-auto print:max-w-none print:w-auto print:border-none print:shadow-none print:rounded-none print:bg-white print:overflow-visible print:m-0 print:my-0">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-5 py-3.5 no-print">
           <div className="flex items-center gap-3">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -2348,7 +2381,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   : job.type === 'kot'
                   ? 'Print KOT'
                   : job.type === 'receipt'
-                  ? 'Print Bill'
+                  ? 'Print Receipt'
                   : job.type === 'return_slip'
                   ? 'Print Credit Note'
                   : job.type === 'barcodes'

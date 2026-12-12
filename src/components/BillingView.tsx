@@ -693,8 +693,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       const isUnverifiedAuth = auth.currentUser?.emailVerified === false;
       if (!lockedEmployee) {
         return isUnverifiedAuth
-          ? 'Firestore rejected this bill because live Rules in Firebase Console are still outdated (your session has emailVerified: false, or latest Digital Wallet / sales rules are not yet published). Click "Copy Latest firestore.rules" below, paste into Firebase Console → Firestore Database → Rules → Publish (or re-sign in with Google), wait ~15s, and retry.'
-          : 'Firestore rejected this bill because live Rules in Firebase Console → Firestore Database → Rules do not match the latest firestore.rules (all store, item, and bill data checked out valid). Click "Copy Latest firestore.rules" below, paste & Publish in Firebase Console, wait ~15s, and retry.';
+          ? 'Firestore rejected this action because live Rules in Firebase Console are still outdated (your session has emailVerified: false, or latest table/sales rules are not yet published). Click "Copy Latest firestore.rules" below, paste into Firebase Console → Firestore Database → Rules → Publish (or re-sign in with Google), wait ~15s, and retry.'
+          : 'Firestore rejected this action because live Rules in Firebase Console → Firestore Database → Rules do not match the latest firestore.rules (all store, item, and order data checked out valid). Click "Copy Latest firestore.rules" below, paste & Publish in Firebase Console, wait ~15s, and retry.';
       }
       return 'Firestore permission denied: ask the Store Owner to publish the complete latest firestore.rules in Firebase Console → Firestore Database → Rules and verify your Counter Cashier permissions.';
     } catch {
@@ -1712,10 +1712,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
           if (refined) setCheckoutError(refined);
         });
       }
-      try {
-        handleFirestoreError(err, isAddOn ? OperationType.UPDATE : OperationType.CREATE, tablePath);
-      } catch {
-        // Logged & surfaced in checkoutError
+      if (!(err instanceof TableTransactionError)) {
+        try {
+          handleFirestoreError(err, isAddOn ? OperationType.UPDATE : OperationType.CREATE, tablePath);
+        } catch {
+          // Logged & surfaced in checkoutError
+        }
       }
     } finally {
       setProcessing(false);
@@ -1958,14 +1960,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
           if (refined) setCheckoutError(refined);
         });
       }
-      try {
-        handleFirestoreError(
-          err,
-          isCancellingTable ? OperationType.DELETE : OperationType.UPDATE,
-          tablePath
-        );
-      } catch {
-        // Error already logged with structured context and displayed in checkoutError
+      if (!(err instanceof TableTransactionError)) {
+        try {
+          handleFirestoreError(
+            err,
+            isCancellingTable ? OperationType.DELETE : OperationType.UPDATE,
+            tablePath
+          );
+        } catch {
+          // Error already logged with structured context and displayed in checkoutError
+        }
       }
     } finally {
       setProcessing(false);
@@ -2108,10 +2112,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
           if (refined) setTransferError(refined);
         });
       }
-      try {
-        handleFirestoreError(err, isMerge ? OperationType.UPDATE : OperationType.CREATE, targetPath);
-      } catch {
-        // Logged & surfaced in transferError
+      if (!(err instanceof TableTransactionError)) {
+        try {
+          handleFirestoreError(err, isMerge ? OperationType.UPDATE : OperationType.CREATE, targetPath);
+        } catch {
+          // Logged & surfaced in transferError
+        }
       }
     } finally {
       setProcessing(false);
